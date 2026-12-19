@@ -573,6 +573,39 @@ describe("a refused request changes nothing", () => {
   });
 });
 
+describe("two requests arriving together", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("accepts only one of two valid requests checked at the same time", async () => {
+    const h = await makeHarness(3);
+    const keys = [...h.identities.keys()];
+    const fromB = await signedRequest(h, keys[1], {});
+    const fromC = await signedRequest(h, keys[2], {});
+    const accepted = await Promise.all([h.machine.onRequestIncoming(fromB), h.machine.onRequestIncoming(fromC)]);
+    expect(accepted.filter(Boolean).length).toBe(1);
+    expect(h.hooks.guardRejects).toContain("busy");
+    // The vote open is the one that was accepted, with only its initiator's
+    // implicit approval in it.
+    const winner = accepted[0] ? fromB : fromC;
+    expect(h.machine.currentRequest()?.requestId).toBe(winner.requestId);
+    expect(h.machine.tally().approvals).toBe(1);
+    expect(h.machine.waitingOn()).not.toContain(winner.initiatorPeerIdB64);
+  });
+
+  it("still takes a request when a cancel only cleared a settled vote during its checks", async () => {
+    const h = await makeHarness(3);
+    const keys = [...h.identities.keys()];
+    await h.machine.createRequest("room", 0, 60_000);
+    vi.advanceTimersByTime(60_001);
+    expect(h.machine.state).toBe("EXPIRED");
+    const pending = h.machine.onRequestIncoming(await signedRequest(h, keys[1], {}));
+    h.machine.reset();
+    expect(await pending).toBe(true);
+    expect(h.machine.state).toBe("VOTING");
+  });
+});
+
 describe("a request id is used once", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());

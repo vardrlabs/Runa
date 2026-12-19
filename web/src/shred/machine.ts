@@ -256,6 +256,7 @@ export class ShredMachine {
       this.hooks.onVoteRejectedByGuard("busy");
       return false;
     }
+    const frozenAtEntry = this.frozen;
     if (
       typeof request.requestId !== "string" ||
       !request.requestId ||
@@ -291,7 +292,18 @@ export class ShredMachine {
       this.hooks.onVoteRejectedByGuard("bad-signature");
       return false;
     }
-    if (settled) this.reset();
+    // The checks above wait on hashing and on the signature check, and another
+    // request, or this tab's own, can open a vote in the meantime. Two valid
+    // requests arriving close together were both accepted, the second
+    // replacing the first under everyone's prompt. Whichever opened first
+    // keeps the vote. A cancel that cleared the settled vote meanwhile leaves
+    // nothing open, so it does not count as busy.
+    const stillFree = this.state === "IDLE" || this.state === "REJECTED" || this.state === "EXPIRED";
+    if (!stillFree || (this.frozen !== frozenAtEntry && this.frozen !== null)) {
+      this.hooks.onVoteRejectedByGuard("busy");
+      return false;
+    }
+    if (this.state !== "IDLE") this.reset();
     this.rememberRequestId(request.requestId);
     this.frozen = { ...request, frozenRoster: roster };
     this.state = "VOTING";

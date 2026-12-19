@@ -369,7 +369,8 @@ function JoinableRoom(props: RoomProps) {
             // Say it out loud. A shred request that no peer will act on has to
             // be visible to somebody, or it looks exactly like a request that
             // was never sent.
-            announce(shredRefusalText(reason));
+            const text = shredRefusalText(reason);
+            if (text) announce(text);
           },
           onHistoryPressure: (m) => setHistoryPressure(m),
           onKeyStatus: (m, alarming) => setKeyStatus(m ? { text: m, alarming } : null),
