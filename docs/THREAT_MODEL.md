@@ -673,3 +673,19 @@ the AEAD. A server that lied about them could have a snapshot cover entries the
 client never received, and those would be lost to later joiners. That is the
 same power as dropping the entries, which the server holding the log always
 had.
+
+A page gives up an update split into parts when its parts stop arriving for two
+minutes, and counts those entries as read, so a part whose siblings never come
+can't hold back every snapshot after it. Through 0.5.5 they were never counted,
+and one such part, from a tab closed halfway through a large paste, stopped the
+room's history from being trimmed for the rest of its life. Counting them loses
+nothing: half an update can't be read, and the page that sent it keeps it
+until every part is stored, sending every part again on each reconnect and
+after its parts stall for a minute, so it completes from parts sent after any
+that were given up. A page holds at most four unfinished updates per sender and
+drops a sender's own oldest first, so one member's unfinished parts can't push
+out another member's update, which through 0.5.5 took 32 of them. What a member
+in the room can still do is keep one unfinished update open for as long as they
+stay, by sending another of its parts every two minutes, which holds snapshots
+back at that point while they do it. That is no more than a member can do by
+writing until the room's history is full, and it ends when they leave.

@@ -276,6 +276,34 @@ section, so this file is not documentation of the release, it is part of it.
   room's own expiry. Nothing in a room was exposed. The status line also
   said "EXTENDED +1470m" for a half-hour extension of a day-long room, because
   it was handed the room's whole lifetime, and it now shows what was added.
+- **One stray piece of a large update could stop a room from ever cleaning up
+  its history.** An update bigger than one message travels in parts, and each
+  page waits for all of them before it applies it. From 0.5.0 through 0.5.5 a
+  page gave up an update whose parts stopped arriving after two minutes, and
+  forgot where in the room's history those parts sat, so it never counted
+  them as read. Its count of what it had read then stopped there for good:
+  no snapshot covered anything after it, the server never trimmed the
+  history, and the history grew until the room refused every edit, which
+  takes hours to days. A tab closed halfway through sending a big paste was
+  enough, with nobody doing anything wrong, and it lasted as long as the
+  room did. The same code let one member hide another member's large paste
+  from everyone else: a page kept at most 32 unfinished updates and dropped
+  the oldest first, so 32 small unfinished pieces sent between the parts of
+  someone's paste made every page drop it, and do it again on every reload.
+  The person who pasted saw it on their own screen and nobody else did. Now
+  a page counts the parts of an update it gives up as read, which loses
+  nothing, because nobody can read half an update and the snapshot holds the
+  whole document. For that to hold, the page sending a large update now sends
+  every part again whenever it reconnects, and when its parts stopped going
+  out for a minute, say because the laptop slept, so the update always
+  completes from parts sent after any that other pages gave up. A page now
+  keeps at most four unfinished updates from any one sender, dropping that
+  sender's own oldest first, and when it has to drop one to stay inside its
+  memory limit it takes it from whoever holds the most, so one member's
+  unfinished pieces can't push out someone else's update. A page also no
+  longer waits for every update to finish before it takes a snapshot, since
+  the snapshot already stops short of an unfinished one. Nothing in a room
+  was exposed.
 - **url 2.5.9, clear of an advisory published in November 2026.**
   RUSTSEC-2026-0592 is a stack overflow in `Url::origin()`: a `blob:` URL
   nested thousands of times makes it call itself until the process aborts.

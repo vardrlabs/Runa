@@ -5,9 +5,12 @@
 // wipe can be observed in node (in a browser it runs executeWipe and
 // navigates to the tombstone).
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as Y from "yjs";
 import { Session, type SessionConfig, type SessionEvents } from "./session";
-import { FT, buildJsonFrame, concatBytes } from "./transport/frame";
-import { toB64 } from "./transport/socket";
+import { FrameCipher } from "./crypto/aead";
+import { wrapWithLengthAndPad } from "./doc/ydoc";
+import { FT, PROTOCOL_VERSION, buildJsonFrame, concatBytes, encodeHeader } from "./transport/frame";
+import { splitIntoParts, toB64 } from "./transport/socket";
 
 const ROOM_HEX = "07".repeat(16);
 const ROOM = new Uint8Array(16).fill(7);
@@ -183,6 +186,42 @@ async function sealConfig(contentKey: CryptoKey, cfg: unknown): Promise<string> 
   return toB64(concatBytes(iv, ct));
 }
 
+const u64 = (n: number) => {
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, BigInt(n), false);
+  return b;
+};
+
+/// A frame another member sealed, as the relay delivers it:
+/// header || sender || [index u64] || envelope.
+async function memberFrame(
+  key: CryptoKey,
+  sender: Uint8Array,
+  ft: number,
+  plaintext: Uint8Array,
+  opts: { epoch?: number; index?: number } = {},
+): Promise<Uint8Array> {
+  const cipher = new FrameCipher(key, sender);
+  const header = encodeHeader({
+    version: PROTOCOL_VERSION,
+    frameType: ft,
+    roomId: ROOM,
+    epoch: opts.epoch ?? 0,
+    nonceSess: cipher.sess,
+    flags: 0,
+  });
+  const env = await cipher.encrypt(header, plaintext);
+  const body = opts.index === undefined ? env : concatBytes(u64(opts.index), env);
+  return concatBytes(header, sender, body);
+}
+
+/// A wrapped Yjs update that inserts `text` from a fresh client.
+function textUpdate(text: string): Uint8Array {
+  const d = new Y.Doc();
+  d.getText("content").insert(0, text);
+  return wrapWithLengthAndPad(Y.encodeStateAsUpdate(d));
+}
+
 const internalExpiry = (s: Session) =>
   (s as unknown as { expiry: { kind: string; deadlinePerfMs?: number; windowMs?: number } }).expiry;
 
@@ -350,5 +389,76 @@ describe("the room's expiry against a server that lies about it", () => {
     await waitFor(() => expect(seen.joinAcks).toBe(2));
     expect(seen.ttlMismatch).toBe(0);
     expect(Math.abs(internalExpiry(session).deadlinePerfMs! - before)).toBeLessThan(5_000);
+  });
+});
+
+describe("a split update that never completes", () => {
+  const cursorOf = (s: Session) => s.doc.cursor.watermark;
+  const snapshotsSent = (ws: FakeWS) =>
+    ws.sent
+      .filter((b) => b[3] === FT.SNAPSHOT)
+      .map((b) => Number(new DataView(b.buffer, b.byteOffset + 32, 8).getBigUint64(0, false)));
+  const syncFrom = (ws: FakeWS) =>
+    ws.sent
+      .filter((b) => b[3] === FT.DOC_SYNC_REQ)
+      .map((b) => (JSON.parse(new TextDecoder().decode(b.slice(32))) as { from_index: number }).from_index);
+  const trySnapshot = (s: Session) => (s as unknown as { trySnapshot(force: boolean): void }).trySnapshot(true);
+
+  /// Part 0 of a two-part update whose part 1 never comes, under a message
+  /// id of its own.
+  function orphanPart(n: number): Uint8Array {
+    const id = new Uint8Array(8).fill(1);
+    new DataView(id.buffer).setUint16(0, n, false);
+    return splitIntoParts(textUpdate("x".repeat(600)), 400, id)[0];
+  }
+
+  async function joined() {
+    const { session, seen, contentKey } = await makeSession();
+    const ws = lastWS();
+    ws.open();
+    ws.deliver(serverFrame(FT.JOIN_ACK, joinAckBody()));
+    await waitFor(() => expect(seen.joinAcks).toBe(1));
+    return { session, contentKey, ws };
+  }
+
+  async function relay(ws: FakeWS, key: CryptoKey, sender: Uint8Array, pt: Uint8Array, index: number) {
+    ws.deliver(await memberFrame(key, sender, FT.DOC_UPDATE, pt, { index }));
+  }
+
+  it("is given up after two minutes without holding the watermark, so the room still compacts", async () => {
+    const { session, contentKey, ws } = await joined();
+    await relay(ws, contentKey, OTHER, textUpdate("a"), 0);
+    await relay(ws, contentKey, OTHER, orphanPart(1), 1);
+    for (let i = 2; i < 6; i++) await relay(ws, contentKey, HONEST, textUpdate(String(i)), i);
+    await waitFor(() => expect(session.doc.value.length).toBe(5));
+    expect(cursorOf(session)).toBe(1);
+    perfOffset += 121_000;
+    await relay(ws, contentKey, HONEST, textUpdate("6"), 6);
+    await waitFor(() => expect(session.doc.value.length).toBe(6));
+    trySnapshot(session);
+    await waitFor(() => expect(snapshotsSent(ws)).toEqual([7]));
+    expect(cursorOf(session)).toBe(7);
+
+    // A reconnect resumes after it, rather than from the orphan again.
+    ws.serverClose(1006);
+    await waitFor(() => expect(lastWS()).not.toBe(ws), 3000);
+    const ws2 = lastWS();
+    ws2.open();
+    ws2.deliver(serverFrame(FT.JOIN_ACK, joinAckBody({ log_len: 7 })));
+    await waitFor(() => expect(syncFrom(ws2)).toEqual([7]));
+  });
+
+  it("from one member cannot push another member's large update out of reassembly", async () => {
+    for (const orphans of [0, 32, 200]) {
+      const { session, contentKey, ws } = await joined();
+      const paste = textUpdate("PASTE-" + "p".repeat(2000));
+      const parts = splitIntoParts(paste, Math.ceil(paste.length / 2) + 1, new Uint8Array(8).fill(0xaa));
+      expect(parts.length).toBe(2);
+      let i = 0;
+      await relay(ws, contentKey, HONEST, parts[0], i++);
+      for (let k = 0; k < orphans; k++) await relay(ws, contentKey, OTHER, orphanPart(k), i++);
+      await relay(ws, contentKey, HONEST, parts[1], i++);
+      await waitFor(() => expect(session.doc.value.includes("PASTE-")).toBe(true));
+    }
   });
 });

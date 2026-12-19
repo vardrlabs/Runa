@@ -185,12 +185,28 @@ const COMPLETED_PARTS_REMEMBERED = 256;
 /// rather than holding one entry per keystroke for the whole outage.
 const COMPACT_WHILE_OFFLINE_AT = 256;
 
+/// Split updates being put back together, across all senders, bound memory
+/// here; one sender may hold only a few at a time. An honest sender has one
+/// open at a time, so the per-sender bound only ever removes a sender's own,
+/// and one member's orphaned parts cannot push out another member's update.
+/// Through 0.5.5 the bound was 32 groups in all, oldest first, so a member
+/// who sent 32 one-part orphans between the parts of someone else's large
+/// paste made every receiver drop the paste, live and on every replay.
 const REASSEMBLY_MAX_BYTES = 64 * 1024 * 1024;
-const REASSEMBLY_MAX_GROUPS = 32;
+const REASSEMBLY_MAX_GROUPS = 128;
+const REASSEMBLY_MAX_GROUPS_PER_SENDER = 4;
 /// A message whose parts stop arriving is abandoned after this long. Parts
 /// can be orphaned legitimately: a sender whose connection died mid-message,
 /// or a snapshot that compacted away the first parts of one already applied.
+/// Its log indexes then count as taken, as an unreadable entry's do: nobody
+/// can apply half an update, and a sender still holding it sends all of it
+/// again (SPLIT_RESTART_GAP_MS), so a snapshot covering them loses nothing.
 const REASSEMBLY_STALE_MS = 120_000;
+/// A split update whose parts stop going out for this long (a frozen tab, a
+/// machine asleep with its connection still up) starts again from its first
+/// part, well inside the time receivers wait for the next one. Without this a
+/// part sent after receivers had given the rest up could never complete.
+const SPLIT_RESTART_GAP_MS = 60_000;
 
 /// A DOC_UPDATE too large for one frame travels as parts. Each part's
 /// plaintext opens with a length no real payload can have, so a client that
@@ -256,6 +272,18 @@ export function readPart(plaintext: Uint8Array): Part | null {
   return { id, index, total, data: plaintext.slice(PART_HEADER_LEN, PART_HEADER_LEN + len) };
 }
 
+function hex(b: Uint8Array): string {
+  let out = "";
+  for (const x of b) out += x.toString(16).padStart(2, "0");
+  return out;
+}
+
+/// Lexicographic order of two equal-length number lists.
+function compareRanks(a: number[], b: number[]): number {
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] - b[i];
+  return 0;
+}
+
 /// One update this client has written, held until the room has stored it.
 interface Pending {
   wrapped: Uint8Array;
@@ -267,16 +295,20 @@ interface Pending {
   sent: number;
   /// The log refused it. Resending cannot help.
   refused: boolean;
+  /// For a split update: when its last part went out on this connection.
+  partAt?: number;
 }
 
 interface Group {
+  /// Hex of the peer id whose part started it, for the per-sender bound.
+  sender: string;
   total: number;
   parts: (Uint8Array | undefined)[];
   have: number;
   bytes: number;
   at: number;
   /// Log indexes of the entries that carried these parts, reported once the
-  /// whole update has been applied.
+  /// whole update has been applied, or once it is given up.
   indexes: number[];
 }
 
@@ -328,6 +360,8 @@ export class RunaSocket {
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
   private reassembly = new Map<string, Group>();
   private reassemblyBytes = 0;
+  /// The log the half-received updates above came from (amendment I).
+  private reassemblyLog: string | null = null;
   private completedParts: string[] = [];
   private completedPartsSet = new Set<string>();
   private indexed = false;
@@ -558,9 +592,7 @@ export class RunaSocket {
     }
     this.outbox = [];
     this.inflight = [];
-    for (const g of this.reassembly.values()) for (const p of g.parts) p?.fill(0);
-    this.reassembly.clear();
-    this.reassemblyBytes = 0;
+    this.clearReassembly();
     this.stopLiveness();
   }
 
@@ -761,7 +793,29 @@ export class RunaSocket {
       this.heartbeat = ack.heartbeat === true;
       this.limits = limitsFrom(ack.limits);
       this.bucket = { frames: this.limits.framesPerSec, bytes: this.limits.bytesPerSec, at: performance.now() };
-      for (const item of this.outbox) item.sent = item.acked;
+      // A split update goes out whole again, every part, acknowledged or not.
+      // Receivers may have given up what they had of it (REASSEMBLY_STALE_MS)
+      // and counted those entries, and a snapshot may have covered them, so
+      // completing it must not depend on parts sent before. Through 0.5.5
+      // only the unacknowledged parts went out, which could never complete
+      // once receivers had dropped the rest. Receivers that still hold the
+      // earlier parts ignore the copies.
+      for (const item of this.outbox) {
+        if (item.parts) {
+          item.sent = 0;
+          item.acked = 0;
+          item.partAt = undefined;
+        } else {
+          item.sent = item.acked;
+        }
+      }
+      // Half-received updates from a log that has been replaced (a room
+      // brought back after a restart) carry that log's indexes, which must
+      // never be counted against the new one.
+      if (ack.log_id !== undefined) {
+        if (this.reassemblyLog !== null && ack.log_id !== this.reassemblyLog) this.clearReassembly();
+        this.reassemblyLog = ack.log_id;
+      }
       this.compactOutbox();
       if (this.acksEnabled || this.heartbeat) this.startLiveness();
       this.events.onJoinAck(ack);
@@ -941,7 +995,7 @@ export class RunaSocket {
         let taken: number[];
         try {
           const pt = await decryptEnvelope(key, bytes.slice(0, HEADER_LEN), senderId, body);
-          const accepted = this.acceptPlaintext(pt, index);
+          const accepted = this.acceptPlaintext(pt, index, senderId);
           if (accepted.whole) this.events.onDocUpdate(senderId, accepted.whole);
           taken = accepted.taken;
         } catch {
@@ -1054,10 +1108,14 @@ export class RunaSocket {
   /// sends them. Returns a whole update to apply, or null while a split one is
   /// still arriving, and the log indexes that are taken in once it is applied.
   ///
-  /// An incomplete split update holds back its indexes, and so every snapshot
-  /// from its first part on, for as long as it stays incomplete. That is the
-  /// price of never claiming to cover half of something.
-  private acceptPlaintext(pt: Uint8Array, index: number | null): { whole: Uint8Array | null; taken: number[] } {
+  /// An incomplete split update holds back its indexes, and so the watermark
+  /// at its first part, until it completes or is given up. Given up, its
+  /// indexes count as taken (`abandonGroup`).
+  private acceptPlaintext(
+    pt: Uint8Array,
+    index: number | null,
+    sender: Uint8Array,
+  ): { whole: Uint8Array | null; taken: number[] } {
     const own = index === null ? [] : [index];
     if (!isPart(pt)) return { whole: pt, taken: own };
     const part = readPart(pt);
@@ -1067,15 +1125,26 @@ export class RunaSocket {
     let group = this.reassembly.get(part.id);
     if (group && group.total !== part.total) return { whole: null, taken: own };
     if (!group) {
-      group = { total: part.total, parts: new Array(part.total), have: 0, bytes: 0, at: performance.now(), indexes: [] };
+      group = {
+        sender: hex(sender),
+        total: part.total,
+        parts: new Array(part.total),
+        have: 0,
+        bytes: 0,
+        at: performance.now(),
+        indexes: [],
+      };
       this.reassembly.set(part.id, group);
     }
     group.indexes.push(...own);
+    // Any part keeps it alive, one already held too: a sender starting again
+    // from its first part (SPLIT_RESTART_GAP_MS) resends parts this one has,
+    // and the group must not lapse while they arrive.
+    group.at = performance.now();
     if (group.parts[part.index]) return { whole: null, taken: [] };
     group.parts[part.index] = part.data;
     group.have += 1;
     group.bytes += part.data.length;
-    group.at = performance.now();
     this.reassemblyBytes += part.data.length;
     if (group.have < group.total) {
       this.enforceReassemblyBounds(part.id);
@@ -1095,25 +1164,87 @@ export class RunaSocket {
     this.reassemblyBytes -= group.bytes;
   }
 
+  /// Give a split update up, and count the entries its parts came in as
+  /// taken. Through 0.5.5 they were dropped with it and never counted, so the
+  /// watermark stopped at the first of them for good: no snapshot covered
+  /// anything after it, every sync resumed from it and replayed it, and the
+  /// room's log grew until it refused edits. One part from a tab closed
+  /// halfway through a large paste was enough.
+  ///
+  /// Counting them cannot lose text. A snapshot holds the whole document,
+  /// and what these parts held is not readable without the rest. The rest
+  /// can only come from the sender, which keeps the update until every part
+  /// is stored and sends every part again on a new connection or after a
+  /// stall, at later indexes than these, so it completes from those alone.
+  private abandonGroup(id: string, group: Group): void {
+    this.dropGroup(id, group);
+    for (const p of group.parts) p?.fill(0);
+    if (group.indexes.length) this.events.onEntriesTaken?.(group.indexes);
+  }
+
+  /// Forget every half-received update without counting anything: for a log
+  /// that has been replaced, whose indexes mean nothing in the new one.
+  private clearReassembly(): void {
+    for (const g of this.reassembly.values()) for (const p of g.parts) p?.fill(0);
+    this.reassembly.clear();
+    this.reassemblyBytes = 0;
+  }
+
   private pruneReassembly(): void {
     const now = performance.now();
     for (const [id, g] of this.reassembly) {
-      if (now - g.at > REASSEMBLY_STALE_MS) this.dropGroup(id, g);
+      if (now - g.at > REASSEMBLY_STALE_MS) this.abandonGroup(id, g);
     }
   }
 
+  /// Keep reassembly inside its bounds after `current` grew. A sender over
+  /// its own bound loses its own least recently fed group. Over the bounds
+  /// for everyone, the sender holding the most (groups, or bytes when bytes
+  /// are the pressure) loses one first, and among equals the smallest and
+  /// then the least recently fed group goes, so a large update from someone
+  /// else outlasts a crowd of small orphans.
   private enforceReassemblyBounds(current: string): void {
-    while (this.reassembly.size > REASSEMBLY_MAX_GROUPS || this.reassemblyBytes > REASSEMBLY_MAX_BYTES) {
+    const cur = this.reassembly.get(current);
+    if (!cur) return;
+    for (;;) {
       let oldest: [string, Group] | null = null;
+      let count = 0;
       for (const e of this.reassembly) {
-        if (e[0] !== current && (!oldest || e[1].at < oldest[1].at)) oldest = e;
+        if (e[1].sender !== cur.sender || e[0] === current) continue;
+        count += 1;
+        if (!oldest || e[1].at < oldest[1].at) oldest = e;
       }
-      if (!oldest) {
-        const g = this.reassembly.get(current);
-        if (g) this.dropGroup(current, g);
+      if (!oldest || count < REASSEMBLY_MAX_GROUPS_PER_SENDER) break;
+      this.abandonGroup(oldest[0], oldest[1]);
+    }
+    while (this.reassembly.size > REASSEMBLY_MAX_GROUPS || this.reassemblyBytes > REASSEMBLY_MAX_BYTES) {
+      const byBytes = this.reassemblyBytes > REASSEMBLY_MAX_BYTES;
+      const load = new Map<string, { groups: number; bytes: number }>();
+      for (const g of this.reassembly.values()) {
+        const l = load.get(g.sender) ?? { groups: 0, bytes: 0 };
+        l.groups += 1;
+        l.bytes += g.bytes;
+        load.set(g.sender, l);
+      }
+      const rank = (g: Group): number[] => {
+        const l = load.get(g.sender)!;
+        return byBytes ? [l.bytes, -g.at] : [l.groups, -g.bytes, -g.at];
+      };
+      let victim: [string, Group] | null = null;
+      let victimRank: number[] = [];
+      for (const e of this.reassembly) {
+        if (e[0] === current) continue;
+        const r = rank(e[1]);
+        if (!victim || compareRanks(r, victimRank) > 0) {
+          victim = e;
+          victimRank = r;
+        }
+      }
+      if (!victim) {
+        this.abandonGroup(current, cur);
         return;
       }
-      this.dropGroup(oldest[0], oldest[1]);
+      this.abandonGroup(victim[0], victim[1]);
     }
   }
 
@@ -1147,14 +1278,22 @@ export class RunaSocket {
   }
 
   /// Whether a snapshot taken now would cover what it claims to: joined, with
-  /// nothing of ours still unstored and nothing of anyone's half-received.
+  /// nothing of ours still unstored and, without indexes, nothing of anyone's
+  /// half-received.
+  ///
+  /// Against a server sending indexes, a half-received update does not stop
+  /// a snapshot: its parts are not counted, so the watermark, which is what a
+  /// snapshot covers, stays below its first part anyway. Waiting for it as
+  /// well let a member who kept one orphaned part open at all times stop
+  /// every snapshot. Without indexes the cover is an estimate, and waiting is
+  /// what keeps it honest.
   readyForSnapshot(): boolean {
     this.pruneReassembly();
     return (
       this.canSendDocuments() &&
       this.outbox.length === 0 &&
       this.inflight.length === 0 &&
-      this.reassembly.size === 0
+      (this.indexed || this.reassembly.size === 0)
     );
   }
 
@@ -1166,6 +1305,22 @@ export class RunaSocket {
     const room = this.limits.maxFrameBytes - DOC_FRAME_OVERHEAD - PART_HEADER_LEN - 255;
     item.parts = splitIntoParts(item.wrapped, Math.max(1024, Math.min(room, Math.floor(this.limits.bytesPerSec / 2))), id);
     return item.parts;
+  }
+
+  /// Called as each frame goes out. A split update whose previous part went
+  /// out longer than SPLIT_RESTART_GAP_MS ago (the tab was frozen, or the
+  /// machine slept with the connection up) starts again from its first part:
+  /// receivers may have given up on it before this part arrived. Acks still
+  /// due for parts already in flight are counted off first, so the update
+  /// leaves the outbox only once every part of the new round is stored.
+  private restartIfStalled(item: Pending): void {
+    if (!item.parts) return;
+    const now = performance.now();
+    const last = item.partAt;
+    item.partAt = now;
+    if (last === undefined || now - last <= SPLIT_RESTART_GAP_MS || !this.outbox.includes(item)) return;
+    item.sent = 0;
+    item.acked = -this.inflight.filter((e) => e.item === item).length;
   }
 
   private removeFromOutbox(item: Pending): void {
@@ -1307,6 +1462,7 @@ export class RunaSocket {
           this.events.onUpdatesStored?.(1);
           if (item.acked >= this.framesFor(item).length) this.removeFromOutbox(item);
         }
+        this.restartIfStalled(item);
       }
     } finally {
       this.pumping = false;

@@ -252,7 +252,15 @@ window were lost, and nothing noticed.
   padding to a 256-byte bucket. The marker is larger than any real length
   prefix, so a client that predates parts drops one as corrupt rather than
   applying half an update. Receivers apply the update once every part has
-  arrived, and do not take a snapshot while any message is incomplete.
+  arrived. A receiver gives a message up when no part of it has arrived for
+  two minutes, holds at most four unfinished messages per sender (dropping
+  that sender's oldest first) and 128 messages or 64 MiB in all (dropping
+  from the sender holding the most first). Without indexes (amendment H) it takes no
+  snapshot while any message is incomplete. A sender sends every part of a
+  message again on each new connection, acknowledged or not, and starts again
+  from the first part when more than a minute passed since its previous part
+  went out, so completing a message never depends on a part a receiver may
+  have given up. Receivers ignore a part they already hold.
 
 The server writes DOC_ACK straight to the sender's socket rather than through
 its outbound queue, so a queue full of log replay cannot cost a client its
@@ -306,10 +314,13 @@ refused.
 - The client counts an entry once its content is in the document: applied,
   its own and acknowledged (DOC_ACK already carries the index), or covered by
   a snapshot it applied. An entry nobody can decrypt counts as well, since
-  nothing will ever read it. A part of a split update counts only when the
-  whole update has been applied, so an incomplete one holds back every
-  snapshot after its first part. The snapshot index is the length of the
-  unbroken run from zero, and sync requests resume from it.
+  nothing will ever read it. A part of a split update counts when the whole
+  update has been applied, or when the receiver gives the update up
+  (amendment E), so an incomplete one holds back every snapshot after its
+  first part only while it can still complete. Through 0.5.5 a part given up
+  was never counted, and held the watermark for the room's life. The snapshot
+  index is the length of the unbroken run from zero, and sync requests resume
+  from it.
 - The index is written by the server and is outside the AEAD. A server that
   lied about it could make a snapshot cover entries the client never saw, and
   those would be lost. That is no new power, since it holds the log and can drop any
