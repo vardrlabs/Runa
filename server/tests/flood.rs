@@ -270,6 +270,7 @@ fn tap(ws: Ws) -> (futures_util::stream::SplitSink<Ws, Message>, tokio::sync::mp
 /// What a member who reads at `bytes_per_sec` has received.
 #[derive(Default)]
 struct Reader {
+    bytes: AtomicUsize,
     updates: AtomicUsize,
     presence: AtomicUsize,
     closed: std::sync::atomic::AtomicBool,
@@ -289,19 +290,31 @@ fn read_at(ws: Ws, bytes_per_sec: usize) -> Arc<Reader> {
     seen
 }
 
+/// Reads at `bytes_per_sec` on average: it sleeps only once it is ahead of
+/// that rate. It used to sleep after every frame for that frame's share of a
+/// second, which the timer rounds up to a millisecond, so a stream of small
+/// frames (join and leave notices) was read at a thousand frames a second,
+/// well under the rate it claimed, and less under CPU load.
 fn read_half_at(mut rx: futures_util::stream::SplitStream<Ws>, bytes_per_sec: usize) -> Arc<Reader> {
     let seen = Arc::new(Reader::default());
     let out = seen.clone();
     tokio::spawn(async move {
+        let t0 = tokio::time::Instant::now();
+        let mut read = 0usize;
         while let Some(msg) = rx.next().await {
             match msg {
                 Ok(Message::Binary(b)) => {
+                    out.bytes.fetch_add(b.len(), Ordering::SeqCst);
                     match b[3] {
                         FT_DOC_UPDATE => out.updates.fetch_add(1, Ordering::SeqCst),
                         FT_AWARENESS => out.presence.fetch_add(1, Ordering::SeqCst),
                         _ => 0,
                     };
-                    tokio::time::sleep(Duration::from_secs_f64(b.len() as f64 / bytes_per_sec as f64)).await;
+                    read += b.len();
+                    let due = t0 + Duration::from_secs_f64(read as f64 / bytes_per_sec as f64);
+                    if due > tokio::time::Instant::now() + Duration::from_millis(2) {
+                        tokio::time::sleep_until(due).await;
+                    }
                 }
                 Ok(Message::Close(_)) | Err(_) => break,
                 Ok(_) => {}
@@ -388,8 +401,12 @@ fn flood(puppets: &mut [Puppet], make: impl Fn() -> Message + Clone + Send + 'st
         let mut tx = p.tx.take().expect("one flood at a time");
         let make = make.clone();
         handles.push(tokio::spawn(async move {
+            // A send fails at once on a closed socket, without yielding, so
+            // carrying on would spin a core for good.
             for _ in 0..count {
-                let _ = tx.send(make()).await;
+                if tx.send(make()).await.is_err() {
+                    break;
+                }
             }
             tx
         }));
@@ -791,8 +808,9 @@ async fn a_connection_whose_frame_is_held_is_told_so() {
 /// churning connections on top of edits at the room's budget dropped a
 /// member who reads faster than that budget. A join now pays for both events
 /// out of the room's budget before it is let in, waiting its turn like a
-/// frame. The churn here is paced to about a thousand joins a second, so the
-/// test does not use up the machine's loopback ports.
+/// frame. The churn's sockets close with a reset so they leave nothing in
+/// TIME_WAIT: the test must not use up the machine's loopback ports. The reader paces itself by the bytes it has read (see
+/// `read_half_at`), so it keeps up with the room under CPU load too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn join_churn_cannot_push_out_a_member_who_keeps_up_with_the_room() {
     let (server, _) = spawn(runa_server::config::Config { max_conns_per_ip: 256, ..deployed() }).await;
@@ -802,7 +820,7 @@ async fn join_churn_cannot_push_out_a_member_who_keeps_up_with_the_room() {
     let (v, v_ack) = join_on(connect_narrow(&server, &k.room).await, &k, &[2; 32], json!({})).await;
     let v_id = v_ack["peer_id"].as_str().unwrap().to_string();
     // A little faster than the room may send.
-    let v_seen = read_at(v, 21 * MIB / 20);
+    let v_seen = read_at(v, 51 * MIB / 50);
 
     let mut ps = puppets(&server, &k, 4, Arc::new(AtomicUsize::new(0))).await;
     let room = k.room.clone();
@@ -813,11 +831,15 @@ async fn join_churn_cannot_push_out_a_member_who_keeps_up_with_the_room() {
     for i in 0..8u8 {
         let (server, k, churned, stop) = (server.clone(), k.clone(), churned.clone(), stop.clone());
         loops.push(tokio::spawn(async move {
-            let url = format!("{}/socket/{}", server.replacen("http://", "ws://", 1), k.room);
+            let addr: SocketAddr = server.trim_start_matches("http://").parse().unwrap();
+            let url = format!("ws://{addr}/socket/{}", k.room);
             let body = json!({ "auth_key": B64.encode(k.auth), "pubkey": B64.encode([100 + i; 32]) });
             while !stop.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(8)).await;
-                let Ok((mut ws, _)) = tokio_tungstenite::connect_async(url.as_str()).await else { continue };
+                let Ok(stream) = tokio::net::TcpSocket::new_v4().unwrap().connect(addr).await else { continue };
+                stream.set_zero_linger().unwrap();
+                let Ok((mut ws, _)) = tokio_tungstenite::client_async(url.as_str(), tokio_tungstenite::MaybeTlsStream::Plain(stream)).await else {
+                    continue;
+                };
                 if ws.send(json_frame(&k.room, FT_JOIN, body.clone())).await.is_err() {
                     continue;
                 }
@@ -830,11 +852,11 @@ async fn join_churn_cannot_push_out_a_member_who_keeps_up_with_the_room() {
                         break;
                     }
                 }
-                let _ = ws.close(None).await;
+                drop(ws);
             }
         }));
     }
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
     stop.store(true, Ordering::SeqCst);
     for l in loops {
         let _ = l.await;
@@ -843,7 +865,11 @@ async fn join_churn_cannot_push_out_a_member_who_keeps_up_with_the_room() {
         h.abort();
     }
     let in_room = roster(&mut m_tx, &mut m_seen, &k.room).await.contains(&v_id);
-    eprintln!("{} joins in 6 s; V in the room: {in_room}", churned.load(Ordering::SeqCst));
+    eprintln!(
+        "{} joins in 10 s; V in the room: {in_room}; V read {:.2} MiB/s",
+        churned.load(Ordering::SeqCst),
+        v_seen.bytes.load(Ordering::SeqCst) as f64 / 10.0 / MIB as f64
+    );
     assert!(in_room, "the churn pushed V out of the room");
     assert!(!v_seen.closed.load(Ordering::SeqCst), "V was closed");
 }
