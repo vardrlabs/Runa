@@ -751,7 +751,9 @@ digest, or a digest but no peer, a verifier whose bytes are all the same, as at
 room creation, and a config larger than a new room's. In one step with the
 room's epoch and peer list locked, the same lock as an EPOCH_KEY step, it then
 makes every check that needs no signature: the header epoch equals the room's
-current epoch; the sender is one of the voters; a request from the sender was
+current epoch; the new verifier differs from the room's current one, since a
+commit always makes a new way in and one that kept the old link would let
+whoever it shut out come back under that link; the sender is one of the voters; a request from the sender was
 recorded within the last 150 seconds; the named target, if it is still
 connected, holds the signing key whose digest the clear part names; the voters
 are distinct, connected, not the target, and connected before that request

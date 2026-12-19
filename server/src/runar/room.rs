@@ -601,6 +601,7 @@ fn check_commit(
     root: Option<u32>,
     target: Option<Target>,
     voters: &[([u8; 16], Vec<u8>)],
+    new_verifier: &[u8; 32],
     sender: [u8; 16],
     now: Instant,
 ) -> Result<(), Refusal> {
@@ -612,6 +613,17 @@ fn check_commit(
     }
     if root.is_some_and(|r| r != epochs.state.root_epoch()) {
         return Err(Refusal::WrongRoot);
+    }
+    // A commit's removal frees a slot without counting as a departure for
+    // the purge cohort (amendment A), because the people it shuts out cannot
+    // come back under the old link. That holds only if the link changes.
+    if epochs
+        .access
+        .verifier
+        .as_ref()
+        .is_some_and(|v| crate::heimdall::verifier::constant_time_eq(v.expose_secret(), new_verifier))
+    {
+        return Err(Refusal::SameWayIn);
     }
     // Only someone who approved may send the commit. The person being
     // removed, or anyone who arrived during the vote, sees every vote go by
@@ -1107,6 +1119,7 @@ impl Room {
         header_epoch: u32,
         target: Option<Target>,
         voter_ids: &[[u8; 16]],
+        new_verifier: &[u8; 32],
         sender: [u8; 16],
         now: Instant,
     ) -> Result<(u32, Vec<([u8; 16], Vec<u8>)>), Refusal> {
@@ -1118,7 +1131,7 @@ impl Room {
             .iter()
             .map(|id| (*id, live(&peers, id).and_then(|p| p.pubkey.clone()).unwrap_or_default()))
             .collect();
-        check_commit(&epochs, &peers, header_epoch, None, target, &voters, sender, now)?;
+        check_commit(&epochs, &peers, header_epoch, None, target, &voters, new_verifier, sender, now)?;
         Ok((epochs.state.root_epoch(), voters))
     }
 
@@ -1151,7 +1164,7 @@ impl Room {
     ) -> Result<u32, Refusal> {
         let mut epochs = self.epochs.lock().unwrap();
         let mut peers = self.peers.lock().unwrap();
-        check_commit(&epochs, &peers, r.at_epoch, Some(r.root), r.target, &r.voters, sender, now)?;
+        check_commit(&epochs, &peers, r.at_epoch, Some(r.root), r.target, &r.voters, &r.verifier, sender, now)?;
         if !epochs.state.reroot(r.at_epoch, now) {
             return Err(Refusal::LastEpoch);
         }
@@ -2692,13 +2705,16 @@ mod evict_tests {
 
     /// A commit at header epoch `at` whose votes name `at` as the root: the
     /// shape of a commit in a room that has not stepped since its last root.
+    /// Each epoch's commit makes its own new link, as a real one does; the
+    /// first makes `NEW_AUTH`.
     fn reroot(at: u32, target: Option<Target>, voters: &[(&Member, u8)]) -> ReRoot {
+        let auth = if at == 0 { NEW_AUTH } else { [0xB2u8.wrapping_add(at as u8); 32] };
         ReRoot {
             at_epoch: at,
             root: at,
             target,
             voters: voters.iter().map(|(m, n)| (m.id, key(*n))).collect(),
-            verifier: hash_auth_key(&NEW_AUTH),
+            verifier: hash_auth_key(&auth),
             salt: NEW_SALT,
             config_blob: Some(Bytes::from_static(b"new-config")),
         }
@@ -2731,6 +2747,35 @@ mod evict_tests {
         let _late = member(&r, 4, true);
         assert_eq!(r.note_purge_ack("consensus", a.id), PurgeAckStatus::Pending);
         assert_eq!(r.note_purge_ack("consensus", b.id), PurgeAckStatus::AllAcked("consensus".into()));
+    }
+
+    /// Review r3 G1: a "link change" that keeps the old link. M kept A out
+    /// with a full room, then freed the filler's slot by a commit of its own
+    /// whose new verifier was the current one: the removal neither voided the
+    /// shred record nor counted as a departure, A came back as a newcomer
+    /// under the same link, and M purged. A commit always makes a new way in,
+    /// so one that names the current verifier is refused, before any
+    /// signature is checked.
+    #[test]
+    fn a_commit_that_keeps_the_current_link_is_refused() {
+        let r = room_for(3);
+        let m = member(&r, 1, true);
+        let a = member(&r, 2, true);
+        let p = member(&r, 3, true);
+        r.remove_peer(&a.id);
+        let f = member(&r, 4, true);
+        r.note_evict_request(m.id);
+        let frame = Bytes::from(vec![0xC0u8; 40]);
+        let mut rr = reroot(0, target(f.id, 4), &[(&m, 1), (&p, 3)]);
+        rr.verifier = hash_auth_key(&OLD_AUTH);
+        assert_eq!(
+            r.admit_commit(0, target(f.id, 4), &[m.id, p.id], &hash_auth_key(&OLD_AUTH), m.id, Instant::now()),
+            Err(Refusal::SameWayIn),
+            "refused before any signature is checked"
+        );
+        assert_eq!(commit(&r, &rr, &frame, m.id), Err(Refusal::SameWayIn), "a commit must change the link");
+        assert_eq!((r.epoch(), r.root_epoch()), (0, 0));
+        assert_eq!(r.peer_count(), 3, "the filler was not removed");
     }
 
     /// A connection a commit removes on purpose cannot come back under the
@@ -3287,14 +3332,14 @@ mod evict_tests {
         let t = member(&r, 3, true);
         let now = Instant::now();
         let tg = target(t.id, 3);
-        assert_eq!(r.admit_commit(0, tg, &[a.id, b.id], a.id, now), Err(Refusal::NoOpenRequest));
+        assert_eq!(r.admit_commit(0, tg, &[a.id, b.id], &hash_auth_key(&NEW_AUTH), a.id, now), Err(Refusal::NoOpenRequest));
         r.note_evict_request(a.id);
-        assert_eq!(r.admit_commit(1, tg, &[a.id, b.id], a.id, now), Err(Refusal::WrongEpoch));
-        assert_eq!(r.admit_commit(0, tg, &[b.id], t.id, now), Err(Refusal::SenderNotVoter));
-        assert_eq!(r.admit_commit(0, tg, &[a.id; 32], a.id, now), Err(Refusal::DuplicateVoter));
-        assert_eq!(r.admit_commit(0, tg, &[a.id], a.id, now), Err(Refusal::MissingVoter));
-        assert_eq!(r.admit_commit(0, tg, &[a.id, [0xEE; 16]], a.id, now), Err(Refusal::VoterAbsent));
-        assert_eq!(r.admit_commit(0, tg, &[b.id, a.id], a.id, now), Ok((0, vec![(b.id, key(2)), (a.id, key(1))])));
+        assert_eq!(r.admit_commit(1, tg, &[a.id, b.id], &hash_auth_key(&NEW_AUTH), a.id, now), Err(Refusal::WrongEpoch));
+        assert_eq!(r.admit_commit(0, tg, &[b.id], &hash_auth_key(&NEW_AUTH), t.id, now), Err(Refusal::SenderNotVoter));
+        assert_eq!(r.admit_commit(0, tg, &[a.id; 32], &hash_auth_key(&NEW_AUTH), a.id, now), Err(Refusal::DuplicateVoter));
+        assert_eq!(r.admit_commit(0, tg, &[a.id], &hash_auth_key(&NEW_AUTH), a.id, now), Err(Refusal::MissingVoter));
+        assert_eq!(r.admit_commit(0, tg, &[a.id, [0xEE; 16]], &hash_auth_key(&NEW_AUTH), a.id, now), Err(Refusal::VoterAbsent));
+        assert_eq!(r.admit_commit(0, tg, &[b.id, a.id], &hash_auth_key(&NEW_AUTH), a.id, now), Ok((0, vec![(b.id, key(2)), (a.id, key(1))])));
     }
 
     /// Review M4: once a restart ticket has been read, neither a step nor a
@@ -3312,7 +3357,7 @@ mod evict_tests {
         assert_eq!(r.step_epoch(1, Instant::now(), Duration::ZERO, &step, b.id, &Bytes::from_static(ERR_KX_LESS)), Offer::Refused);
         let frame = Bytes::from(vec![0u8; 40]);
         assert_eq!(commit(&r, &reroot(0, None, &[(&a, 1), (&b, 2)]), &frame, a.id), Err(Refusal::HandedOver));
-        assert_eq!(r.admit_commit(0, None, &[a.id, b.id], a.id, Instant::now()), Err(Refusal::HandedOver));
+        assert_eq!(r.admit_commit(0, None, &[a.id, b.id], &hash_auth_key(&NEW_AUTH), a.id, Instant::now()), Err(Refusal::HandedOver));
         assert_eq!((r.epoch(), r.root_epoch()), (0, 0));
         assert_eq!(r.check_auth(&OLD_AUTH), Some(0));
     }

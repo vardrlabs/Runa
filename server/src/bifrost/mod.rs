@@ -933,7 +933,7 @@ async fn process_frame(
             // which every vote names, and each voter's signing key.
             let now = std::time::Instant::now();
             let voter_ids: Vec<[u8; 16]> = clear.votes.iter().map(|v| v.voter).collect();
-            let Ok((root, voters)) = room.admit_commit(header.epoch, clear.target, &voter_ids, sender, now) else {
+            let Ok((root, voters)) = room.admit_commit(header.epoch, clear.target, &voter_ids, &clear.new_verifier, sender, now) else {
                 return Ok(());
             };
             // Then the work is paid for: one token per signature, from this
