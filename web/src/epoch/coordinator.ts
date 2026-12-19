@@ -207,6 +207,13 @@ export class EpochCoordinator {
     }
   }
 
+  /// A frame from `peerId` opened under `epoch`'s key. A key above the root
+  /// is one only a handover or a step can have given it, so a newcomer seen
+  /// writing under one needs no handover from this member.
+  memberReads(peerId: Uint8Array, epoch: number): void {
+    if (epoch > this.d.keyring.rootEpoch) this.handovers.delete(hex(peerId));
+  }
+
   restartNotice(inSecs: number): void {
     this.tracker.noteRestartNotice(this.d.now(), inSecs);
   }
@@ -574,13 +581,13 @@ export class EpochCoordinator {
     if (!body.wraps.some((w) => eq(w.p, me))) {
       // Its sender chose the confirmation, so a member holding the link could
       // hand a newcomer secrets of its own with a confirmation to match. One
-      // that is not the room's is shown, and this member still sends its own.
-      if (body.to === cur.epoch && !confirmsEqual(body.confirm, cur.confirm)) {
-        this.d.status("refused");
-        return;
-      }
-      // Someone has already looked after this newcomer.
-      for (const w of body.wraps) this.handovers.delete(hex(w.p));
+      // that is not the room's is shown.
+      if (body.to === cur.epoch && !confirmsEqual(body.confirm, cur.confirm)) this.d.status("refused");
+      // Either way this member still sends its own when its turn comes: it
+      // cannot open someone else's wrap, so it cannot tell whether that one
+      // opens, and a member that sent junk under the room's confirmation
+      // would otherwise keep the newcomer out without anyone being told. The
+      // turn is dropped once the newcomer is seen reading (`memberReads`).
       return;
     }
     if (body.to === cur.epoch && body.root === ring.rootEpoch && !confirmsEqual(body.confirm, cur.confirm)) {

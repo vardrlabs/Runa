@@ -321,6 +321,27 @@ describe("Session.create wiring: eviction frames and votes", () => {
     expect(stepped).toHaveBeenCalledTimes(1);
   });
 
+  it("says hello once a wait for keys ends, and not on an ordinary step (audit J3)", async () => {
+    const { session, socket } = await joined();
+    const announce = vi.spyOn(session, "announcePresence");
+    session.keysAdopted(1);
+    expect(announce).not.toHaveBeenCalled();
+    const s = socket as unknown as { isAwaitingKeys: boolean; adoptEpoch: (e: number) => void };
+    s.isAwaitingKeys = true;
+    s.adoptEpoch = () => {
+      s.isAwaitingKeys = false;
+    };
+    session.keysAdopted(2);
+    expect(announce).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells the epoch coordinator which epoch a member's frame opened under (audit J3)", async () => {
+    const { session, socket, a } = await joined();
+    const reads = vi.spyOn(session.coordinator, "memberReads");
+    (socket.events as unknown as { onOpened: (s: Uint8Array, e: number) => void }).onOpened(a.peerId, 3);
+    expect(reads).toHaveBeenCalledWith(a.peerId, 3);
+  });
+
   it("says in a shared room that its passphrase changed when the tab was left out", async () => {
     const { seen, evictDeps } = await joined({ wayKind: "pass" });
     evictDeps.leftOut();

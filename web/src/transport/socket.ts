@@ -73,6 +73,9 @@ export interface SocketEvents {
   /// one sealed under the old root and delivered late (amendment K).
   onSnapshot(sender: Uint8Array, covers: bigint, envelope: Uint8Array, epoch: number): void;
   onAwareness(sender: Uint8Array, plaintext: Uint8Array): void;
+  /// A live frame from `sender` opened under `epoch`'s key: the sender holds
+  /// that key (amendment J uses it to stop handing a newcomer keys).
+  onOpened?(sender: Uint8Array, epoch: number): void;
   onShredFrame(frameType: number, sender: Uint8Array, plaintext: Uint8Array): void;
   onPeerJoin(entry: RosterEntry): void;
   onPeerLeave(peerId: Uint8Array, reason?: number): void;
@@ -965,6 +968,7 @@ export class RunaSocket {
             env.body,
           );
           this.events.onAwareness(senderId, pt);
+          this.events.onOpened?.(senderId, header.epoch);
         } catch {
           return;
         }

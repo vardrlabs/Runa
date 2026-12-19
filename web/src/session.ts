@@ -554,6 +554,7 @@ export class Session {
           sessionRef?.handleRemoteUpdate(envelope) ?? void sender,
         onSnapshot: (sender, covers, blob, epoch) => sessionRef?.handleSnapshot(sender, covers, blob, epoch),
         onAwareness: (sender, pt) => sessionRef?.awareness?.receive(sender, pt),
+        onOpened: (sender, epoch) => sessionRef?.coordinator?.memberReads(sender, epoch),
         onShredFrame: (ft, sender, pt) => void sessionRef?.handleShredFrame(ft, sender, pt),
         onPeerJoin: (entry) => peerJoined(entry, true),
         onPeerLeave: (peerId, reason) => peerLeft(peerId, reason),
@@ -887,7 +888,12 @@ export class Session {
 
   /// A step or handover has given this tab the keys for `epoch`.
   keysAdopted(epoch: number): void {
+    const waited = this.socket.isAwaitingKeys;
     this.socket.adoptEpoch(epoch);
+    // A tab handed the keys says hello at once: it sent nothing while it
+    // waited, and a presence frame under the room's key is how the members
+    // still due to hand it the keys learn that they need not.
+    if (waited && !this.socket.isAwaitingKeys) void this.announcePresence();
     // A step does not end a vote, but a commit this tab sent before it names
     // an epoch the room has left, and is built again (amendment K). Called
     // from inside the task that applied the step, so it is only queued.

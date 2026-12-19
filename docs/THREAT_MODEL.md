@@ -200,7 +200,13 @@ What that buys is narrow, so here it is exactly:
 A peer who joins after a rotation still gets the whole history. A member who is
 present hands them the secrets drawn since the room began, and they derive each
 key from their own link or passphrase. Until that happens, the room shows them
-that it is waiting for a member.
+that it is waiting for a member. Every member hands them over in turn, ten
+seconds apart, until someone receives a frame the newcomer sealed under the
+room's current key, so one member cannot keep a newcomer out by sending them a
+handover that does not open: the newcomer shows that one as refused, and the
+next member's lets them in. A newcomer whose tab sends nothing at all, in a big
+room, is handed the secrets once by each member, which costs bandwidth and
+nothing else.
 
 Every rotation is signed, and it carries a confirmation value that each
 recipient recomputes from the key it derived. A peer who hands different

@@ -3,7 +3,7 @@
 // (one exclusive queue, applyReRoot calling coordinator.reRooted, PEER_LEAVE
 // reaching coordinator.memberLeft at once and evict.memberLeft on the queue),
 // behind a stand-in relay that applies the server's ordering rules. Each case
-// here was found by the December audit (epoch-j).
+// here was found by the December audit (epoch-j, J1 to J3).
 import { describe, expect, it } from "vitest";
 import { decryptWithExplicitNonce, encryptWithExplicitNonce } from "../crypto/aead";
 import { deriveChainKey } from "../crypto/epoch";
@@ -15,7 +15,7 @@ import { encodeHeader, FT, PROTOCOL_VERSION } from "../transport/frame";
 import { EpochCoordinator, type KeyStatus, type MemberView } from "./coordinator";
 import { encodeEpochKey } from "./frame";
 import { Keyring } from "./keyring";
-import { LEAVE_GRACE_MS, ROTATOR_FALLBACK_MS } from "./rotation";
+import { HANDOVER_FALLBACK_MS, LEAVE_GRACE_MS, ROTATOR_FALLBACK_MS } from "./rotation";
 
 const ROOM = new Uint8Array(16).fill(7);
 const IV = new Uint8Array(12).fill(1);
@@ -50,6 +50,8 @@ class Hub {
   pending: Promise<unknown>[] = [];
   /// Called right after a commit has been relayed: a peer closing at once.
   afterCommit: (() => void) | null = null;
+  /// Every EPOCH_KEY relayed.
+  log: { from: Peer; offer: "advanced" | "handover" }[] = [];
   /// While set, EPOCH_KEY frames are held here instead of relayed.
   captured: { from: Peer; h: Uint8Array; body: Uint8Array }[] | null = null;
 
@@ -68,8 +70,10 @@ class Hub {
     if (e === this.epoch + 1) {
       this.epoch = e;
       to = this.peers;
+      this.log.push({ from, offer: "advanced" });
     } else if (e === this.epoch) {
       to = this.peers.filter((p) => p !== from);
+      this.log.push({ from, offer: "handover" });
     } else return true;
     for (const p of to) this.pending.push(p.coord.receive(h, e, from.id, body));
     return true;
@@ -113,6 +117,12 @@ class Hub {
     for (const q of this.peers) if (q !== p) q.coord.memberJoined(view, true);
   }
 
+  /// A sealed frame from `from` opened under `epoch`'s key at every other
+  /// member, as the socket reports a presence frame it could read.
+  readable(from: Peer, epoch: number): void {
+    for (const p of this.peers) if (p !== from) p.coord.memberReads(from.id, epoch);
+  }
+
   async flush(): Promise<void> {
     while (this.pending.length) await this.pending.shift();
   }
@@ -129,6 +139,9 @@ class Hub {
     await this.flush();
   }
 
+  handoversFrom(peers: Peer[], since = 0): number {
+    return this.log.slice(since).filter((l) => l.offer === "handover" && peers.includes(l.from)).length;
+  }
 }
 
 let nextSeq = 1;
@@ -139,6 +152,9 @@ class Peer {
   statuses: KeyStatus[] = [];
   refusals: string[] = [];
   applied: ReRooted[] = [];
+  /// Says it can read as soon as it adopts an epoch, as a session announces
+  /// its presence once a wait for keys ends.
+  announces = false;
   wayKind: "link" | "pass" = "link";
   constructor(
     readonly hub: Hub,
@@ -160,7 +176,9 @@ class Peer {
       highest: () => true,
       header: (e) => header(FT.EPOCH_KEY, e),
       send: (h, b) => hub.epochKey(this, h, b),
-      adopt: () => {},
+      adopt: (e) => {
+        if (this.announces) hub.readable(this, e);
+      },
       rejoin: () => {},
       status: (s) => this.statuses.push(s),
       snapshotSoon: () => {},
@@ -471,5 +489,138 @@ describe("a frame whose sender leaves before the frame's turn on the queue (J2)"
     await b.coord.receive(step.h, 1, a.id, step.body);
     expect(b.keyring.current.epoch).toBe(0);
     expect(b.statuses.at(-1)).toBe("refused");
+  });
+});
+
+describe("handing a newcomer the keys of a rotated room (J3)", () => {
+  async function rotatedRoom(n: number) {
+    const { hub, peers } = await room(n + 1);
+    const gone = peers[n];
+    hub.leaveNow(gone);
+    hub.now += LEAVE_GRACE_MS;
+    await hub.tickAll();
+    expect(hub.epoch).toBe(1);
+    const stay = peers.slice(0, n);
+    for (const p of stay) expect(p.keyring.current.epoch).toBe(1);
+    return { hub, stay };
+  }
+
+  async function newcomer(hub: Hub, announces = false): Promise<Peer> {
+    const n = await makePeer(hub);
+    n.announces = announces;
+    hub.arrive(n);
+    await n.coord.joined(hub.epoch);
+    return n;
+  }
+
+  async function junkHandover(from: Peer, to: Peer, hub: Hub): Promise<Uint8Array> {
+    const h = header(FT.EPOCH_KEY, hub.epoch);
+    return encodeEpochKey(
+      h,
+      {
+        kind: "handover",
+        from: hub.epoch,
+        to: hub.epoch,
+        root: from.keyring.rootEpoch,
+        sender: from.id.slice(),
+        roster: new Uint8Array(32),
+        // The room's real confirmation, which every member knows.
+        confirm: from.keyring.current.confirm,
+        wraps: [{ p: to.id.slice(), iv: crypto.getRandomValues(new Uint8Array(12)), ct: crypto.getRandomValues(new Uint8Array(48)) }],
+      },
+      from.identity,
+    );
+  }
+
+  it("a member's junk handover with the room's confirmation does not stop the others handing theirs", async () => {
+    const { hub, stay } = await rotatedRoom(3);
+    const [a, b, c] = stay;
+    const n = await newcomer(hub);
+    // C answers the PEER_JOIN at once, before A's next tick, and never sends
+    // a real handover.
+    hub.relayEpochKey(c, header(FT.EPOCH_KEY, hub.epoch), await junkHandover(c, n, hub));
+    await hub.flush();
+    expect(n.statuses).toContain("refused");
+    const before = hub.log.length;
+    for (let i = 0; i < 5; i++) {
+      await hub.tickAll([a, b, n]);
+      hub.now += HANDOVER_FALLBACK_MS;
+    }
+    expect(hub.handoversFrom([a, b], before)).toBeGreaterThan(0);
+    expect(n.keyring.current.epoch).toBe(1);
+    expect(await sameKey(n.keyring.keyFor(1), a.keyring.keyFor(1))).toBe(true);
+    expect(n.statuses.at(-1)).toBe("ok");
+  });
+
+  it("the newcomer applies the first handover that opens and ignores the rest, junk ones included", async () => {
+    const { hub, stay } = await rotatedRoom(3);
+    const [a, , c] = stay;
+    const n = await newcomer(hub);
+    const adopted: number[] = [];
+    const deps = (n.coord as unknown as { d: { adopt(e: number): void } }).d;
+    deps.adopt = (e) => adopted.push(e);
+    for (let i = 0; i < 4; i++) {
+      await hub.tickAll();
+      hub.now += HANDOVER_FALLBACK_MS;
+    }
+    expect(hub.handoversFrom(stay)).toBe(3);
+    hub.relayEpochKey(c, header(FT.EPOCH_KEY, hub.epoch), await junkHandover(c, n, hub));
+    await hub.flush();
+    expect(adopted).toEqual([1]);
+    expect(n.keyring.current.epoch).toBe(1);
+    expect(await sameKey(n.keyring.keyFor(1), a.keyring.keyFor(1))).toBe(true);
+    expect(n.statuses.at(-1)).toBe("ok");
+  });
+
+  it("members stop scheduling a handover once the newcomer is seen reading the room", async () => {
+    const { hub, stay } = await rotatedRoom(6);
+    const n = await newcomer(hub, true);
+    for (let i = 0; i < 8; i++) {
+      await hub.tickAll();
+      hub.now += HANDOVER_FALLBACK_MS;
+    }
+    expect(n.keyring.current.epoch).toBe(1);
+    expect(hub.handoversFrom(stay)).toBe(1);
+  });
+
+  it("a frame read under the root key proves nothing: the handovers go on", async () => {
+    const { hub, stay } = await rotatedRoom(3);
+    const n = await newcomer(hub);
+    hub.readable(n, 0);
+    for (let i = 0; i < 4; i++) {
+      await hub.tickAll();
+      hub.now += HANDOVER_FALLBACK_MS;
+    }
+    expect(hub.handoversFrom(stay)).toBe(3);
+  });
+
+  it("a handover whose confirmation is not the room's is still shown as refused by the others", async () => {
+    const { hub, stay } = await rotatedRoom(3);
+    const [a, b, c] = stay;
+    const n = await newcomer(hub);
+    const h = header(FT.EPOCH_KEY, hub.epoch);
+    const forged = await encodeEpochKey(
+      h,
+      {
+        kind: "handover",
+        from: hub.epoch,
+        to: hub.epoch,
+        root: 0,
+        sender: c.id.slice(),
+        roster: new Uint8Array(32),
+        confirm: new Uint8Array(16).fill(9),
+        wraps: [{ p: n.id.slice(), iv: new Uint8Array(12), ct: new Uint8Array(48) }],
+      },
+      c.identity,
+    );
+    hub.relayEpochKey(c, h, forged);
+    await hub.flush();
+    expect(a.statuses.at(-1)).toBe("refused");
+    expect(b.statuses.at(-1)).toBe("refused");
+    for (let i = 0; i < 3; i++) {
+      await hub.tickAll([a, b, n]);
+      hub.now += HANDOVER_FALLBACK_MS;
+    }
+    expect(n.keyring.current.epoch).toBe(1);
   });
 });

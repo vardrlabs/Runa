@@ -449,11 +449,23 @@ sends no steps and ignores any it receives.
 *Newcomers.* JOIN_ACK carries `root_epoch`. A newcomer whose JOIN_ACK says
 `epoch == root_epoch` derives its keys as it always has. Otherwise the member
 with the lowest `joined_at_seq` sends it a handover when it sees the PEER_JOIN,
-and the next member in that order does so if none has arrived after 10 seconds.
-A member that reconnects cannot rely on having seen every PEER_JOIN, so it
-schedules a handover for every member its JOIN_ACK lists whose signing key it
-has not seen before. A second handover is harmless: a member that already
-holds the epoch ignores it.
+and each later member in that order sends its own 10 seconds after the one
+before it. A member stops waiting for its turn once a live frame from the
+newcomer opens under a key above the root, which only a handover or a step
+could have given it; a tab that was waiting for a handover sends a presence
+frame as soon as it has the key, so in practice one or two handovers are sent.
+Seeing another member's handover for the newcomer does not stop a member's
+own: it cannot open someone else's wrap, so it cannot tell whether that one
+opens, and a member who sent one that does not open, under the room's real
+`confirm`, would otherwise keep the newcomer out without anyone being told. A
+newcomer that never sends a frame is handed the keys once by every member,
+one every 10 seconds. A member that reconnects cannot rely on having seen
+every PEER_JOIN, so it schedules a handover for every member its JOIN_ACK
+lists whose signing key it has not seen before. A second handover is
+harmless: the newcomer applies the first that opens and matches its
+`confirm`, shows any that does not open as refused while it is still waiting,
+and ignores the rest once it holds the epoch, unless their `confirm`
+disagrees with the one it applied.
 
 A handover's `confirm` is chosen by its sender, so a member who holds the link
 could hand a newcomer secrets that match a confirm it made up. Any other member

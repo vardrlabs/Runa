@@ -19,12 +19,15 @@ section, so this file is not documentation of the release, it is part of it.
   come back with the link, visibly, like anyone else. A key change, or a change
   of link, still lands for everyone when the person who sent it closes their tab
   straight afterwards. Someone who joins later is handed the secrets by a member
-  who is present and reads the whole history. Everyday rooms keep their promise
-  that the link opens them later, so they do not rotate on a departure. The
-  design and its limits are in `docs/THREAT_MODEL.md` and `docs/PROTOCOL.md`
-  amendment J. A tab still running an earlier version can't be handed the new
-  key, so once a room's key has changed the server turns it away. The older page
-  doesn't say why; it keeps trying to connect until it is reloaded.
+  who is present and reads the whole history. The members hand them over in
+  turn, ten seconds apart, until one of them sees that the newcomer can read the
+  room, so one member can't keep a newcomer out by handing them something that
+  doesn't open. Everyday rooms keep their promise that the link opens them
+  later, so they do not rotate on a departure. The design and its limits are in
+  `docs/THREAT_MODEL.md` and `docs/PROTOCOL.md` amendment J. A tab still running
+  an earlier version can't be handed the new key, so once a room's key has
+  changed the server turns it away. The older page doesn't say why; it keeps
+  trying to connect until it is reloaded.
 - **People can be removed from a room, and a room's link can be changed.**
   Everyone else in the room has to agree, and any one of them can refuse; the
   server checks that everyone agreed too. The person being removed isn't asked.

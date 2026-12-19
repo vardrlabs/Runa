@@ -661,7 +661,7 @@ describe("EpochCoordinator", () => {
     expect(await sameKey(a.keyring.keyFor(1)!, d.keyring.keyFor(1)!)).toBe(true);
   });
 
-  it("a bystander lets a matching handover stand in for its own", async () => {
+  it("a bystander keeps its own handover when it sees a matching one, and drops it once the newcomer reads (audit J3)", async () => {
     const { hub, peers } = await room(3);
     const [a, b, c] = peers;
     leave(hub, c);
@@ -675,6 +675,26 @@ describe("EpochCoordinator", () => {
     hub.captured = null;
     await b.coord.receive(fromA.h, 1, a.id, fromA.body);
     expect(b.statuses).not.toContain("refused");
+    // b cannot open a's wrap, so it cannot tell whether it opens: its own
+    // handover still goes out when its turn comes.
+    hub.captured = [];
+    hub.now += 60_000;
+    await b.coord.tick();
+    expect(hub.captured.map((f) => f.from)).toEqual([b]);
+    hub.captured = null;
+    // A frame under the root key proves nothing, so e is still handed the
+    // keys; one from f under the room's key shows f holds them, so f's turn
+    // is dropped.
+    const e = await makePeer(hub);
+    arrive(hub, e);
+    b.coord.memberReads(e.id, 0);
+    hub.captured = [];
+    hub.now += 60_000;
+    await b.coord.tick();
+    expect(hub.captured.map((f) => f.from)).toEqual([b]);
+    const f = await makePeer(hub);
+    arrive(hub, f);
+    b.coord.memberReads(f.id, 1);
     hub.captured = [];
     hub.now += 60_000;
     await b.coord.tick();
