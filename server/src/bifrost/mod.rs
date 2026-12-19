@@ -985,7 +985,7 @@ async fn process_frame(
             // which every vote names, and each voter's signing key.
             let now = std::time::Instant::now();
             let voter_ids: Vec<[u8; 16]> = clear.votes.iter().map(|v| v.voter).collect();
-            let Ok((root, voters)) = room.admit_commit(header.epoch, clear.target, &voter_ids, sender, now) else {
+            let Ok((root, voters)) = room.admit_commit(header.epoch, clear.target, &voter_ids, &clear.new_verifier, sender, now) else {
                 return Ok(());
             };
             // Then the work is paid for: one token per signature, from this
@@ -1100,6 +1100,12 @@ async fn process_frame(
                         tracing::info!("all connected peers acked; purging");
                         surtr::purge_room(&state.rooms, room, "shred-consensus").await;
                     }
+                    // Someone left without acking a moment ago (amendment A).
+                    // The members have all acked and are wiping, and none of
+                    // them sends another ack, so a timer settles it.
+                    PurgeAckStatus::Deferred(id, after) => {
+                        tokio::spawn(settle_purge_later(state.clone(), room.clone(), id, after));
+                    }
                 }
             }
             Ok(())
@@ -1119,6 +1125,25 @@ async fn process_frame(
         }
 
         _ => Err(Some(WireCode::ProtocolError)),
+    }
+}
+
+/// Settle a purge `Deferred` by the room, after its wait, and again for as
+/// long as the room keeps putting it off. One timer per set of acks at a time
+/// (`PurgeAckSet::scheduled`), so at most `MAX_PURGE_REQUEST_IDS` per room.
+async fn settle_purge_later(state: AppState, room: std::sync::Arc<Room>, request_id: String, mut after: std::time::Duration) {
+    loop {
+        tokio::time::sleep(after).await;
+        match room.settle_purge(&request_id) {
+            PurgeAckStatus::Pending => return,
+            PurgeAckStatus::Deferred(_, again) => after = again,
+            // Not logged: the request id is the client's own text (audit S7).
+            PurgeAckStatus::AllAcked(_) => {
+                tracing::info!("all connected peers acked; purging");
+                surtr::purge_room(&state.rooms, &room, "shred-consensus").await;
+                return;
+            }
+        }
     }
 }
 

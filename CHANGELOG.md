@@ -247,6 +247,52 @@ section, so this file is not documentation of the release, it is part of it.
   address may keep alive, because that would mean remembering addresses for
   the life of a room, and the server forgets them once its rate limits no
   longer need them. This has been in every release since 0.2.0-rc.2.
+- **One member could purge a room with no shred request at all, by having
+  the others dropped first.** When no shred request is on record, the server
+  waits for everyone connected to acknowledge a purge. A peer whose queue
+  fills up is dropped from the room, and one connection may send 2 MiB at
+  once, so a member with several tabs could flood the others off a slow link
+  and acknowledge from all of its own tabs in the quarter of a second before
+  their pages reconnected. The room was purged with them in it, and their
+  pages came back to "this room is gone". I reproduced it over real sockets
+  against the current code. By reading the code, every release since
+  0.2.0-rc.2 has it, though I have not run it against a release build. Now,
+  if someone left without acknowledging less than 30 seconds before a purge
+  would complete, the purge waits until that is 30 seconds old and then needs
+  everyone connected at that point, including the person who left, once
+  back. A page reconnects within 20 seconds, so it is back in time. An honest
+  purge with nobody leaving completes at once as before, and members closing
+  their pages right after they acknowledge do not hold it back. The flood
+  still knocks people off for a moment. Filling the room so the person who
+  left is turned away does not keep them out of the count: a join refused
+  because the room is full also holds the purge, so a full room can delay an
+  honest purge by up to 30 seconds. Someone who can keep a member out for
+  longer than 30 seconds in another way, by using up the connections one
+  address or the whole server may hold, can still purge without them.
+- **One member could purge a room alone once the others had reconnected.**
+  Since 0.5.0 the server has decided who must agree to a purge from the
+  latest shred request it passed on: everyone who was in the room then. It
+  told them apart by when they joined, and it cannot read the request, so
+  anything sent as one counted. A member who sent one could, for the next
+  hour, purge the room on its own acknowledgement once everyone else present
+  had reloaded, reconnected after a network blip, or joined after it. The
+  creator of a new room could send one while alone, share the link, and
+  destroy the room with everyone's work in it later. I reproduced both on a
+  live server, and a third: a member could make the server drop someone with
+  a slow connection by flooding the room from extra tabs, and send its request
+  in the moment before they reconnected. This entry closes the request side
+  of that; the entry above covers a purge with no request at all, and the
+  flood itself is still possible. The server now records the
+  connections a request reached. If all of them are still there, they are the
+  ones who must agree. If any has gone, by a reload, a blip or leaving, or if
+  anyone left in the 30 seconds before the request, everyone connected must
+  agree. A request now counts for three minutes instead of an hour. Two edges
+  remain, and both have been there since 0.5.0. Within those three minutes, a
+  member who was alone at its own request, with nobody having left in the 30
+  seconds before, can still purge alone, because someone who arrives during a
+  vote never sees it. And someone with the link can still keep a room open
+  that the others voted to shred, by sending a request of their own during
+  the vote; the others' pages wipe and the server's copy stays.
 - **The limits on how fast one connection may send never limited.** Each
   connection is meant to be held to 100 frames and 1 MiB a second, with a burst
   of twice that, and closed with 4002 when it goes past. From 0.2.0 through

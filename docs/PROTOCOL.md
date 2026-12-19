@@ -184,16 +184,63 @@ an unacknowledged request leaves it intact. Acks are unauthenticated, which is
 acceptable because the quorum, not the individual ack, is the control, and
 the server holds no keys either way.
 
-The cohort is fixed when the first ack arrives: every connected peer, except
-anyone who joined after the most recent SHRED_REQUEST the server relayed
-(within the last hour). The request is never replayed, so a peer who arrives
-mid-vote can neither see it nor vote in it, and the voters' clients count
-them out too, since the roster is frozen into the request. Counting them here
-meant one arrival mid-vote kept a room alive that every voter had shredded.
-The snapshot is the server's own, taken as the request passes through, so no
-peer can shrink it. A partial set of acks is dropped after 30 seconds: a real
-decision's acks all arrive within a round trip, and a stale set would otherwise
-hold its cohort over the next one.
+When a SHRED_REQUEST passes through, the server records the time and the
+connections it reached: every connection still in the room once the request
+has been queued to it. Only the most recent request is kept, and it counts for
+180 seconds: the longest vote a client accepts is two minutes, and a vote that
+runs longer finds no record, so everyone connected has to ack it. The cohort
+is fixed when the first ack arrives. If every connection the request reached
+is still connected, the cohort is those connections, and anyone who connected
+after the request is left out, whatever signing key they give. The request is
+never replayed, so a peer who arrives mid-vote can neither see it nor vote in
+it, and the voters' clients count them out too, since the roster is frozen
+into the request. Counting them here meant one arrival mid-vote kept a room
+alive that every voter had shredded. Each client acks before its wipe closes
+its socket, so every voter is still connected at the first ack. If any
+connection the request reached has gone (left, reloaded, reconnected after a
+network blip, or been dropped by the server), the record is void and every
+connected peer is in the cohort, as with no request in the last 180 seconds:
+the server cannot tell a departure from a reload, and a reload makes a new
+connection and a new signing key. A request that passes within 30 seconds
+after any connection left the room is recorded as reaching nobody, which voids
+it in the same way: the member who left was not reached, and would come back
+after the request as a newcomer. 30 seconds covers the client's longest
+reconnect delay (15 seconds plus jitter, under 20 seconds). Only a connection
+that had not acked counts as leaving here: one that has acked is leaving to
+wipe. A connection removed by an EVICT_COMMIT
+(amendment K), the target or a peer closed with 4005, is taken out of the
+record instead and does not count as leaving, so the rest of the cohort can
+still finish the vote. The record is the server's own, so no peer can shrink
+it. Two limits follow. A member who is alone in the room when its own request
+passes, with nobody having left in the 30 seconds before, can purge the room
+alone for the next 180 seconds, even if others join meanwhile. And anyone in
+the room can keep it open on purpose: a member present at the request can
+approve and never ack, and anyone with the link can send a request of their
+own mid-vote, which the server cannot tell from a voter's, so that the record
+then includes them. Both have been true since the cohort was introduced.
+
+The same 30 seconds hold a purge back. If a connection that had not acked left
+the room less than 30 seconds before the ack that would complete a set, the
+purge waits until that departure is 30 seconds old, and from then on it also
+needs an ack from every connection connected at that point. With no request
+recorded, the cohort is everyone connected, so a member who made the server
+drop the others (a full queue is dropped from the room) could otherwise ack in
+the moment before they reconnected and purge alone. The members have acked
+and gone to wipe by then and send nothing more, so the server settles the set
+itself when the wait is over. A member who left and does not come back delays
+an honest purge by up to 30 seconds; one who comes back has to ack, which an
+honest client that never saw the vote does not, so the purge then does not
+happen. A JOIN that presented the room's key and was refused because the room
+is full (4003) counts as a departure too, so filling the room's own slots does
+not keep a member out past the wait: the client tries again within 20 seconds,
+and each refusal starts the 30 seconds again. A full room therefore delays an
+honest purge by up to 30 seconds while someone is knocking. Someone able to
+keep a member out for longer than 30 seconds in another way, by using up the
+connections one address or the whole server may hold, can still purge without
+them. When the wait is over the server purges that room only if it still holds
+it under its id. A partial set of acks is dropped after 30 seconds, counted again
+from when such a wait ends: a real decision's acks all arrive within a round
+trip, and a stale set would otherwise hold its cohort over the next one.
 
 A shred is decided by UNANIMOUS only: every entry in the roster the request
 froze has to approve, and a single REJECT ends it. A client refuses a request
@@ -663,8 +710,8 @@ config again under the new content key.
 current epoch's content key like the SHRED frames, relayed to the other
 members, held to the room's epoch like any frame that carries ciphertext, and
 never stored. When an EVICT_REQUEST passes through, the server records, for
-its sender, the time and the join sequence number the next peer would get, as
-it does for a SHRED_REQUEST under amendment A. It cannot read the request, so
+its sender, the time and the join sequence number the next peer would get. It
+cannot read the request, so
 the record is that sender's most recent request; one sender's request never
 replaces another's. A record counts for 150 seconds. A step leaves these
 records as they are, and a re-root clears them all.
@@ -814,7 +861,9 @@ digest, or a digest but no peer, a verifier whose bytes are all the same, as at
 room creation, and a config larger than a new room's. In one step with the
 room's epoch and peer list locked, the same lock as an EPOCH_KEY step, it then
 makes every check that needs no signature: the header epoch equals the room's
-current epoch; the sender is one of the voters; a request from the sender was
+current epoch; the new verifier differs from the room's current one, since a
+commit always makes a new way in and one that kept the old link would let
+whoever it shut out come back under that link; the sender is one of the voters; a request from the sender was
 recorded within the last 150 seconds; the named target, if it is still
 connected, holds the signing key whose digest the clear part names; the voters
 are distinct, connected, not the target, and connected before that request

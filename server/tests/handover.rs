@@ -146,6 +146,23 @@ async fn next_of(ws: &mut Ws, ft: u8) -> Vec<u8> {
     .unwrap_or_else(|_| panic!("timed out waiting for frame {ft:#x}"))
 }
 
+/// The next PURGE, waiting up to `limit`. A purge that follows a departure
+/// is put off until the departure is 30 seconds old (amendment A), longer
+/// than `next_of` waits.
+async fn next_purge(ws: &mut Ws, limit: Duration) -> Value {
+    tokio::time::timeout(limit, async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Binary(f))) if f.len() >= 4 && f[3] == 0x13 => return body_json(&f),
+                Some(Ok(_)) => continue,
+                other => panic!("stream ended before PURGE: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no PURGE within {limit:?}"))
+}
+
 fn body_json(frame: &[u8]) -> Value {
     serde_json::from_slice(&frame[32..]).unwrap()
 }
@@ -414,6 +431,241 @@ async fn a_shred_request_passing_through_decides_who_the_purge_waits_for() {
         "shred-consensus",
         "the voters agreed; the newcomer, who never saw the request, does not hold the room open"
     );
+}
+
+/// Audit V2: a member who saw the request and then reloaded came back with a
+/// new join sequence and a new signing key and was left out of the cohort, so
+/// the requester's ack alone purged the room. A connection recorded at the
+/// request having gone voids the record, so the purge waits for everyone. B
+/// left without acking, so the purge also waits until that is 30 seconds old.
+#[tokio::test]
+async fn a_member_who_reloads_after_a_shred_request_still_has_to_agree() {
+    let (server, _) = spawn(config(None)).await;
+    let k = create_room(&server, json!({ "kind": "idle-peers", "secs": 3600 })).await;
+    let (mut a, _) = joined(&server, &k, 1, json!({})).await;
+    let (mut b, _) = joined(&server, &k, 2, json!({})).await;
+
+    let mut request = header(&k.room, 0x10);
+    request.extend_from_slice(&[0x5A; 64]);
+    a.send(Message::Binary(request.into())).await.unwrap();
+    let _ = next_of(&mut b, 0x10).await;
+
+    drop(b);
+    let _ = next_of(&mut a, 0x08).await;
+    let (mut b_again, _) = joined(&server, &k, 3, json!({})).await;
+
+    a.send(json_frame(&k.room, 0x14, json!({ "request_id": "consensus" }))).await.unwrap();
+    let alone = tokio::time::timeout(Duration::from_millis(600), next_of(&mut b_again, 0x13)).await;
+    assert!(alone.is_err(), "the requester's ack alone must not purge the room");
+
+    b_again.send(json_frame(&k.room, 0x14, json!({ "request_id": "consensus" }))).await.unwrap();
+    assert_eq!(next_purge(&mut a, Duration::from_secs(40)).await["reason"], "shred-consensus");
+}
+
+/// Audit V2 review r2: M makes the server drop a slow peer (A never reads,
+/// standing for a slow downlink) with traffic from M's own extra connections,
+/// sends a junk request while A is out, and acks from all of them once A has
+/// reconnected. A left in the 30 seconds before the request, so the record is
+/// void and the purge waits for A.
+#[tokio::test]
+async fn a_member_who_pushes_another_out_just_before_a_request_cannot_purge_alone() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let (server, _) = spawn(config(None)).await;
+    let k = create_room(&server, json!({ "kind": "idle-peers", "secs": 3600 })).await;
+    let (m, _) = joined(&server, &k, 1, json!({ "heartbeat": true })).await;
+    // Never read from.
+    let (_a, a_ack) = joined(&server, &k, 2, json!({})).await;
+    let a_id = a_ack["peer_id"].as_str().unwrap().to_string();
+    let (mut m_tx, mut m_rx) = m.split();
+    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        while let Some(Ok(msg)) = m_rx.next().await {
+            if let Message::Binary(b) = msg {
+                let _ = seen_tx.send(b.to_vec());
+            }
+        }
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut puppet_tx = Vec::new();
+    for i in 0..8u8 {
+        let (p, _) = joined(&server, &k, 10 + i, json!({})).await;
+        let (mut tx, mut rx) = p.split();
+        tokio::spawn(async move { while let Some(Ok(_)) = rx.next().await {} });
+        let room = k.room.clone();
+        let stop2 = stop.clone();
+        let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        puppet_tx.push(ptx);
+        tokio::spawn(async move {
+            let mut sent = 0u32;
+            loop {
+                tokio::select! {
+                    Some(msg) = prx.recv() => { let _ = tx.send(msg).await; }
+                    _ = tokio::time::sleep(Duration::from_millis(if sent < 3 { 1 } else { 600 })), if !stop2.load(Ordering::SeqCst) => {
+                        let mut f = header(&room, 0x06);
+                        f.extend_from_slice(&vec![0x41u8; 512 * 1024]);
+                        let _ = tx.send(Message::Binary(f.into())).await;
+                        sent += 1;
+                    }
+                }
+            }
+        });
+    }
+    let t0 = std::time::Instant::now();
+    'outer: loop {
+        assert!(t0.elapsed() < Duration::from_secs(60), "A never dropped");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        m_tx.send(json_frame(&k.room, 0x17, json!({}))).await.unwrap();
+        loop {
+            let f = seen.recv().await.unwrap();
+            if f[3] == 0x18 {
+                let roster = body_json(&f)["roster"].as_array().unwrap().clone();
+                if roster.iter().all(|e| e["peer_id"] != a_id) {
+                    break 'outer;
+                }
+                break;
+            }
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+
+    let mut request = header(&k.room, 0x10);
+    request.extend_from_slice(&[0x5A; 64]);
+    m_tx.send(Message::Binary(request.into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // A's client reconnects (same key: a blip) after the request.
+    let (mut a_again, _) = joined(&server, &k, 2, json!({})).await;
+    for p in &puppet_tx {
+        let _ = p.send(json_frame(&k.room, 0x14, json!({ "request_id": "consensus" })));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    m_tx.send(json_frame(&k.room, 0x14, json!({ "request_id": "consensus" }))).await.unwrap();
+    let purged = tokio::time::timeout(Duration::from_secs(2), next_of(&mut a_again, 0x13)).await;
+    assert!(purged.is_err(), "the requester and its own connections alone must not purge the room");
+}
+
+/// Review r3 G2: no request at all. M pushes A out with a flood and acks from
+/// all of its own connections in the moment before A reconnects. With no
+/// record the cohort is everyone connected, which was only M's. A left
+/// without acking just before, so the purge waits, and A is let back in.
+#[tokio::test]
+async fn a_member_who_pushes_the_others_out_cannot_purge_without_a_request() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let (server, _) = spawn(config(None)).await;
+    let k = create_room(&server, json!({ "kind": "idle-peers", "secs": 3600 })).await;
+    let (m, _) = joined(&server, &k, 1, json!({ "heartbeat": true })).await;
+    let (_a, a_ack) = joined(&server, &k, 2, json!({})).await;
+    let a_id = a_ack["peer_id"].as_str().unwrap().to_string();
+    let (mut m_tx, mut m_rx) = m.split();
+    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        while let Some(Ok(msg)) = m_rx.next().await {
+            if let Message::Binary(b) = msg {
+                let _ = seen_tx.send(b.to_vec());
+            }
+        }
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut puppet_tx = Vec::new();
+    for i in 0..8u8 {
+        let (p, _) = joined(&server, &k, 10 + i, json!({})).await;
+        let (mut tx, mut rx) = p.split();
+        tokio::spawn(async move { while let Some(Ok(_)) = rx.next().await {} });
+        let room = k.room.clone();
+        let stop2 = stop.clone();
+        let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        puppet_tx.push(ptx);
+        tokio::spawn(async move {
+            let mut sent = 0u32;
+            loop {
+                tokio::select! {
+                    Some(msg) = prx.recv() => { let _ = tx.send(msg).await; }
+                    _ = tokio::time::sleep(Duration::from_millis(if sent < 3 { 1 } else { 600 })), if !stop2.load(Ordering::SeqCst) => {
+                        let mut f = header(&room, 0x06);
+                        f.extend_from_slice(&vec![0x41u8; 512 * 1024]);
+                        let _ = tx.send(Message::Binary(f.into())).await;
+                        sent += 1;
+                    }
+                }
+            }
+        });
+    }
+    let t0 = std::time::Instant::now();
+    'outer: loop {
+        assert!(t0.elapsed() < Duration::from_secs(60), "A never dropped");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        m_tx.send(json_frame(&k.room, 0x17, json!({}))).await.unwrap();
+        loop {
+            let f = seen.recv().await.unwrap();
+            if f[3] == 0x18 {
+                let roster = body_json(&f)["roster"].as_array().unwrap().clone();
+                if roster.iter().all(|e| e["peer_id"] != a_id) {
+                    break 'outer;
+                }
+                break;
+            }
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    for p in &puppet_tx {
+        let _ = p.send(json_frame(&k.room, 0x14, json!({ "request_id": "consensus" })));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    m_tx.send(json_frame(&k.room, 0x14, json!({ "request_id": "consensus" }))).await.unwrap();
+    let purged = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if seen.recv().await.unwrap()[3] == 0x13 {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(purged.is_err(), "M and its own connections alone must not purge the room");
+    // A's client reconnects and finds the room still there.
+    let (_a_again, ack) = joined(&server, &k, 2, json!({})).await;
+    assert!(ack["peer_id"].is_string());
+}
+
+/// The wipe closes each member's socket right after its ack, so the first to
+/// ack is often gone before the last ack arrives. That must not hold the
+/// purge back.
+#[tokio::test]
+async fn a_member_closing_right_after_its_ack_does_not_hold_the_purge() {
+    let (server, _) = spawn(config(None)).await;
+    let k = create_room(&server, json!({ "kind": "idle-peers", "secs": 3600 })).await;
+    let (mut a, _) = joined(&server, &k, 1, json!({})).await;
+    let (mut b, _) = joined(&server, &k, 2, json!({})).await;
+    a.send(json_frame(&k.room, 0x14, json!({ "request_id": "consensus" }))).await.unwrap();
+    drop(a);
+    let _ = next_of(&mut b, 0x08).await;
+    b.send(json_frame(&k.room, 0x14, json!({ "request_id": "consensus" }))).await.unwrap();
+    let purged = tokio::time::timeout(Duration::from_secs(2), next_of(&mut b, 0x13)).await;
+    assert!(purged.is_ok(), "an honest purge with no other departure completes at once");
+}
+
+/// Someone leaves without acking just before the others' acks. The purge
+/// waits until that departure is 30 seconds old, and then needs everyone
+/// connected, so it completes once the member who left is back and has
+/// acked too. Takes about 30 seconds of real time: the server's clock.
+#[tokio::test]
+async fn a_purge_after_someone_left_completes_once_they_are_back_and_ack() {
+    let (server, _) = spawn(config(None)).await;
+    let k = create_room(&server, json!({ "kind": "idle-peers", "secs": 3600 })).await;
+    let (mut a, _) = joined(&server, &k, 1, json!({})).await;
+    let (mut b, _) = joined(&server, &k, 2, json!({})).await;
+    let (c, _) = joined(&server, &k, 3, json!({})).await;
+    drop(c);
+    let _ = next_of(&mut a, 0x08).await;
+    for ws in [&mut a, &mut b] {
+        ws.send(json_frame(&k.room, 0x14, json!({ "request_id": "consensus" }))).await.unwrap();
+    }
+    let early = tokio::time::timeout(Duration::from_secs(2), next_of(&mut a, 0x13)).await;
+    assert!(early.is_err(), "not while the member who left may still be on the way back");
+    let (mut c_again, _) = joined(&server, &k, 3, json!({})).await;
+    c_again.send(json_frame(&k.room, 0x14, json!({ "request_id": "consensus" }))).await.unwrap();
+    assert_eq!(next_purge(&mut c_again, Duration::from_secs(40)).await["reason"], "shred-consensus");
 }
 
 // ── Cross-site requests ─────────────────────────────────────────────────────

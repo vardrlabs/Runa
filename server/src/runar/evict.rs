@@ -117,6 +117,10 @@ pub enum Refusal {
     /// before the request passed, and not the target. The server requires
     /// everyone the request was put to, as every member's tab does.
     MissingVoter,
+    /// The commit's new verifier is the room's current one. A commit always
+    /// makes a new way in; one that kept the old link would let whoever it
+    /// shut out come straight back under that link, as a newcomer.
+    SameWayIn,
 }
 
 /// A connected peer as the decision sees it.
