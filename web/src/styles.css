@@ -548,6 +548,9 @@ button[aria-pressed="true"] {
 }
 
 body.paged-mode > #root { display: none !important; }
+/* What the page says while an export draws and lays out its pages. */
+.paged-status { margin: 24px; }
+@media print { .paged-status { display: none; } }
 #runa-paged-host { background: white; }
 @media print {
   body.paged-mode > #runa-paged-host {

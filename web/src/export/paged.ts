@@ -69,6 +69,11 @@ async function loadPaged(): Promise<PagedModule> {
 export const PDF_REFUSED_COPY =
   "This version of the document couldn't be drawn, so there is no PDF of it. Markdown export writes what is in the editor now.";
 
+/// Said while the export draws and lays out the pages.
+export const PREPARING_PDF_COPY = "Preparing the PDF...";
+
+let exportRunning = false;
+
 /// Said instead of printing a document that draws to nothing.
 export const EMPTY_PDF_COPY = "This document is empty, so there is nothing to put in a PDF.";
 
@@ -88,52 +93,75 @@ export async function exportPdf(
   source: string,
   draw: (source: string) => Promise<PreviewOutcome>,
 ): Promise<void> {
+  // One export at a time. The page is hidden while one runs, so a second
+  // click can't land on an Export button; this covers any other way in.
+  if (exportRunning) return;
   if (!confirmedThisSession && !window.confirm(CONFIRM_COPY)) return;
   confirmedThisSession = true;
+  exportRunning = true;
 
-  const outcome = await draw(source);
-  if (outcome.kind !== "rendered" || outcome.source !== source) {
-    window.alert(PDF_REFUSED_COPY);
-    return;
-  }
-  const sourceHtml = outcome.html;
-  // Printing the page instead would print the preview, which may be behind.
-  if (!sourceHtml) {
-    window.alert(EMPTY_PDF_COPY);
-    return;
-  }
-
+  // The render can take a moment (up to the time budget, after any render
+  // already in flight), and with the page still on screen a second click
+  // started a second export: both laid out their pages, the first PDF held
+  // the document twice, and the second printed the page itself. So the page
+  // goes away at once, with a line saying what is happening.
   document.body.classList.add("paged-mode");
+  const status = document.createElement("p");
+  status.className = "paged-status";
+  status.setAttribute("role", "status");
+  status.textContent = PREPARING_PDF_COPY;
+  document.body.append(status);
+
   let host: HTMLElement | null = null;
+  let refusal: string | null = null;
   try {
-    const { Previewer: MaybePreviewer } = await loadPaged();
-    if (!MaybePreviewer) throw new Error("pagedjs Previewer unavailable");
-    const Previewer = MaybePreviewer;
-    host = document.createElement("div");
-    host.id = "runa-paged-host";
-    // The pages carry a second copy of the document's links, outside the
-    // preview and its link handler (`ui/follow-link.ts`), and they are on
-    // screen while pagedjs lays them out and for a moment after the print
-    // dialog closes. Inert, nothing in them can be clicked or focused, so a
-    // link there cannot move the room's tab or skip the question about
-    // another site. Printing is unaffected.
-    host.setAttribute("inert", "");
-    document.body.append(host);
-
-    const previewer = new Previewer();
-    await previewer.preview(sourceHtml, [{ textContent: printCss(density) }], host);
-    await new Promise((r) => setTimeout(r, 250));
-
-    window.print();
-    await new Promise((r) => setTimeout(r, 400));
+    const outcome = await draw(source);
+    if (outcome.kind !== "rendered" || outcome.source !== source) {
+      refusal = PDF_REFUSED_COPY;
+    } else if (!outcome.html) {
+      // Printing the page instead would print the preview, which may be behind.
+      refusal = EMPTY_PDF_COPY;
+    } else {
+      host = pagesHost();
+      document.body.append(host);
+      try {
+        const { Previewer } = await loadPaged();
+        if (!Previewer) throw new Error("pagedjs Previewer unavailable");
+        await new Previewer().preview(outcome.html, [{ textContent: printCss(density) }], host);
+        await new Promise((r) => setTimeout(r, 250));
+      } catch {
+        // The layout failed part way: what this export's own pages hold is
+        // still printed, never the page, which stays hidden.
+      }
+      status.remove();
+      window.print();
+      await new Promise((r) => setTimeout(r, 400));
+    }
   } catch {
-    window.print();
+    refusal = PDF_REFUSED_COPY;
   } finally {
     // Also when the layout failed, which used to leave the pages, and their
     // links, on the page for good.
+    status.remove();
     host?.remove();
     document.body.classList.remove("paged-mode");
+    exportRunning = false;
   }
+  if (refusal !== null) window.alert(refusal);
+}
+
+/// The element one export lays its pages out in.
+function pagesHost(): HTMLElement {
+  const host = document.createElement("div");
+  host.id = "runa-paged-host";
+  // The pages carry a second copy of the document's links, outside the
+  // preview and its link handler (`ui/follow-link.ts`), and they are on
+  // screen while pagedjs lays them out and for a moment after the print
+  // dialog closes. Inert, nothing in them can be clicked or focused, so a
+  // link there cannot move the room's tab or skip the question about
+  // another site. Printing is unaffected.
+  host.setAttribute("inert", "");
+  return host;
 }
 
 export function defaultFilename(): string {
