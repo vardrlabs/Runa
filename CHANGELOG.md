@@ -100,6 +100,27 @@ section, so this file is not documentation of the release, it is part of it.
   since 23 November, and that check has to be green to mean anything. The
   bump brings `form_urlencoded` 1.2.3 with it, which the server does use to
   read query strings.
+- **serde_json 1.0.157 and ed25519-dalek 3, clear of four advisories
+  published in December 2026.** RUSTSEC-2026-0650 lets a crafted document
+  overflow the stack when it is parsed into a `serde_json::Value`. The server
+  never parses what a client sends into a `Value`: it reads request bodies
+  into fixed types, and I checked that the published payload, aimed at each
+  of those types, is refused without harm (it is also larger than the 1 MiB
+  body limit). RUSTSEC-2026-0649 and RUSTSEC-2026-0659 need a `RawValue` or a
+  map keyed by `bool`, and the server uses neither. RUSTSEC-2026-0620 is a
+  wrong answer from curve25519-dalek's AVX-512 code, which only a nightly
+  compiler builds; RÚNA builds on stable, so the removal votes' Ed25519 checks
+  never ran that code. ed25519-dalek 3 moves to curve25519-dalek 5.1, which
+  fixes it, and keeps the same strict verification. Five crates the lockfile
+  held had also been withdrawn by their authors, and the advisory check
+  refuses those: `ecdsa` 0.17.0, whose fix is for P-521 and leaves the P-256
+  vote checks unchanged, `pin-project-lite`, and `serde` with `serde_core`
+  and `serde_derive`. The weekly check on
+  `main` had been failing on all of this since 14 December. On the page's
+  side, only build and test tools changed: Vite 6.4.6, whose development
+  server could run code for anyone who could reach it over the network,
+  `ws`, `cross-spawn`, `semver`, and `minimatch` through typescript-eslint.
+  None of them ships in the page.
 
 ## 0.5.4
 
