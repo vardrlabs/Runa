@@ -647,8 +647,12 @@ members had shredded.
   and the next process refused the handover ticket as from the future. A
   process compares a ticket with the newest one the room has had, not only
   the one it was restored from: a ticket ranked at or below it neither
-  replaces the live room (200) nor brings back a room that ended here. A room made in this process has had no ticket, so a commit in
-  it hands out none.
+  replaces the live room (200) nor brings back a room that ended here. A
+  step after the commit is not carried by its ticket: after a commit, then a
+  step, then a crash, the room comes back at the commit's epoch, and pages
+  that hold the later epoch show "server-behind" until they are reloaded. A
+  room made in this process has had no ticket, so a commit in it hands out
+  none.
 - A tombstone lives only in the process that ended the room. If that process
   stops within ten minutes of the stop before it, the next process accepts
   the earlier stop's tickets for a room that was shredded in between, and the
