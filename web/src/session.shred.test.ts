@@ -127,8 +127,8 @@ describe("shred frames are bound to the connection that sent them", () => {
 
   it("a member cannot reuse another member's approval in a request of its own", async () => {
     // The audit's reproduction: M asks under UNANIMOUS, B approves and A
-    // refuses. M then asks again under MAJORITY with the same request id and
-    // sends B's old approval from its own connection.
+    // refuses. M then asks again with the same request id and sends B's old
+    // approval from its own connection.
     const { A, B, M, roster, hash } = await room();
     const tabA = tab(A, roster);
     const tabB = tab(B, roster);
@@ -145,7 +145,7 @@ describe("shred frames are bound to the connection that sent them", () => {
 
     const again = await request(M, hash, {
       requestId: first.requestId,
-      policy: "MAJORITY",
+      deadlineMs: 30_000,
       issuedAt: first.issuedAt + 3_600_000,
     });
     for (const t of [tabA, tabB]) {
@@ -162,7 +162,7 @@ describe("shred frames are bound to the connection that sent them", () => {
   it("refuses a genuine vote for the open request when it comes from someone else's connection", async () => {
     const { A, B, M, roster, hash } = await room();
     const tabA = tab(A, roster);
-    const req = await request(M, hash, { policy: "MAJORITY" });
+    const req = await request(M, hash);
     await tabA.handle(FT.SHRED_REQUEST, M.peerId, req);
     const voteB = await vote(B, req, "APPROVE");
 
@@ -173,8 +173,7 @@ describe("shred frames are bound to the connection that sent them", () => {
 
     // The same vote from B's own connection counts.
     await tabA.handle(FT.SHRED_VOTE, B.peerId, voteB);
-    expect(tabA.machine.state).toBe("APPROVED");
-    expect(tabA.log).toContain("WIPE");
+    expect(tabA.machine.tally().approvals).toBe(2);
   });
 
   it("refuses a request sent on behalf of the member it names", async () => {
@@ -217,11 +216,11 @@ describe("shred frames are bound to the connection that sent them", () => {
     expect(tabA.machine.state).toBe("IDLE");
     expect(tabA.log).toEqual(["refused:request-wrong-room"]);
 
-    const req = await request(M, hash, { policy: "MAJORITY" });
+    const req = await request(M, hash);
     await tabA.handle(FT.SHRED_REQUEST, M.peerId, req);
     await tabA.handle(FT.SHRED_VOTE, B.peerId, await vote(B, req, "APPROVE", { roomIdB64: elsewhere }));
     expect(tabA.log).toContain("refused:vote-wrong-room");
     expect(tabA.machine.state).toBe("VOTING");
-    expect(tabA.log).not.toContain("WIPE");
+    expect(tabA.machine.tally().approvals).toBe(1);
   });
 });

@@ -1,23 +1,19 @@
 import { useEffect, useRef } from "react";
 import type { DialPeer } from "./dial";
-import { supermajorityFor, type Policy } from "../shred/machine";
-
-export type { Policy };
 
 export interface ShredModalProps {
   open: boolean;
-  /// How many people are in the room, so the dialog can state the actual bar
-  /// rather than a constant that stopped being true as people joined.
+  /// How many people are in the room. Every one of them has to agree, and the
+  /// dialog says how many that is rather than a constant that stopped being
+  /// true as people joined.
   peerCount: number;
   /// Handles of people who were in the room within the last few minutes and
-  /// are not connected now — a locked phone looks exactly like a closed tab.
+  /// are not connected now. A locked phone looks exactly like a closed tab.
   awayNames?: string[];
-  policy: Policy;
-  onPolicyChange(policy: Policy): void;
   peers: DialPeer[];
   waitingOnHandle?: string;
   state: string;
-  onConfirm(policy: Policy): void;
+  onConfirm(): void;
   onCancel(): void;
 }
 
@@ -30,9 +26,9 @@ export function ShredModal(props: ShredModalProps) {
   const cancelRef = useRef<HTMLButtonElement>(null);
 
   // Kept in a ref so the effect below can depend on `open` alone. Depending
-  // on `props` re-ran it on every render — and the expiry countdown ticks
-  // four times a second — so focus was yanked back to Cancel continuously,
-  // which collapses an open dropdown before anyone can pick anything.
+  // on `props` re-ran it on every render, and the expiry countdown ticks four
+  // times a second, so focus was yanked back to Cancel continuously and
+  // nobody could tab to Shred.
   const onCancelRef = useRef(props.onCancel);
   onCancelRef.current = props.onCancel;
 
@@ -70,68 +66,24 @@ export function ShredModal(props: ShredModalProps) {
         aria-describedby="shred-desc"
         ref={dialogRef}
       >
-        <h2 id="shred-title" className="micro-label">SHRED · {props.policy}</h2>
+        <h2 id="shred-title" className="micro-label">SHRED</h2>
         <p id="shred-desc">{LIMIT_COPY}</p>
         {props.state === "IDLE" && (props.awayNames?.length ?? 0) > 0 && (
           <p className="error-text" role="alert">
             <strong>{formatNames(props.awayNames ?? [])}</strong>{" "}
             {props.awayNames?.length === 1 ? "was" : "were"} here a moment ago
             and {props.awayNames?.length === 1 ? "is" : "are"} not connected
-            now — a locked phone looks the same as a closed tab.{" "}
-            {props.awayNames?.length === 1 ? "They cannot" : "They cannot"} vote
-            while away, so shredding now decides without{" "}
-            {props.awayNames?.length === 1 ? "them" : "them"}.
+            now. A locked phone looks the same as a closed tab. Nobody can vote
+            while away, so shredding now decides without them.
           </p>
         )}
-        {props.policy === "UNANIMOUS" && (
+        {props.state === "IDLE" ? (
+          <p className="hint">{whoDecides(props.peerCount)}</p>
+        ) : (
           <p className="hint">
-            Any one person can block this. That is what unanimous means.
+            Any one person can block this.
             {props.waitingOnHandle ? ` Waiting on ${props.waitingOnHandle}.` : ""}
           </p>
-        )}
-        {props.state === "IDLE" && (
-          <div style={{ margin: "14px 0" }}>
-            <label className="micro-label" htmlFor="shred-policy">
-              CONSENSUS POLICY
-            </label>
-            <select
-              id="shred-policy"
-              value={props.policy}
-              onChange={(e) => props.onPolicyChange(e.target.value as Policy)}
-              style={{
-                background: "var(--surface-raised)",
-                border: "1px solid var(--hairline)",
-                color: "var(--text)",
-                padding: "8px",
-                width: "100%",
-                marginTop: 6,
-              }}
-            >
-              <option value="UNANIMOUS">Everyone here must agree</option>
-              <option value="MAJORITY">More than half must agree</option>
-              <option value="THRESHOLD">
-                Two-thirds must agree ({supermajorityFor(props.peerCount)} of {props.peerCount})
-              </option>
-            </select>
-            {props.policy === "UNANIMOUS" && (
-              <p className="hint">
-                Any one person can block this — including someone who is away.
-              </p>
-            )}
-            {props.policy === "MAJORITY" && (
-              <p className="hint">
-                {Math.floor(props.peerCount / 2) + 1} of the {props.peerCount} people
-                connected right now.
-              </p>
-            )}
-            {props.policy === "THRESHOLD" && (
-              <p className="hint">
-                {supermajorityFor(props.peerCount)} of the {props.peerCount} people
-                connected right now — stricter than a majority, but one person
-                cannot block it.
-              </p>
-            )}
-          </div>
         )}
         <div style={{ margin: "14px 0" }}>
           <QuorumInline peers={props.peers} />
@@ -141,7 +93,7 @@ export function ShredModal(props: ShredModalProps) {
         </div>
         <div className="row" style={{ justifyContent: "flex-end" }}>
           <button ref={cancelRef} onClick={props.onCancel}>Cancel</button>
-          <button className="danger" onClick={() => props.onConfirm(props.policy)}>Shred</button>
+          <button className="danger" onClick={() => props.onConfirm()}>Shred</button>
         </div>
       </div>
     </div>
@@ -151,6 +103,15 @@ export function ShredModal(props: ShredModalProps) {
 /// The machine's state names are for the machine. Anything unrecognised is
 /// passed through, because the session also routes human messages (an
 /// extension notice, say) down this same channel.
+/// Shred asks everyone, so the only thing to say before confirming is who
+/// that is.
+function whoDecides(peerCount: number): string {
+  if (peerCount <= 1) {
+    return "You are the only one here, so the room is destroyed as soon as you confirm.";
+  }
+  return `Every one of the ${peerCount} people connected right now has to agree, and any one of them can say no.`;
+}
+
 /// "COPPER-LANTERN", "COPPER-LANTERN and TIN-HARBOUR", "A, B and C".
 function formatNames(names: string[]): string {
   if (names.length === 1) return names[0];
@@ -167,7 +128,7 @@ function humanState(state: string): string {
     case "STALLED":
       return "Waiting on someone who is away";
     case "APPROVED":
-      return "Everyone agreed — destroying the room";
+      return "Everyone agreed. Destroying the room.";
     case "REJECTED":
       return "Someone declined. The room stays.";
     case "EXPIRED":

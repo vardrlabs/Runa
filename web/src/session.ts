@@ -12,7 +12,6 @@ import { Keyring } from "./epoch/keyring";
 import {
   ShredMachine,
   cancelApplies,
-  type Policy,
   type ShredRequest,
 } from "./shred/machine";
 import type { RosterEntry } from "./shred/roster";
@@ -1619,11 +1618,8 @@ export class Session {
     }
   }
 
-  /// The roster size. This is the consensus denominator and must stay that
-  /// way: a THRESHOLD request carries its bar inside the signed payload, and
-  /// every receiver re-derives `supermajorityFor(ownRoster.length)` and
-  /// rejects anything lower, so a proposal computed from a smaller number
-  /// would be refused by everyone it was sent to.
+  /// The roster size. A shred request freezes the roster, and every entry in
+  /// it has to approve, so this is how many people the dialog says must agree.
   get peerCount(): number {
     return this.internals.roster.size;
   }
@@ -1688,11 +1684,12 @@ export class Session {
     await this.purgeNow();
   }
 
-  async requestShred(policy: Policy, threshold: number | null, deadlineMs = 60_000): Promise<void> {
+  async requestShred(deadlineMs = 60_000): Promise<void> {
     const roomB64 = toB64(hexToBytes(this.cfg.roomIdHex));
-    const request = await this.machine.createRequest(roomB64, 0, policy, threshold, deadlineMs);
-    // INITIATOR reaches consensus the instant the request is created, so the
-    // send has to happen before the purge or no other peer ever hears of it.
+    const request = await this.machine.createRequest(roomB64, 0, deadlineMs);
+    // The request goes out before any purge it leads to: someone alone in the
+    // room is approved the instant they ask, and the server has to see the
+    // request before the ack.
     await this.socket.sendShredFrame(FT.SHRED_REQUEST, cbor2.encode({ ...request }));
     await this.flushPendingPurge();
   }

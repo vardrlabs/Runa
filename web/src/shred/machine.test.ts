@@ -5,8 +5,8 @@ import { rosterHash, type RosterEntry } from "./roster";
 import {
   cancelApplies,
   SEEN_REQUEST_LIMIT,
+  SHRED_DEADLINE_MAX_MS,
   ShredMachine,
-  supermajorityFor,
   type MachineHooks,
   type ShredRequest,
   type ShredVote,
@@ -63,7 +63,7 @@ describe("shred consensus machine fails closed (spec §5.6)", () => {
 
   it("unanimous approves only when every frozen-roster peer approves", async () => {
     const h = await makeHarness(3);
-    const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const req = await h.machine.createRequest("room", 0, 60_000);
     expect(h.machine.state).toBe("VOTING");
     const others = [...h.identities.keys()].slice(1);
     for (const [i, key] of others.entries()) {
@@ -78,7 +78,7 @@ describe("shred consensus machine fails closed (spec §5.6)", () => {
 
   it("any reject ends a unanimous request immediately", async () => {
     const h = await makeHarness(4);
-    const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const req = await h.machine.createRequest("room", 0, 60_000);
     await h.machine.onVoteIncoming(await makeVote(h, [...h.identities.keys()][1], req.requestId, "APPROVE"));
     await h.machine.onVoteIncoming(await makeVote(h, [...h.identities.keys()][2], req.requestId, "REJECT"));
     expect(h.machine.state).toBe("REJECTED");
@@ -90,7 +90,7 @@ describe("shred consensus machine fails closed (spec §5.6)", () => {
 
   it("forged signatures are dropped with a warning, never counted", async () => {
     const h = await makeHarness(2);
-    const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const req = await h.machine.createRequest("room", 0, 60_000);
     const forged = await makeVote(h, [...h.identities.keys()][1], req.requestId, "APPROVE");
     forged.sig = forged.sig.slice(0, -4) + "AAAA";
     await h.machine.onVoteIncoming(forged);
@@ -100,7 +100,7 @@ describe("shred consensus machine fails closed (spec §5.6)", () => {
 
   it("duplicate votes are dropped", async () => {
     const h = await makeHarness(2);
-    const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const req = await h.machine.createRequest("room", 0, 60_000);
     const v1 = await makeVote(h, [...h.identities.keys()][1], req.requestId, "REJECT");
     await h.machine.onVoteIncoming(v1);
     const v2 = await makeVote(h, [...h.identities.keys()][1], req.requestId, "APPROVE");
@@ -112,7 +112,7 @@ describe("shred consensus machine fails closed (spec §5.6)", () => {
   it("votes from peers outside the frozen roster never count", async () => {
     const h = await makeHarness(2);
     const outsider = await generateIdentity();
-    const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const req = await h.machine.createRequest("room", 0, 60_000);
     const vote: ShredVote = {
       type: "SHRED_VOTE",
       requestId: req.requestId,
@@ -157,7 +157,7 @@ describe("shred consensus machine fails closed (spec §5.6)", () => {
 
   it("deadline expiry fails closed", async () => {
     const h = await makeHarness(3);
-    await h.machine.createRequest("room", 0, "MAJORITY", null, 5000);
+    await h.machine.createRequest("room", 0, 5000);
     vi.advanceTimersByTime(6000);
     expect(h.machine.state).toBe("EXPIRED");
     expect(h.hooks.approvals.length).toBe(0);
@@ -166,37 +166,13 @@ describe("shred consensus machine fails closed (spec §5.6)", () => {
   it("unreachable peers stall unanimous requests instead of counting as approval", async () => {
     const h = await makeHarness(3);
     const keys = [...h.identities.keys()];
-    const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const req = await h.machine.createRequest("room", 0, 60_000);
     await h.machine.onVoteIncoming(await makeVote(h, keys[1], req.requestId, "APPROVE"));
     h.machine.markUnreachable(keys[2]);
     expect(h.machine.state).toBe("STALLED");
     expect(h.hooks.approvals.length).toBe(0);
     await h.machine.onVoteIncoming(await makeVote(h, keys[2], req.requestId, "APPROVE"));
     expect(h.machine.state).toBe("APPROVED");
-  });
-
-  it("majority policy passes at strictly more than half", async () => {
-    const h = await makeHarness(4);
-    const keys = [...h.identities.keys()];
-    const req = await h.machine.createRequest("room", 0, "MAJORITY", null, 60_000);
-    await h.machine.onVoteIncoming(await makeVote(h, keys[1], req.requestId, "APPROVE"));
-    expect(h.machine.state).toBe("VOTING");
-    await h.machine.onVoteIncoming(await makeVote(h, keys[2], req.requestId, "APPROVE"));
-    expect(h.machine.state).toBe("APPROVED");
-  });
-
-  it("threshold policy honours k", async () => {
-    const h = await makeHarness(5);
-    const keys = [...h.identities.keys()];
-    const req = await h.machine.createRequest("room", 0, "THRESHOLD", 4, 60_000);
-    await h.machine.onVoteIncoming(await makeVote(h, keys[1], req.requestId, "APPROVE"));
-    await h.machine.onVoteIncoming(await makeVote(h, keys[2], req.requestId, "APPROVE"));
-    expect(h.machine.state).toBe("VOTING");
-    await h.machine.onVoteIncoming(await makeVote(h, keys[3], req.requestId, "APPROVE"));
-    expect(h.machine.state).toBe("APPROVED");
-    const late = await makeVote(h, keys[4], req.requestId, "APPROVE");
-    await h.machine.onVoteIncoming(late);
-    expect(h.hooks.approvals.length).toBe(1);
   });
 
   it("refuses an INITIATOR request from an older or hostile peer", async () => {
@@ -224,45 +200,10 @@ describe("shred consensus machine fails closed (spec §5.6)", () => {
     expect(h.machine.state).toBe("IDLE");
   });
 
-  it("refuses a THRESHOLD request whose bar is below a supermajority", async () => {
-    // The bar rides inside the signed request, so a hostile initiator could
-    // claim THRESHOLD(1) and shred alone. Each receiver checks the claim
-    // against its own roster instead of trusting the number.
-    const h = await makeHarness(6);
-    const initiator = [...h.identities.keys()][1];
-    const forged = {
-      type: "SHRED_REQUEST",
-      requestId: "low-bar",
-      roomIdB64: "room",
-      epoch: 0,
-      policy: "THRESHOLD",
-      threshold: 1,
-      rosterHash: await rosterHash(h.roster),
-      initiatorPeerIdB64: initiator,
-      initiatorPubKeyB64: "",
-      alg: "Ed25519",
-      issuedAt: Date.now(),
-      deadlineMs: 60_000,
-      sig: "",
-    } as unknown as Parameters<typeof h.machine.onRequestIncoming>[0];
-    expect(await h.machine.onRequestIncoming(forged)).toBe(false);
-    expect(h.hooks.approvals.length).toBe(0);
-  });
-
-  it("supermajority scales with the room instead of being a fixed 2", () => {
-    // A fixed bar of 2 is minority rule in any room bigger than three, and
-    // one person with two devices is two peers.
-    expect(supermajorityFor(2)).toBe(2);
-    expect(supermajorityFor(3)).toBe(2);
-    expect(supermajorityFor(6)).toBe(4);
-    expect(supermajorityFor(10)).toBe(7);
-    expect(supermajorityFor(30)).toBe(20);
-  });
-
   it("model check: no random sequence of valid/forged/duplicate/unreachable events ever destroys without meeting policy", async () => {
     const h = await makeHarness(4);
     const keys = [...h.identities.keys()];
-    const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const req = await h.machine.createRequest("room", 0, 60_000);
 
     const voteArb = fc.record({
       which: fc.nat(keys.length),
@@ -275,7 +216,7 @@ describe("shred consensus machine fails closed (spec §5.6)", () => {
       fc.asyncProperty(fc.array(voteArb, { maxLength: 40 }), async (cmds) => {
         const fresh = await makeHarness(4);
         const freshKeys = [...fresh.identities.keys()];
-        const r = await fresh.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+        const r = await fresh.machine.createRequest("room", 0, 60_000);
         for (const cmd of cmds) {
           const voter = freshKeys[cmd.which % freshKeys.length];
           switch (cmd.kind) {
@@ -343,6 +284,34 @@ async function makeVote(
   return vote;
 }
 
+/// A request signed by `from`, with any field replaced, including ones this
+/// build would never make.
+async function signedRequest(
+  h: Harness,
+  from: string,
+  over: Record<string, unknown>,
+): Promise<ShredRequest> {
+  const identity = h.identities.get(from)!;
+  const req = {
+    type: "SHRED_REQUEST",
+    requestId: toB64(crypto.getRandomValues(new Uint8Array(16))),
+    roomIdB64: "room",
+    epoch: 0,
+    policy: "UNANIMOUS",
+    threshold: null,
+    rosterHash: await rosterHash(h.roster),
+    initiatorPeerIdB64: from,
+    initiatorPubKeyB64: toB64(identity.publicKeyRaw),
+    alg: identity.alg,
+    issuedAt: Date.now(),
+    deadlineMs: 60_000,
+    sig: "",
+    ...over,
+  } as unknown as ShredRequest;
+  req.sig = await signAs(identity, req);
+  return req;
+}
+
 async function signAs(identity: Identity, value: object): Promise<string> {
   const cbor2 = await import("cbor2");
   const { sig, ...rest } = value as { sig?: string } & Record<string, unknown>;
@@ -360,7 +329,7 @@ describe("shred consensus — review fixes", () => {
   it("two-peer unanimous: BOTH sides reach APPROVED (responder counts initiator + own ballot)", async () => {
     const h = await makeHarness(2);
     const keys = [...h.identities.keys()];
-    const initiator = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const initiator = await h.machine.createRequest("room", 0, 60_000);
 
     // Responder's machine receives the request…
     const responderHooks = h.hooks;
@@ -393,7 +362,7 @@ describe("shred consensus — review fixes", () => {
   it("vote with mismatched rosterHash is blocked (A-08 tripwire)", async () => {
     const h = await makeHarness(2);
     const keys = [...h.identities.keys()];
-    const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const req = await h.machine.createRequest("room", 0, 60_000);
     const vote = await makeVote(h, keys[1], req.requestId, "APPROVE");
     const forgedHash = await (async () => {
       const { rosterHash } = await import("./roster");
@@ -404,70 +373,6 @@ describe("shred consensus — review fixes", () => {
     await h.machine.onVoteIncoming(vote);
     expect(h.machine.state).toBe("VOTING");
     expect(h.hooks.guardRejects).toContain("roster-mismatch");
-  });
-});
-
-describe("counted policies — arrival order and early exit (review fix 3)", () => {
-  beforeEach(() => vi.useFakeTimers());
-  afterEach(() => vi.useRealTimers());
-
-  it("MAJORITY survives a dissenting vote that arrives first", async () => {
-    const h = await makeHarness(5);
-    const keys = [...h.identities.keys()];
-    const req = await h.machine.createRequest("room", 0, "MAJORITY", null, 60_000);
-
-    // REJECT arrives before the approvals
-    await h.machine.onVoteIncoming(await makeVote(h, keys[1], req.requestId, "REJECT"));
-    expect(h.machine.state).toBe("VOTING");
-    await h.machine.onVoteIncoming(await makeVote(h, keys[2], req.requestId, "APPROVE"));
-    await h.machine.onVoteIncoming(await makeVote(h, keys[3], req.requestId, "APPROVE"));
-    // 3 approvals (initiator + 2) out of 5 = majority reached
-    expect(h.machine.state).toBe("APPROVED");
-  });
-
-  it("MAJORITY fails once the bar is unreachable without waiting for deadline", async () => {
-    const h = await makeHarness(5);
-    const keys = [...h.identities.keys()];
-    const req = await h.machine.createRequest("room", 0, "MAJORITY", null, 60_000);
-    // initiator APPROVEs implicitly; 3 REJECTs make bar of 3 unreachable
-    // because approvals(1) + undecided(1) < bar(3)
-    await h.machine.onVoteIncoming(await makeVote(h, keys[1], req.requestId, "REJECT"));
-    await h.machine.onVoteIncoming(await makeVote(h, keys[2], req.requestId, "REJECT"));
-    // After 2 rejects: approvals=1, rejections=2, undecided=2; 1+2>=3, still open
-    expect(h.machine.state).toBe("VOTING");
-    await h.machine.onVoteIncoming(await makeVote(h, keys[3], req.requestId, "REJECT"));
-    // After 3 rejects: approvals=1, rejections=3, undecided=1; 1+1<3, unreachable
-    expect(h.machine.state).toBe("REJECTED");
-    expect(h.hooks.rejections).toEqual([req.requestId]);
-  });
-
-  it("THRESHOLD needs a supermajority, not the two peers it used to", async () => {
-    // This test previously asserted the opposite: that 2 of 4 was enough.
-    // That is minority rule, and one person with two devices is two peers —
-    // so the fixed bar was a cheaper version of the INITIATOR policy that was
-    // removed for exactly that reason. Four peers now need three.
-    const h = await makeHarness(4);
-    const keys = [...h.identities.keys()];
-    expect(supermajorityFor(4)).toBe(3);
-    const req = await h.machine.createRequest("room", 0, "THRESHOLD", supermajorityFor(4), 60_000);
-
-    // Initiator's implicit APPROVE is 1; a second is still short.
-    await h.machine.onVoteIncoming(await makeVote(h, keys[1], req.requestId, "APPROVE"));
-    expect(h.machine.state).toBe("VOTING");
-
-    // The third reaches the bar.
-    await h.machine.onVoteIncoming(await makeVote(h, keys[2], req.requestId, "APPROVE"));
-    expect(h.machine.state).toBe("APPROVED");
-  });
-
-  it("a stale low bar in the request cannot lower the local one", async () => {
-    // Even if a request carrying THRESHOLD(2) is somehow accepted, evaluate()
-    // takes the stricter of the claimed bar and the local supermajority.
-    const h = await makeHarness(4);
-    const keys = [...h.identities.keys()];
-    const req = await h.machine.createRequest("room", 0, "THRESHOLD", 2, 60_000);
-    await h.machine.onVoteIncoming(await makeVote(h, keys[1], req.requestId, "APPROVE"));
-    expect(h.machine.state).toBe("VOTING");
   });
 });
 
@@ -485,14 +390,14 @@ describe("machine hardening", () => {
     const h = await makeHarness(2);
     const responder = responderFor(h);
 
-    const first = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const first = await h.machine.createRequest("room", 0, 60_000);
     expect(await responder.onRequestIncoming(first)).toBe(true);
     await responder.castMyVote(first.requestId, "REJECT");
     expect(responder.state).toBe("REJECTED");
 
     // Previously this returned false with "busy" forever: nothing resets the
     // machine after a settled vote, so the room could never shred again.
-    const second = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const second = await h.machine.createRequest("room", 0, 60_000);
     expect(await responder.onRequestIncoming(second)).toBe(true);
     expect(responder.state).toBe("VOTING");
   });
@@ -500,7 +405,7 @@ describe("machine hardening", () => {
   it("refuses a malformed request without changing state", async () => {
     const h = await makeHarness(2);
     const responder = responderFor(h);
-    const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const req = await h.machine.createRequest("room", 0, 60_000);
 
     for (const bad of [
       { ...req, requestId: "" },
@@ -526,7 +431,7 @@ describe("a settled vote stays settled", () => {
   async function expired() {
     const h = await makeHarness(3);
     const keys = [...h.identities.keys()];
-    const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const req = await h.machine.createRequest("room", 0, 60_000);
     await h.machine.onVoteIncoming(await makeVote(h, keys[1], req.requestId, "APPROVE"));
     vi.advanceTimersByTime(60_001);
     expect(h.machine.state).toBe("EXPIRED");
@@ -562,7 +467,7 @@ describe("a settled vote stays settled", () => {
     const h = await makeHarness(2);
     const keys = [...h.identities.keys()];
     const responder = new ShredMachine(h.identities.get(keys[1])!, keys[1], () => h.roster, h.hooks);
-    const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const req = await h.machine.createRequest("room", 0, 60_000);
     expect(await responder.onRequestIncoming(req)).toBe(true);
     vi.advanceTimersByTime(60_001);
     expect(responder.state).toBe("EXPIRED");
@@ -582,7 +487,7 @@ describe("a settled vote stays settled", () => {
       onApproved() {},
       onStalled() {},
     });
-    const next = await other.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const next = await other.createRequest("room", 0, 60_000);
     expect(await h.machine.onRequestIncoming(next)).toBe(true);
     expect(h.machine.state).toBe("VOTING");
     expect(h.hooks.guardRejects).not.toContain("busy");
@@ -602,7 +507,7 @@ describe("a request id is used once", () => {
 
   it("refuses a request it has already taken, after that vote ended", async () => {
     const { h, responder } = await pair();
-    const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const req = await h.machine.createRequest("room", 0, 60_000);
     expect(await responder.onRequestIncoming({ ...req })).toBe(true);
     // The initiator withdraws it, which resets every receiver.
     responder.reset();
@@ -611,14 +516,14 @@ describe("a request id is used once", () => {
     expect(h.hooks.guardRejects).toContain("replayed-request");
   });
 
-  it("refuses a new request, signed again under another policy, that reuses a settled id", async () => {
+  it("refuses a new request, signed again on other terms, that reuses a settled id", async () => {
     const { h, keys, responder } = await pair();
-    const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const req = await h.machine.createRequest("room", 0, 60_000);
     expect(await responder.onRequestIncoming({ ...req })).toBe(true);
     await responder.castMyVote(req.requestId, "REJECT");
     expect(responder.state).toBe("REJECTED");
 
-    const again: ShredRequest = { ...req, policy: "MAJORITY", issuedAt: req.issuedAt + 3_600_000, sig: "" };
+    const again: ShredRequest = { ...req, deadlineMs: 30_000, issuedAt: req.issuedAt + 3_600_000, sig: "" };
     again.sig = await signAs(h.identities.get(keys[0])!, again);
     expect(await responder.onRequestIncoming(again)).toBe(false);
     expect(h.hooks.guardRejects).toContain("replayed-request");
@@ -628,9 +533,9 @@ describe("a request id is used once", () => {
 
   it("refuses someone else's request that reuses the id of one this tab made", async () => {
     const { h, keys, responder } = await pair();
-    const mine = await responder.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const mine = await responder.createRequest("room", 0, 60_000);
     responder.reset();
-    const theirs = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const theirs = await h.machine.createRequest("room", 0, 60_000);
     const reused: ShredRequest = { ...theirs, requestId: mine.requestId, sig: "" };
     reused.sig = await signAs(h.identities.get(keys[0])!, reused);
     expect(await responder.onRequestIncoming(reused)).toBe(false);
@@ -641,7 +546,7 @@ describe("a request id is used once", () => {
     const { h, responder } = await pair(2);
     const sent: ShredRequest[] = [];
     for (let i = 0; i < SEEN_REQUEST_LIMIT + 1; i++) {
-      const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+      const req = await h.machine.createRequest("room", 0, 60_000);
       expect(await responder.onRequestIncoming({ ...req })).toBe(true);
       responder.reset();
       sent.push(req);
@@ -657,9 +562,9 @@ describe("a vote counts only for the request it was cast in", () => {
   afterEach(() => vi.useRealTimers());
 
   it("refuses a vote naming another room or epoch", async () => {
-    const h = await makeHarness(3);
+    const h = await makeHarness(2);
     const keys = [...h.identities.keys()];
-    const req = await h.machine.createRequest("room", 0, "MAJORITY", null, 60_000);
+    const req = await h.machine.createRequest("room", 0, 60_000);
     for (const change of [{ roomIdB64: "another-room" }, { epoch: 7 }]) {
       const vote = { ...(await makeVote(h, keys[1], req.requestId, "APPROVE")), ...change, sig: "" };
       vote.sig = await signAs(h.identities.get(keys[1])!, vote);
@@ -674,6 +579,105 @@ describe("a vote counts only for the request it was cast in", () => {
   });
 });
 
+describe("shred asks everyone, for at most two minutes", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("refuses a MAJORITY or THRESHOLD request from an older or hostile peer", async () => {
+    // Those policies counted connections, so one person with more tabs than
+    // the rest of the room together could pass a shred they asked for. A
+    // member can still put either on the wire, signed; nobody honours it.
+    const h = await makeHarness(4);
+    const keys = [...h.identities.keys()];
+    for (const [policy, threshold] of [["MAJORITY", null], ["THRESHOLD", 3]] as const) {
+      const req = await signedRequest(h, keys[1], { policy, threshold });
+      expect(await h.machine.onRequestIncoming(req)).toBe(false);
+      expect(h.machine.state).toBe("IDLE");
+    }
+    expect(h.hooks.guardRejects.filter((r) => r === "policy-not-permitted").length).toBe(2);
+  });
+
+  it("one person's extra connections cannot pass a shred the others never answered", async () => {
+    // The audit's reproduction: A and B, and three connections of M under one
+    // key. M asks under MAJORITY and its other connections approve.
+    const A = await generateIdentity();
+    const B = await generateIdentity();
+    const M = await generateIdentity();
+    const roster: RosterEntry[] = [
+      { peerId: new Uint8Array(16).fill(1), pubkey: A.publicKeyRaw, joinedAtSeq: 1 },
+      { peerId: new Uint8Array(16).fill(2), pubkey: B.publicKeyRaw, joinedAtSeq: 2 },
+    ];
+    for (let i = 0; i < 3; i++) {
+      roster.push({ peerId: new Uint8Array(16).fill(10 + i), pubkey: M.publicKeyRaw, joinedAtSeq: 3 + i });
+    }
+    const approvals: string[] = [];
+    const hooks: MachineHooks = {
+      onApproved: (id) => approvals.push(id),
+      onRejected() {},
+      onExpired() {},
+      onStalled() {},
+      onVoteRejectedByGuard() {},
+    };
+    const a = new ShredMachine(A, toB64(roster[0].peerId), () => roster, hooks);
+    const req: ShredRequest = {
+      type: "SHRED_REQUEST",
+      requestId: "sockpuppets",
+      roomIdB64: "room",
+      epoch: 0,
+      policy: "MAJORITY" as never,
+      threshold: null,
+      rosterHash: await rosterHash(roster),
+      initiatorPeerIdB64: toB64(roster[2].peerId),
+      initiatorPubKeyB64: toB64(M.publicKeyRaw),
+      alg: M.alg,
+      issuedAt: Date.now(),
+      deadlineMs: 60_000,
+      sig: "",
+    };
+    req.sig = await signAs(M, req);
+    expect(await a.onRequestIncoming(req)).toBe(false);
+    for (const conn of roster.slice(3)) {
+      const vote: ShredVote = {
+        type: "SHRED_VOTE",
+        requestId: req.requestId,
+        roomIdB64: "room",
+        epoch: 0,
+        voterPeerIdB64: toB64(conn.peerId),
+        voterPubKeyB64: toB64(M.publicKeyRaw),
+        vote: "APPROVE",
+        rosterHash: req.rosterHash,
+        alg: M.alg,
+        sig: "",
+      };
+      vote.sig = await signAs(M, vote);
+      await a.onVoteIncoming(vote);
+    }
+    expect(a.state).toBe("IDLE");
+    expect(approvals).toEqual([]);
+  });
+
+  it("refuses a request that would stay open for more than two minutes", async () => {
+    const h = await makeHarness(2);
+    const keys = [...h.identities.keys()];
+    for (const deadlineMs of [120_001, 600_000, 3_600_000]) {
+      expect(await h.machine.onRequestIncoming(await signedRequest(h, keys[1], { deadlineMs }))).toBe(false);
+      expect(h.machine.state).toBe("IDLE");
+    }
+    expect(h.hooks.guardRejects.filter((r) => r === "malformed-request").length).toBe(3);
+    expect(await h.machine.onRequestIncoming(await signedRequest(h, keys[1], { deadlineMs: 120_000 }))).toBe(true);
+  });
+
+  it("never asks for more than two minutes, and always asks everyone", async () => {
+    const h = await makeHarness(2);
+    await expect(h.machine.createRequest("room", 0, 120_001)).rejects.toThrow(RangeError);
+    expect(h.machine.state).toBe("IDLE");
+    const req = await h.machine.createRequest("room", 0, 120_000);
+    expect(req.policy).toBe("UNANIMOUS");
+    expect(req.threshold).toBeNull();
+    expect(req.deadlineMs).toBe(SHRED_DEADLINE_MAX_MS);
+  });
+});
+
 describe("cancelling a shred request", () => {
   const current = { requestId: "req-1", initiatorPeerIdB64: "alice" };
 
@@ -681,7 +685,7 @@ describe("cancelling a shred request", () => {
     expect(cancelApplies(current, { requestId: "req-1" }, "alice")).toBe(true);
   });
 
-  it("is ignored from anyone else, so an outvoted member cannot end a MAJORITY vote", () => {
+  it("is ignored from anyone else, so one member cannot end another member's request", () => {
     expect(cancelApplies(current, { requestId: "req-1" }, "mallory")).toBe(false);
   });
 

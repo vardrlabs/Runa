@@ -521,14 +521,17 @@ restored GPU-composited scrolling on large documents.
 
 Click the red **Shred** button in the top-right corner. This opens a dialog
 explaining what will happen. In a multi-person room, **everyone must agree**
-before the shred executes — one person pressing the button alone does nothing
-unless they're the only one there.
+before the shred executes: one person pressing the button alone does nothing
+unless they're the only one there. The others have a minute to answer, and
+if anyone refuses or the time runs out, the room stays.
 
 The agreement is enforced against the other people in the room: a peer cannot
-shred alone, cannot forge your approval, and cannot claim a lower threshold
-than your own view of the room supports. It is **not** enforced against
-whoever runs the server, because the server is what tells your browser who the
-peers are — substitute the keys and a unanimous vote can be manufactured. That
+shred alone and cannot forge your approval. Someone who joins under several
+identities, or with several tabs, counts as several people, so each of those
+has to agree as well; extra tabs can refuse, and they can never outvote anyone.
+It is **not** enforced against whoever runs the server, because the server is
+what tells your browser who the peers are: substitute the keys and a unanimous
+vote can be manufactured. That
 costs a hostile operator nothing they did not already have, since they hold the
 encrypted log and can simply drop it, and it reveals nothing, since they never
 hold a key. [`THREAT_MODEL.md`](docs/THREAT_MODEL.md) sets out where the line
