@@ -301,13 +301,17 @@ section, so this file is not documentation of the release, it is part of it.
   Now a page that gives up an update doesn't count it straight away. It asks
   the server for the history again from the update's first part, because the
   rest may well be there. Only an update that runs out a second time after
-  that, or that three such asks bring nothing more of, is counted as read.
-  That loses nothing the page could have had: it has just read what the
-  history holds of the update, and nobody can read half of one. Time the page
+  the server has answered, or that the answer brought nothing more of, is
+  counted as read. That loses nothing the page could have had: it has just
+  read what the history holds of the update, and nobody can read half of
+  one. An ask the server didn't answer counts for nothing. Time the page
   spent offline, frozen in the background or asleep doesn't count toward
-  giving up, and it doesn't count anything while it is waiting for a key. A
-  later part of an update the page counted makes it ask for the history
-  again. The page sending a large update now sends every part again whenever
+  giving up, and it doesn't count anything while it is waiting for a key.
+  Once a page has counted an update, a part it has already counted is
+  ignored, and a part at a new place in the history asks for the history at
+  most once more, from that part on. A page asks again at most every 10
+  seconds and at most six times in any ten minutes, so nobody can keep pages
+  replaying the history by sending pieces. The page sending a large update now sends every part again whenever
   it reconnects, and starts again from the first part when more than 100
   seconds passed since its previous part went out, measured on whichever of
   its clocks moved further, which covers a laptop that slept with the

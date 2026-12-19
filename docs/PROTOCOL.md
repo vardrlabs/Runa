@@ -259,10 +259,15 @@ window were lost, and nothing noticed.
   receiver's looks, on whichever of its clocks moved further, do not count,
   so time offline, frozen or asleep does not). The first lapse counts
   nothing and asks for the log again from the message's first index; only a
-  message that lapses again after that, or for which three such asks bring
-  nothing more, has its entries counted (amendment H), and not while the
-  receiver waits for a key. A later part of a lapsed message asks for the
-  log again from its first index. A receiver holds at most four unfinished
+  message that lapses again after the server answered, or whose answered
+  ask brought none of it back, has its entries counted (amendment H), and
+  not while the receiver waits for a key. An ask is answered once an entry
+  the log already held at or past its index arrives, or a snapshot; the
+  server drops a sync request while a replay runs, and such an ask counts
+  for nothing. A part at an entry already counted for its message is
+  ignored; a part at a new entry asks once more at most in the message's
+  life, from that entry. Asks go out at most every 10 s and six times in
+  ten minutes awake. A receiver holds at most four unfinished
   messages per sender connection (dropping that connection's oldest first)
   and 128 messages or 64 MiB in all, counting each message's part-slot list
   (dropping from the sender holding the most first); a dropped message

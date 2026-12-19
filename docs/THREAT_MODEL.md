@@ -685,8 +685,11 @@ A page gives up an update split into parts when none of its parts has arrived
 for two minutes of the page being awake and connected; time it spent offline,
 frozen or asleep does not count. The first time, it counts nothing and asks the
 server for the log again from the update's first part. Only an update that runs
-out again after that, or that three such asks bring nothing more of, has its
-entries counted as read, and never while the page is waiting for a key. So a
+out again after the server answered, or that the answer brought nothing more
+of, has its entries counted as read, and never while the page is waiting for a
+key. An ask counts as answered only once an entry the log already held at or
+past its index comes back, since the server drops a sync request while a replay
+is still running. So a
 part whose siblings never come holds back the snapshots after it for a few
 minutes rather than for good. Through 0.5.5 such parts were never counted, and
 one of them, from a tab closed halfway through a large paste, stopped the
@@ -694,8 +697,12 @@ room's history from being trimmed for the rest of its life. Counting them then
 loses nothing the page could have had: it has just read what the log holds of
 the update, and half an update can't be read. The page that sent it keeps it
 until every part is stored, sending every part again on each reconnect and
-after its parts stall for more than 100 seconds on either of its clocks, and a
-later part of an update a page counted makes that page ask for the log again.
+after its parts stall for more than 100 seconds on either of its clocks. Once a
+page has counted an update, a part at an entry it counted is ignored, and a part
+at a new entry asks for the log at most once more in that update's life, from
+that entry on. A page asks for the log again at most every 10 seconds and six
+times in ten minutes of being awake, however many parts members send, so a
+burst of parts costs each page at most that many replays.
 A page holds at most four unfinished updates per connection and drops that
 connection's own oldest first, so one connection's unfinished parts can't push
 out another's update, which through 0.5.5 took 32 of them. A member who opens

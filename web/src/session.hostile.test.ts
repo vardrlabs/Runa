@@ -605,23 +605,39 @@ describe("a split update that never completes", () => {
     expect(session.doc.value.includes("PASTE-")).toBe(true);
   });
 
-  it("P2 awake: a part that reaches a live page after it lapsed brings the rest back from the log", async () => {
+  it("P2 awake: a paste whose sender stalled for five minutes arrives from the round the sender sends again", async () => {
     const { session, contentKey, ws } = await joined();
-    const log = await pasteLog(contentKey);
-    // The sender stalls after part 0: the server holds only this much.
+    const paste = textUpdate("PASTE-" + "p".repeat(3000));
+    const parts = splitIntoParts(paste, Math.ceil(paste.length / 3) + 1, new Uint8Array(8).fill(0xaa));
+    const plain: [Uint8Array, Uint8Array][] = [
+      [OTHER, textUpdate("a")],
+      [HONEST, parts[0]],
+      // Five minutes later the sender's next part goes out, and because more
+      // than 100 s passed, it then sends every part again.
+      [HONEST, parts[1]],
+      [HONEST, parts[0]],
+      [HONEST, parts[1]],
+      [HONEST, parts[2]],
+    ];
+    const log = await Promise.all(plain.map(([who, pt], i) => memberFrame(contentKey, who, FT.DOC_UPDATE, pt, { index: i })));
     let stored = 2;
     const serve = syncServer(() => log.slice(0, stored));
     ws.deliver(log[0]);
     ws.deliver(log[1]);
     await sleep(30);
-    // Awake and connected, but the next part is held up for five minutes.
+    // Awake and connected while the sender is stalled: the first part lapses
+    // twice and is counted.
     await awake(session, ws, serve, 300_000);
     expect(session.doc.value.includes("PASTE-")).toBe(false);
+    expect(cursorOf(session)).toBe(2);
     stored = log.length;
     for (let i = 2; i < log.length; i++) ws.deliver(log[i]);
-    await sleep(50);
-    await serve(ws);
     await waitFor(() => expect(session.doc.value.includes("PASTE-")).toBe(true));
+    // The counted part, replayed again, is not news and asks for nothing.
+    const asked = syncFrom(ws).length;
+    ws.deliver(log[1]);
+    await awake(session, ws, serve, 60_000);
+    expect(syncFrom(ws).length).toBe(asked);
   });
 
   it("P2c: a page offline for three minutes in the middle of a paste applies it after reconnecting", async () => {

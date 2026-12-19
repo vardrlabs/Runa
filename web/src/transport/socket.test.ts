@@ -500,12 +500,12 @@ describe("a split update that does not arrive whole", () => {
     new DataView(i.buffer).setBigUint64(0, BigInt(index), false);
     return concatBytes(header, sender, i, env);
   }
-  /// Part 0 of a two-part update whose part 1 never comes, under a message
-  /// id of its own.
-  const orphan = (n: number) => {
+  /// Part 0 (or `part`) of a two-part update whose other part never comes,
+  /// under a message id of its own.
+  const orphan = (n: number, part = 0) => {
     const id = new Uint8Array(8).fill(1);
     new DataView(id.buffer).setUint16(0, n, false);
-    return splitIntoParts(text("x".repeat(600)), 400, id)[0];
+    return splitIntoParts(text("x".repeat(600)), 400, id)[part];
   };
 
   async function receiver() {
@@ -570,6 +570,64 @@ describe("a split update that does not arrive whole", () => {
     expect(taken).toEqual([]);
     await awake(socket, ws, 150_000, serve);
     expect(taken).toEqual([4]);
+  });
+
+  it("counts nothing on asks the server never answered (it drops a sync request while a replay runs)", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    const entry = await fromMember(OTHER, key, orphan(1), 4);
+    ws.deliver(entry);
+    await sleep(50);
+    await awake(socket, ws, 1_200_000);
+    expect(syncRequests(ws).length).toBeGreaterThan(0);
+    expect(taken).toEqual([]);
+    // Once the log is read from it, it runs its course.
+    await awake(socket, ws, 900_000, async (from) => {
+      if (from <= 4) ws.deliver(entry);
+    });
+    expect(taken).toEqual([4]);
+  });
+
+  it("Q2: twenty orphans from one connection in a log nobody trims settle after a few asks, and the asks stop", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    const log = new Map<number, Uint8Array>();
+    for (let k = 0; k < 20; k++) log.set(4 + k, await fromMember(OTHER, key, orphan(k), 4 + k));
+    for (const [, f] of log) ws.deliver(f);
+    await sleep(50);
+    const serve = async (from: number) => {
+      for (const [i, f] of log) if (i >= from) ws.deliver(f);
+    };
+    await awake(socket, ws, 1_800_000, serve);
+    const firstHalf = syncRequests(ws).length;
+    expect(new Set(taken)).toEqual(new Set([...log.keys()]));
+    await awake(socket, ws, 1_800_000, serve);
+    expect(syncRequests(ws).length).toBe(firstHalf);
+    expect(firstHalf).toBeLessThanOrEqual(6);
+  });
+
+  it("Q1: parts under a member's own counted message ids ask at most once each, never from the counted entries", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    const log = new Map<number, Uint8Array>();
+    for (let k = 0; k < 5; k++) log.set(4 + k, await fromMember(OTHER, key, orphan(k), 4 + k));
+    for (const [, f] of log) ws.deliver(f);
+    await sleep(50);
+    await awake(socket, ws, 1_200_000, async (from) => {
+      for (const [i, f] of log) if (i >= from) ws.deliver(f);
+    });
+    expect(new Set(taken)).toEqual(new Set([4, 5, 6, 7, 8]));
+    const before = syncRequests(ws).length;
+    // The counted entries again, as a replay would bring them: ignored.
+    for (const [, f] of log) ws.deliver(f);
+    // Then 30 new parts under the same five ids, one every ten seconds.
+    for (let n = 0; n < 30; n++) {
+      ws.deliver(await fromMember(OTHER, key, orphan(n % 5, 1), 1000 + n));
+      await sleep(5);
+      offset += 10_000;
+      wall += 10_000;
+      socket.readyForSnapshot();
+    }
+    const induced = syncRequests(ws).slice(before);
+    expect(induced.length).toBeLessThanOrEqual(5);
+    for (const from of induced) expect(from).toBeGreaterThanOrEqual(1000);
   });
 
   it("is never given up while the page is offline, or across a gap in which it was frozen or asleep", async () => {
@@ -1426,6 +1484,27 @@ describe("updates under the root a re-root left (amendment K)", () => {
     // Given time to arrive, the old-root update is still not read.
     await sleep(30);
     expect(got).toEqual([text("under the new root")]);
+  });
+
+  it("M6: still reads an old-root entry in a sync response asked for mid-session, past the log length at join", async () => {
+    const got: Uint8Array[] = [];
+    const { socket, key, keyring } = await makeSocket({ epochOverlapMs: 0, events: { onDocUpdate: (_s, pt) => got.push(pt) } });
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck({ indexed: true, log_len: 2 }));
+    await sleep(0);
+    // Written under the root before the re-root, at index 4, after this page joined.
+    const entry = await incomingIndexed(0, key, text("written before the re-root"), 4);
+    ws.deliver(entry);
+    await waitFor(() => got.length === 1);
+    const content = await crypto.subtle.importKey("raw", new Uint8Array(32).fill(0x51), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+    const chain = await crypto.subtle.importKey("raw", new Uint8Array(32).fill(0x52), "HKDF", false, ["deriveBits", "deriveKey"]);
+    expect(await keyring.reroot(1, content, chain)).not.toBeNull();
+    socket.adoptEpoch(1);
+    // A sync request mid-session, as a re-ask sends, and the server's answer.
+    socket.sendSyncRequest(3);
+    ws.deliver(entry);
+    await waitFor(() => got.length === 2, 1000);
   });
 
   it("still reads old-root entries inside a sync response after the overlap, and only those", async () => {
