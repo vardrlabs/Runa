@@ -74,6 +74,18 @@ section, so this file is not documentation of the release, it is part of it.
   on each other forever, and every later edit to that room would stall another
   server thread. I could not make it happen: about 460,000 joins against a
   steady stream of edits never hit it. The reply now reads the log once.
+- **A room destroyed just after a restart could in principle come back
+  empty.** After a restart every member presents a ticket for the same room,
+  and the server checked whether the room had been destroyed before it took
+  the lock that puts the room back. If the room was brought back by one member,
+  shredded and removed in that gap, another member's ticket then brought it
+  back, empty, under its old link. The removal also took the room out before
+  it wrote down that it was destroyed, a second gap of the same kind. Both
+  gaps were microseconds wide, and a shred takes a vote and its
+  acknowledgements, so I only made it happen in a test that removes the room
+  the instant it is back. The server now records the destruction before the
+  room leaves and checks for it again under that lock. This was in every
+  release with restart tickets, from 0.5.0.
 
 ### Security
 
