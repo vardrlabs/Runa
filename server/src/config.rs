@@ -247,6 +247,15 @@ impl Config {
         // writer keeping to its own limit would be held back by the room.
         c.room_bytes_per_sec =
             c.room_bytes_per_sec.clamp(c.bytes_per_conn_per_sec, u64::from(u32::MAX) / 2);
+        // A frame can wait for a whole frame from every connection in the
+        // room, at the room's rate, and the page allows a held frame two
+        // minutes (flood review 2, R3). Past `HELD_WAIT_BUDGET` the room is
+        // made smaller rather than let a page give up on a member who is only
+        // waiting their turn. The room's rate is at least half a frame a
+        // second, so this never goes below about 50 people.
+        let frame_secs = (c.max_frame_bytes + crate::runar::room::RELAY_OVERHEAD) as f64 / c.room_bytes_per_sec as f64;
+        let fits = (HELD_WAIT_BUDGET.as_secs_f64() / frame_secs).floor() as usize;
+        c.max_peers_per_room = c.max_peers_per_room.min(fits.max(2));
     }
 
     /// The most all of one room's connections may send at once: twice the
@@ -306,6 +315,13 @@ impl Config {
 
 /// See `Config::transport_message_cap`.
 const TRANSPORT_SLACK: usize = 8 * 1024;
+/// The longest one frame may have to wait for the room's budget: a whole
+/// frame from every connection in the room ahead of it, at the room's rate.
+/// The page counts its deadlines from the server's HELD notices for up to two
+/// minutes after it sent (PROTOCOL.md amendment G), and gives up ten seconds
+/// after that; this leaves room for both and for a slow link.
+pub const HELD_WAIT_BUDGET: Duration = Duration::from_secs(100);
+
 /// The process before anyone connects.
 const BASELINE_MIB: u64 = 25;
 /// The rate limiters' tables, every one full.
@@ -452,6 +468,32 @@ mod tests {
         high.settle();
         assert_eq!(high.room_bytes_per_sec, 64 * MIB);
         assert_eq!(high.room_burst_bytes(), 2 * MIB, "a faster room still bursts no more than half a queue");
+    }
+
+    /// Flood review 2, R3. One frame can wait about the room's whole line of
+    /// whole frames, one per connection, at the room's rate, and the page
+    /// gives a held frame two minutes. With 64 people and 2 MiB frames at
+    /// 1 MiB a second that was over two minutes, and the page gave up.
+    #[test]
+    fn the_longest_wait_for_one_frame_fits_the_pages_allowance() {
+        const MIB: usize = 1024 * 1024;
+        let worst = |c: &super::Config| {
+            c.max_peers_per_room as f64 * (c.max_frame_bytes + crate::runar::room::RELAY_OVERHEAD) as f64
+                / c.room_bytes_per_sec as f64
+        };
+        let mut big = super::Config {
+            max_peers_per_room: 64,
+            max_frame_bytes: 2 * MIB,
+            bytes_per_conn_per_sec: MIB as u64,
+            room_bytes_per_sec: MIB as u64,
+            ..super::Config::default()
+        };
+        big.settle();
+        assert!(worst(&big) <= super::HELD_WAIT_BUDGET.as_secs_f64(), "{} people, worst wait {:.0} s", big.max_peers_per_room, worst(&big));
+        assert!(big.max_peers_per_room >= 32, "clamped to {}", big.max_peers_per_room);
+        let mut usual = super::Config::default();
+        usual.settle();
+        assert_eq!(usual.max_peers_per_room, 32, "the shipped room size is left alone");
     }
 
     #[test]
