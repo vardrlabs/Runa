@@ -558,7 +558,6 @@ body.paged-mode > #root { display: none !important; }
     visibility: visible;
   }
 }
-#runa-paged-host:not(:empty) ~ * { }
 
 @page {
   size: A4;
