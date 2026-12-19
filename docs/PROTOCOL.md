@@ -261,10 +261,15 @@ window were lost, and nothing noticed.
   nothing and asks for the log again from the message's first index; only a
   message that lapses again after the server answered, or whose answered
   ask brought none of it back, has its entries counted (amendment H), and
-  not while the receiver waits for a key. An ask is answered once an entry
-  the log already held at or past its index arrives, or a snapshot; the
-  server drops a sync request while a replay runs, and such an ask counts
-  for nothing. A part at an entry already counted for its message is
+  not while the receiver waits for a key. An ask is answered for a message
+  once a DOC_UPDATE in [from, highest index relayed when it was asked]
+  arrives at or past the message's last index: the log held it, so it is
+  the replay, and the replay has passed the message. The server drops a
+  sync request while a replay runs, and such an ask answers nothing. A
+  SNAPSHOT is no evidence, since a replayed one and a live relay look the
+  same; one that covers the message's entries moves the watermark past them.
+  A counted message whose later group lapsed while the receiver waited for
+  a key has those entries counted once it may count again. A part at an entry already counted for its message is
   ignored; a part at a new entry asks once more at most in the message's
   life, from that entry. Asks go out at most every 10 s and six times in
   ten minutes awake. A receiver holds at most four unfinished

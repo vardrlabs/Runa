@@ -493,8 +493,8 @@ describe("the log index of every entry", () => {
 describe("a split update that does not arrive whole", () => {
   /// An entry from `sender`, sealed under `key`, as the relay delivers it to a
   /// connection that asked for indexes.
-  async function fromMember(sender: Uint8Array, key: CryptoKey, plaintext: Uint8Array, index: number) {
-    const header = encodeHeader({ version: PROTOCOL_VERSION, frameType: FT.DOC_UPDATE, roomId: ROOM, epoch: 0, nonceSess: new Uint8Array(4), flags: 0 });
+  async function fromMember(sender: Uint8Array, key: CryptoKey, plaintext: Uint8Array, index: number, epoch = 0) {
+    const header = encodeHeader({ version: PROTOCOL_VERSION, frameType: FT.DOC_UPDATE, roomId: ROOM, epoch, nonceSess: new Uint8Array(4), flags: 0 });
     const env = await new FrameCipher(key, sender).encrypt(header, plaintext);
     const i = new Uint8Array(8);
     new DataView(i.buffer).setBigUint64(0, BigInt(index), false);
@@ -585,6 +585,67 @@ describe("a split update that does not arrive whole", () => {
       if (from <= 4) ws.deliver(entry);
     });
     expect(taken).toEqual([4]);
+  });
+
+  it("R1: a counted message's later part that lapses while a key is missing is counted once the key is in", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    const log = new Map<number, Uint8Array>();
+    const serve = async (from: number) => {
+      for (const [i, f] of log) if (i >= from) ws.deliver(f);
+    };
+    log.set(4, await fromMember(OTHER, key, orphan(1), 4));
+    ws.deliver(log.get(4)!);
+    await sleep(20);
+    await awake(socket, ws, 330_000, serve);
+    expect(taken).toContain(4);
+    // Another part of that message at a new index: a struck group again.
+    log.set(20, await fromMember(OTHER, key, orphan(1, 1), 20));
+    ws.deliver(log.get(20)!);
+    await sleep(20);
+    await awake(socket, ws, 90_000, serve);
+    // A frame under a key this page does not hold yet: it may not count.
+    ws.deliver(await fromMember(OTHER, key, text("ahead"), 21, 1));
+    await sleep(20);
+    await awake(socket, ws, 30_000, serve);
+    expect(taken).not.toContain(20);
+    socket.takeMissedAhead();
+    await awake(socket, ws, 600_000, serve);
+    expect(taken).toContain(20);
+  });
+
+  it("R2: a live snapshot is not an answer to an ask, and a replay answers a message only once it has passed it", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    ws.deliver(await fromMember(OTHER, key, orphan(2), 4));
+    await sleep(10);
+    // The server never answers; the elected member's routine snapshot is
+    // relayed live meanwhile.
+    await awake(socket, ws, 150_000);
+    expect(syncRequests(ws).length).toBeGreaterThan(0);
+    const header = encodeHeader({ version: PROTOCOL_VERSION, frameType: FT.SNAPSHOT, roomId: ROOM, epoch: 0, nonceSess: new Uint8Array(4), flags: 0 });
+    const covers = new Uint8Array(8);
+    new DataView(covers.buffer).setBigUint64(0, 2n, false);
+    ws.deliver(concatBytes(header, new Uint8Array(16).fill(0x31), covers, new Uint8Array(64).fill(7)));
+    await sleep(20);
+    await awake(socket, ws, 300_000);
+    expect(taken).toEqual([]);
+  });
+
+  it("R2: the first entry of a long replay does not answer for a message further along it", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    const a = await fromMember(OTHER, key, orphan(3), 3);
+    ws.deliver(a);
+    ws.deliver(await fromMember(OTHER, key, orphan(4), 10));
+    await sleep(20);
+    // Both lapse and one ask goes out, from 3. The replay gets as far as
+    // entry 3 and no further (a slow link, a long log): entry 10 has not
+    // been read again.
+    let served = false;
+    await awake(socket, ws, 900_000, async (from) => {
+      if (!served && from <= 3) ws.deliver(a);
+      served = true;
+    });
+    expect(taken).toContain(3);
+    expect(taken).not.toContain(10);
   });
 
   it("Q2: twenty orphans from one connection in a log nobody trims settle after a few asks, and the asks stop", async () => {

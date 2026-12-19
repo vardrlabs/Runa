@@ -336,8 +336,9 @@ interface GivenUp {
   counted: Set<number> | null;
   /// On the awake clock: when it lapsed or was last asked for.
   at: number;
-  /// Replays the server answered from at or below `first` since it lapsed.
-  served: number;
+  /// The server answered an ask for it: a replay that began at or below
+  /// `first` has delivered an entry at or past its last index.
+  served: boolean;
   /// A counted message asks for the log once more at most, for a part at an
   /// index it has not counted.
   reasked: boolean;
@@ -1108,8 +1109,6 @@ export class RunaSocket {
       }
       case FT.SNAPSHOT: {
         if (env.body.length < 8) return;
-        // A snapshot only ever comes in answer to a sync request.
-        this.syncAnswered();
         const covers = snapshotCoversOf(env.body);
         try {
           const pt = await decryptEnvelope(
@@ -1382,7 +1381,7 @@ export class RunaSocket {
         indexes: [],
         counted,
         at: this.aliveNow(),
-        served: 0,
+        served: false,
         reasked: known?.reasked ?? false,
       });
       return;
@@ -1394,7 +1393,7 @@ export class RunaSocket {
       known.at = this.aliveNow();
       return;
     }
-    this.remember(key, { sender: group.sender, first, indexes: group.indexes, counted: null, at: this.aliveNow(), served: 0, reasked: false });
+    this.remember(key, { sender: group.sender, first, indexes: group.indexes, counted: null, at: this.aliveNow(), served: false, reasked: false });
     this.askFor(first);
   }
 
@@ -1412,6 +1411,9 @@ export class RunaSocket {
           break;
         }
       }
+      // A counted one may still hold entries waiting to be counted: they are
+      // counted now rather than forgotten.
+      if (victim && victim[1].indexes.length) this.events.onEntriesTaken?.(victim[1].indexes);
       if (!victim) {
         const load = new Map<string, number>();
         for (const r of this.givenUp.values()) load.set(r.sender, (load.get(r.sender) ?? 0) + 1);
@@ -1423,20 +1425,25 @@ export class RunaSocket {
   }
 
   /// Called with the index of every relayed DOC_UPDATE before it is opened.
-  /// An entry at or above the last sync request's index that the log already
-  /// held when it was asked is the server answering it, so every message
-  /// given up at or above that index has had the log read again.
+  /// An entry in [from, upTo] of the last sync request is the server's
+  /// replay (the log already held it when it was asked, so it is not live),
+  /// and it has read the log again as far as that entry: every message given
+  /// up whose entries all lie between `from` and it has been answered. Only
+  /// replayed DOC_UPDATEs are evidence. A replayed snapshot looks exactly like
+  /// the elected member's snapshot relayed live (the server marks neither),
+  /// so a snapshot answers nothing; one that covers a message's entries moves
+  /// the watermark past them anyway. Through 8696cda any snapshot, and the
+  /// first entry of a replay, answered every message at once.
   private noteRelayedIndex(index: number): void {
     const p = this.syncProbe;
-    if (p && index >= p.from && index <= p.upTo) this.syncAnswered();
+    if (p && index >= p.from && index <= p.upTo) {
+      for (const r of this.givenUp.values()) {
+        if (r.counted || r.served || r.first < p.from) continue;
+        if (Math.max(...r.indexes) <= index) r.served = true;
+      }
+      if (index >= p.upTo) this.syncProbe = null;
+    }
     if (index > this.maxSeenIndex) this.maxSeenIndex = index;
-  }
-
-  private syncAnswered(): void {
-    const p = this.syncProbe;
-    if (!p) return;
-    this.syncProbe = null;
-    for (const r of this.givenUp.values()) if (!r.counted && r.first >= p.from) r.served += 1;
   }
 
   /// Forget every half-received update without counting anything: for a log
@@ -1457,8 +1464,19 @@ export class RunaSocket {
       if (now - g.at > REASSEMBLY_STALE_MS) this.lapse(id, g);
     }
     for (const [id, r] of this.givenUp) {
-      if (r.counted || now - r.at <= REASSEMBLY_STALE_MS) continue;
-      if (r.served === 0 || !this.mayCount()) {
+      if (now - r.at <= REASSEMBLY_STALE_MS) continue;
+      if (r.counted) {
+        // Entries of a counted message whose later group lapsed while this
+        // page could not count (`lapse`): counted once it can. Through
+        // 8696cda they were never counted, and held the watermark for good.
+        if (r.indexes.length && this.mayCount()) {
+          this.events.onEntriesTaken?.(r.indexes);
+          for (const i of r.indexes) r.counted.add(i);
+          r.indexes = [];
+        }
+        continue;
+      }
+      if (!r.served || !this.mayCount()) {
         // Not answered yet: ask again (within the budget).
         r.at = now;
         this.askFor(r.first);

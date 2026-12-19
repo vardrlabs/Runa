@@ -304,7 +304,10 @@ section, so this file is not documentation of the release, it is part of it.
   the server has answered, or that the answer brought nothing more of, is
   counted as read. That loses nothing the page could have had: it has just
   read what the history holds of the update, and nobody can read half of
-  one. An ask the server didn't answer counts for nothing. Time the page
+  one. An ask counts as answered only once the server has replayed the
+  history past every part of the update the page holds. A snapshot doesn't
+  count, because a page can't tell one sent in answer from one passed on as
+  it was taken. Time the page
   spent offline, frozen in the background or asleep doesn't count toward
   giving up, and it doesn't count anything while it is waiting for a key.
   Once a page has counted an update, a part it has already counted is
