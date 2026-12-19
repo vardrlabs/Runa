@@ -126,6 +126,69 @@ Two variables must stay unset in production:
 - `RUNA_ALLOW_CEILING_OPTOUT` — lets any anonymous caller create a room that
   never expires, which is a permanent memory reservation.
 
+## HTTP limits
+
+RÚNA holds every HTTP connection to these limits itself, on the clearnet
+listener and the onion listener alike. They are fixed in the binary, not set
+in `runa.env`:
+
+| Limit | Value | What happens past it |
+|---|---|---|
+| Time to send a request's headers | 10 s | the connection is closed |
+| Time a kept-alive connection may sit idle between requests | 10 s | the connection is closed |
+| Size of a request's headers | 16 KiB | `431`, and the connection is closed |
+| Size of a request body | 80 KiB | `413` |
+| Time for an `/api` request's body to arrive and its answer to go out, once its headers are in | 10 s | `408` |
+| Time open HTTP connections get to finish when the service stops | 10 s | the process exits anyway |
+
+A websocket leaves these limits once it is upgraded; the per-connection frame
+and byte limits take over from there. The stop limit comes after the restart
+countdown and the handover, so `RUNA_SHUTDOWN_GRACE_SECS` plus about 15 s has
+to stay below `TimeoutStopSec` in `runa.service` (60 + 15 against 90 as
+shipped).
+
+Through 0.5.5 none of the first three existed: a connection that sent part of
+its headers and stopped was held forever, with up to about 400 KB of buffer
+behind it, and 1,000 of them held 425 MB in a local test. With the limits,
+1,000 such connections held about 27 MB and were all closed 10 s later. The
+number of HTTP connections is still not capped, though, so the memory they
+can hold for those 10 s grows with how fast one source can open them.
+
+On the clearnet side Caddy sits in front and meets every connection first,
+so it is worth giving it limits of its own. A body cap a little above
+RÚNA's goes in the RÚNA vhost and touches no other site:
+
+```caddy
+runa.example.com {
+	request_body {
+		max_size 96KB
+	}
+	reverse_proxy 127.0.0.1:3000
+}
+```
+
+Caddy's read timeouts are global options (`servers { timeouts { ... } }`)
+and apply to every site on the box, so the deploy does not set them. Caddy
+documents defaults of 1 minute for `read_header` and 5 minutes for `idle`.
+If every site on the box can live with it, something like this is a
+reasonable backstop:
+
+```caddy
+{
+	servers {
+		timeouts {
+			read_header 10s
+			idle 2m
+		}
+	}
+}
+```
+
+Check the option names against the documentation for the Caddy version on
+the box (`caddy version`) before using them. The onion listener has no
+proxy in front of it, which is why RÚNA's own limits are the ones that
+count there.
+
 ## Onion service
 
 ```sh
