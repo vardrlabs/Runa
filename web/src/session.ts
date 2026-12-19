@@ -1005,9 +1005,9 @@ export class Session {
       quietly(() => this.events.onTemper("COLD"));
       throw e;
     }
-    // Clears the departures the re-root cut out and reports "ok", which
-    // reaches the page.
-    quietly(() => this.coordinator.reRooted(r.targetKey));
+    // Clears the departures the re-root cut out, keeps those of anyone it
+    // handed the new way in to, and reports "ok", which reaches the page.
+    quietly(() => this.coordinator.reRooted(r.targetKey, r.handedTo));
     quietly(() => this.machine.reset());
     quietly(() => this.events.onShredState("IDLE"));
     this.rerootGen += 1;

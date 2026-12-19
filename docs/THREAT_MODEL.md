@@ -163,6 +163,11 @@ What that buys is narrow, so here it is exactly:
   away.
 - **It gives no backward secrecy.** A departed peer keeps everything they saw
   while they were there.
+- **A removal or link change does not excuse anyone from it.** A change of
+  link starts the key again, which cuts out everyone who had already left.
+  Someone who was handed the new link by that change and leaves straight
+  after it, even before everyone else has finished applying it, still counts
+  as a departure, and the key changes again a minute later.
 - **Everyday rooms do not rotate when someone leaves.** An everyday room
   promises that its link opens it later, and a rotated room cannot keep that
   promise: what was written after a rotation can be opened only through someone

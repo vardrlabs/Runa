@@ -1,0 +1,344 @@
+// Amendments J and K together, under the orderings a real relay produces:
+// the EpochCoordinator and EvictCoordinator wired as session.ts wires them
+// (one exclusive queue, applyReRoot calling coordinator.reRooted, PEER_LEAVE
+// reaching coordinator.memberLeft at once and evict.memberLeft on the queue),
+// behind a stand-in relay that applies the server's ordering rules. Each case
+// here was found by the December audit (epoch-j).
+import { describe, expect, it } from "vitest";
+import { decryptWithExplicitNonce, encryptWithExplicitNonce } from "../crypto/aead";
+import { deriveChainKey } from "../crypto/epoch";
+import { generateIdentity, signPayload, type Identity } from "../crypto/identity";
+import { generateKx, kxStatement, type KxPair } from "../crypto/kx";
+import { EvictCoordinator, type ReRooted } from "../evict/coordinator";
+import { newLinkWayIn, newPassWayIn } from "../evict/reroot";
+import { encodeHeader, FT, PROTOCOL_VERSION } from "../transport/frame";
+import { EpochCoordinator, type KeyStatus, type MemberView } from "./coordinator";
+import { Keyring } from "./keyring";
+import { LEAVE_GRACE_MS, ROTATOR_FALLBACK_MS } from "./rotation";
+
+const ROOM = new Uint8Array(16).fill(7);
+const IV = new Uint8Array(12).fill(1);
+const STRONG = "copper harbor lantern quietly orbits seventeen marigold";
+
+const header = (ft: number, epoch: number) =>
+  encodeHeader({ version: PROTOCOL_VERSION, frameType: ft, roomId: ROOM, epoch, nonceSess: new Uint8Array(4), flags: 0 });
+
+async function sameKey(a: CryptoKey | null, b: CryptoKey | null): Promise<boolean> {
+  if (!a || !b) return false;
+  const ct = await encryptWithExplicitNonce(a, IV, new Uint8Array([1]), undefined);
+  try {
+    await decryptWithExplicitNonce(b, IV, ct, undefined);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const epochOf = (h: Uint8Array) => new DataView(h.buffer, h.byteOffset).getUint32(20, false);
+const nextTask = () => new Promise((r) => setTimeout(r, 0));
+
+/// A stand-in relay with the server's ordering: the first step for the next
+/// epoch wins and goes to everyone, a frame at the room's epoch goes to
+/// everyone but its sender, a commit at the room's epoch re-roots and goes to
+/// everyone, its sender too, and a connection that closes produces PEER_LEAVE
+/// after everything already relayed to it.
+class Hub {
+  epoch = 0;
+  peers: Peer[] = [];
+  now = 1_000_000;
+  pending: Promise<unknown>[] = [];
+  /// Called right after a commit has been relayed: a peer closing at once.
+  afterCommit: (() => void) | null = null;
+  /// While set, EPOCH_KEY frames are held here instead of relayed.
+  captured: { from: Peer; h: Uint8Array; body: Uint8Array }[] | null = null;
+
+  epochKey(from: Peer, h: Uint8Array, body: Uint8Array): boolean {
+    if (!this.peers.includes(from)) return false;
+    if (this.captured) {
+      this.captured.push({ from, h, body });
+      return true;
+    }
+    return this.relayEpochKey(from, h, body);
+  }
+
+  relayEpochKey(from: Peer, h: Uint8Array, body: Uint8Array): boolean {
+    const e = epochOf(h);
+    let to: Peer[];
+    if (e === this.epoch + 1) {
+      this.epoch = e;
+      to = this.peers;
+    } else if (e === this.epoch) {
+      to = this.peers.filter((p) => p !== from);
+    } else return true;
+    for (const p of to) this.pending.push(p.coord.receive(h, e, from.id, body));
+    return true;
+  }
+
+  sealed(from: Peer, ft: number, pt: Uint8Array): boolean {
+    for (const p of this.peers) if (p !== from) this.pending.push(p.ev.receiveFrame(ft, from.id, pt));
+    return true;
+  }
+
+  commit(from: Peer, h: Uint8Array, body: Uint8Array): boolean {
+    const e = epochOf(h);
+    if (e !== this.epoch || !this.peers.includes(from)) return true;
+    this.epoch += 1;
+    const target = body.slice(16, 32);
+    const named = target.some((x) => x !== 0);
+    const removed = this.peers.filter((p) => named && p.id.every((x, i) => x === target[i]));
+    this.peers = this.peers.filter((p) => !removed.includes(p));
+    for (const p of this.peers) this.pending.push(p.ev.receiveCommit(h, e, from.id, body));
+    for (const r of removed) this.leaveNow(r, 4014);
+    const after = this.afterCommit;
+    this.afterCommit = null;
+    after?.();
+    return true;
+  }
+
+  /// A connection closes: PEER_LEAVE reaches coordinator.memberLeft at once
+  /// and evict.memberLeft on the queue, as session.peerLeft hands it over.
+  leaveNow(gone: Peer, reason?: number): void {
+    const view = gone.view();
+    this.peers = this.peers.filter((p) => p !== gone);
+    for (const p of this.peers) {
+      p.coord.memberLeft(view, reason);
+      this.pending.push(p.ev.memberLeft(view));
+    }
+  }
+
+  arrive(p: Peer): void {
+    this.peers.push(p);
+    const view = p.view();
+    for (const q of this.peers) if (q !== p) q.coord.memberJoined(view, true);
+  }
+
+  async flush(): Promise<void> {
+    while (this.pending.length) await this.pending.shift();
+  }
+
+  members(): MemberView[] {
+    return this.peers.map((p) => p.view());
+  }
+
+  async tickAll(peers = this.peers): Promise<void> {
+    for (const p of [...peers]) {
+      await p.coord.tick();
+      await p.ev.tick();
+    }
+    await this.flush();
+  }
+
+}
+
+let nextSeq = 1;
+
+class Peer {
+  coord!: EpochCoordinator;
+  ev!: EvictCoordinator;
+  statuses: KeyStatus[] = [];
+  refusals: string[] = [];
+  applied: ReRooted[] = [];
+  wayKind: "link" | "pass" = "link";
+  constructor(
+    readonly hub: Hub,
+    public id: Uint8Array,
+    readonly seq: number,
+    readonly identity: Identity,
+    readonly kx: KxPair,
+    readonly kxSig: Uint8Array,
+    readonly keyring: Keyring,
+  ) {
+    this.coord = new EpochCoordinator({
+      roomId: ROOM,
+      identity,
+      kx,
+      keyring,
+      now: () => hub.now,
+      me: () => this.id,
+      members: () => hub.members(),
+      highest: () => true,
+      header: (e) => header(FT.EPOCH_KEY, e),
+      send: (h, b) => hub.epochKey(this, h, b),
+      adopt: () => {},
+      rejoin: () => {},
+      status: (s) => this.statuses.push(s),
+      snapshotSoon: () => {},
+      stepsHeld: () => this.ev?.isOpen() ?? false,
+    });
+    this.ev = new EvictCoordinator({
+      roomId: ROOM,
+      identity,
+      kx,
+      keyring,
+      now: () => hub.now,
+      me: () => this.id,
+      members: () => hub.members(),
+      exclusive: <T>(fn: () => Promise<T>): Promise<T> => this.coord.exclusive(fn),
+      kxOf: (m) => this.coord.kxOf(m),
+      header,
+      sendSealed: async (ft, pt) => hub.sealed(this, ft, pt),
+      sendSigned: (h, b) => hub.commit(this, h, b),
+      sealedConfig: () => ({ ttl: { kind: "idle-peers", secs: 3600 }, ceilingOptout: false, level: "highest" }),
+      wayKind: () => this.wayKind,
+      // As session.applyReRoot does, from inside the task that re-rooted.
+      applyReRoot: (r) => {
+        this.applied.push(r);
+        this.coord.reRooted(r.targetKey, r.handedTo);
+      },
+      prompt: () => {},
+      state: () => {},
+      refused: (r) => this.refusals.push(r),
+      leftOut: () => {},
+      removed: () => {},
+    });
+  }
+
+  view(): MemberView {
+    return { peerId: this.id, pubkey: this.identity.publicKeyRaw, kxPub: this.kx.publicKeyRaw, kxSig: this.kxSig, joinedAtSeq: this.seq };
+  }
+}
+
+async function makePeer(hub: Hub): Promise<Peer> {
+  const seq = nextSeq++;
+  const id = new Uint8Array(16).fill(seq);
+  const ident = await generateIdentity();
+  const kx = await generateKx();
+  const kxSig = await signPayload(ident, kxStatement(ROOM, kx.publicKeyRaw));
+  const content = await crypto.subtle.importKey("raw", new Uint8Array(32).fill(42), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  const chain = await deriveChainKey(new Uint8Array(32).fill(43), new Uint8Array(16).fill(44));
+  return new Peer(hub, id, seq, ident, kx, kxSig, await Keyring.fromRoot(0, content, chain));
+}
+
+async function room(n: number): Promise<{ hub: Hub; peers: Peer[] }> {
+  const hub = new Hub();
+  const peers: Peer[] = [];
+  for (let i = 0; i < n; i++) {
+    const p = await makePeer(hub);
+    hub.peers.push(p);
+    peers.push(p);
+  }
+  for (const p of peers) await p.coord.joined(0);
+  return { hub, peers };
+}
+
+async function answerAll(p: Peer): Promise<void> {
+  for (const id of p.ev.openRequests()) await p.ev.vote(id, "APPROVE");
+}
+
+/// Well past a departure's grace and every rotator's fallback.
+async function longAfter(hub: Hub): Promise<void> {
+  for (let i = 0; i < 4; i++) {
+    hub.now += LEAVE_GRACE_MS;
+    await hub.tickAll();
+    hub.now += ROTATOR_FALLBACK_MS;
+    await hub.tickAll();
+  }
+}
+
+/// Whether `gone` holds the key `stayer` writes under now.
+async function reads(gone: Peer, stayer: Peer): Promise<boolean> {
+  const cur = stayer.keyring.current;
+  return sameKey(gone.keyring.keyFor(cur.epoch), cur.contentKey);
+}
+
+describe("a departure noted while a commit is being applied (J1)", () => {
+  it("rotates out a voter who closes as soon as the commit is relayed", async () => {
+    const { hub, peers } = await room(3);
+    const [a, b, c] = peers;
+    expect(await a.ev.propose(null, newLinkWayIn())).toBeNull();
+    await hub.flush();
+    // C's PEER_LEAVE reaches A and B while they still check the commit,
+    // which handed C the new way in.
+    hub.afterCommit = () => hub.leaveNow(c);
+    await answerAll(c);
+    await answerAll(b);
+    await hub.flush();
+    const root = hub.epoch;
+    expect(root).toBe(1);
+    expect(await sameKey(c.keyring.keyFor(root), a.keyring.keyFor(root))).toBe(true);
+    await longAfter(hub);
+    expect(hub.epoch).toBe(root + 1);
+    expect(a.keyring.current.epoch).toBe(root + 1);
+    expect(b.keyring.current.epoch).toBe(root + 1);
+    expect(await reads(c, a)).toBe(false);
+  });
+
+  it("rotates out the proposer who sends its commit and closes, the leave landing as the next task", async () => {
+    const { hub, peers } = await room(3);
+    const [a, b, c] = peers;
+    expect(await c.ev.propose(null, newLinkWayIn())).toBeNull();
+    await hub.flush();
+    let left: Promise<void> | null = null;
+    hub.afterCommit = () => {
+      left = nextTask().then(() => hub.leaveNow(c));
+    };
+    await answerAll(a);
+    await answerAll(b);
+    await hub.flush();
+    if (left) await left;
+    await hub.flush();
+    expect(a.keyring.rootEpoch).toBe(1);
+    expect(b.keyring.rootEpoch).toBe(1);
+    await longAfter(hub);
+    expect(hub.epoch).toBe(2);
+    expect(await reads(c, a)).toBe(false);
+  });
+
+  it("rotates out the proposer of a passphrase change who closes while the others run Argon2id", async () => {
+    const { hub, peers } = await room(3);
+    for (const p of peers) p.wayKind = "pass";
+    const [a, b, c] = peers;
+    expect(await c.ev.propose(null, await newPassWayIn(STRONG))).toBeNull();
+    await hub.flush();
+    let left: Promise<void> | null = null;
+    hub.afterCommit = () => {
+      left = new Promise((r) => setTimeout(r, 50)).then(() => hub.leaveNow(c));
+    };
+    await answerAll(a);
+    await answerAll(b);
+    await hub.flush();
+    if (left) await left;
+    await hub.flush();
+    expect(a.keyring.rootEpoch).toBe(1);
+    expect(b.keyring.rootEpoch).toBe(1);
+    await longAfter(hub);
+    expect(hub.epoch).toBe(2);
+    expect(await reads(c, a)).toBe(false);
+  }, 60_000);
+
+  it("still settles a departure the commit did not hand the new way in to: no step follows", async () => {
+    const { hub, peers } = await room(3);
+    const [a, b, c] = peers;
+    expect(await a.ev.propose(null, newLinkWayIn())).toBeNull();
+    await hub.flush();
+    // D arrives during the vote, so it is not asked and not wrapped for, and
+    // leaves before the commit is applied.
+    const d = await makePeer(hub);
+    hub.arrive(d);
+    await d.coord.joined(hub.epoch);
+    hub.afterCommit = () => hub.leaveNow(d);
+    await answerAll(b);
+    await answerAll(c);
+    await hub.flush();
+    expect(hub.epoch).toBe(1);
+    expect(a.keyring.rootEpoch).toBe(1);
+    await longAfter(hub);
+    expect(hub.epoch).toBe(1);
+    expect(await reads(d, a)).toBe(false);
+  });
+
+  it("control: a voter who leaves after everyone applied the commit is rotated out", async () => {
+    const { hub, peers } = await room(3);
+    const [a, b, c] = peers;
+    expect(await a.ev.propose(null, newLinkWayIn())).toBeNull();
+    await hub.flush();
+    await answerAll(c);
+    await answerAll(b);
+    await hub.flush();
+    hub.leaveNow(c);
+    await hub.flush();
+    await longAfter(hub);
+    expect(hub.epoch).toBe(2);
+    expect(await reads(c, a)).toBe(false);
+  });
+});

@@ -787,11 +787,27 @@ describe("EpochCoordinator and re-roots (amendment K)", () => {
     const { hub, peers } = await room(3);
     const [a, b, c] = peers;
     leave(hub, c);
-    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw);
+    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw, [a.id, b.id]);
     hub.now += LEAVE_GRACE_MS * 2;
     await tickAll(hub);
     expect(hub.epoch).toBe(0);
     expect(a.statuses.at(-1)).toBe("ok");
+  });
+
+  it("keeps the departure of a member the re-root handed the new way in to, and steps at its deadline (audit J1)", async () => {
+    const { hub, peers } = await room(4);
+    const [a, b, c, d] = peers;
+    // C was handed the new root and left before it was applied here; D was
+    // not handed it.
+    leave(hub, c);
+    leave(hub, d);
+    for (const p of [a, b]) p.coord.reRooted(null, [a.id, b.id, c.id]);
+    hub.now += LEAVE_GRACE_MS - 1;
+    await tickAll(hub);
+    expect(hub.epoch).toBe(0);
+    hub.now += 1;
+    await tickAll(hub);
+    expect(hub.epoch).toBe(1);
   });
 
   it("does not count a removed peer's departure", async () => {
@@ -808,7 +824,7 @@ describe("EpochCoordinator and re-roots (amendment K)", () => {
   it("does not count the key a re-root cut out when its departure arrives later", async () => {
     const { hub, peers } = await room(3);
     const [a, b, c] = peers;
-    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw);
+    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw, [a.id, b.id]);
     leave(hub, c);
     hub.now += LEAVE_GRACE_MS * 2;
     await tickAll(hub);
@@ -818,7 +834,7 @@ describe("EpochCoordinator and re-roots (amendment K)", () => {
   it("counts the departure of a key a re-root cut out once that key has joined again (review M-1)", async () => {
     const { hub, peers } = await room(3);
     const [a, b, c] = peers;
-    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw);
+    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw, [a.id, b.id]);
     // Given the new link, c comes back: the server announces it.
     const view = hub.members().find((m) => m.peerId === c.id)!;
     for (const p of [a, b]) p.coord.memberJoined(view, true);
@@ -831,7 +847,7 @@ describe("EpochCoordinator and re-roots (amendment K)", () => {
   it("still does not count it when the key only reappears in a roster refresh", async () => {
     const { hub, peers } = await room(3);
     const [a, b, c] = peers;
-    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw);
+    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw, [a.id, b.id]);
     const view = hub.members().find((m) => m.peerId === c.id)!;
     for (const p of [a, b]) p.coord.memberJoined(view);
     leave(hub, c);

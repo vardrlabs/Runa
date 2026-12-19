@@ -92,6 +92,10 @@ export interface ReRooted {
   /// when it arrived: the person is not connected, and nobody present is
   /// removed. Left out, as false.
   targetAbsent?: boolean;
+  /// The peer ids the commit handed the new way in to: its sender and every
+  /// member it wrapped for. Each holds the new root, so a departure of one of
+  /// them still needs a key step after the re-root (amendment J).
+  handedTo: Uint8Array[];
 }
 
 export interface EvictPrompt {
@@ -941,7 +945,11 @@ export class EvictCoordinator {
       this.dropLate();
       this.early.clear();
       this.endVoteFor(clear.requestId);
-      this.d.applyReRoot({ root: tail.root, way, keys, target: clear.target, targetKey, targetAbsent: targetKey !== null && !placed.targetListed });
+      // Everyone this commit handed the new way in to: its sender and each
+      // member it carries a wrap for. A departure of one of them is not cut
+      // out by the re-root.
+      const handedTo = [sender.slice(), ...tail.wraps.map((w) => w.p.slice())];
+      this.d.applyReRoot({ root: tail.root, way, keys, target: clear.target, targetKey, targetAbsent: targetKey !== null && !placed.targetListed, handedTo });
       handed = true;
     } finally {
       if (!handed) {

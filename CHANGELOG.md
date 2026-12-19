@@ -13,7 +13,9 @@ section, so this file is not documentation of the release, it is part of it.
   everyone can reconnect), the person who has been in the room longest draws a
   new secret and hands it to each remaining member under a key agreed with that
   member alone. What is written afterwards is under a key the person who left
-  never receives, so they can no longer read along quietly from ciphertext. They
+  never receives, so they can no longer read along quietly from ciphertext. That
+  holds for someone who leaves straight after a change of link they were part
+  of, too, even if they close the tab before everyone else has applied it. They
   can still come back with the link, visibly, like anyone else. Someone who joins
   later is handed the secrets by a member who is present and reads the whole
   history. Everyday rooms keep their promise that the link opens them later, so

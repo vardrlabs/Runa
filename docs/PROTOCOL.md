@@ -803,7 +803,12 @@ uses the new `auth` key for every later JOIN, and shows the new link or
 passphrase once, with the new fingerprint and a prompt to compare it again. An
 everyday private room replaces the key the tab keeps for a refresh. The
 snapshotter writes a snapshot under the new root as soon as it can, as after a
-step. Once the overlap after the re-root has passed, every member drops a live
+step. A re-root settles the departures this member has noted (amendment J),
+since nobody who left before it was handed the new way in, with one exception:
+a departure of the commit's sender or of a member the commit carries a wrap
+for. Such a member holds the new root, and its PEER_LEAVE can arrive while the
+commit is still on its way or being checked, so its departure keeps its
+deadline and a step follows, as for any other departure. Once the overlap after the re-root has passed, every member drops a live
 DOC_UPDATE whose header epoch is below its root epoch. It tells a sync response
 apart by index, against the log length the server gave in JOIN_ACK, so a server
 that lies about its log can still pass such entries as a sync response, and it

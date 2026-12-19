@@ -397,14 +397,27 @@ export class EpochCoordinator {
     return this.verifiedKx.get(hex(m.peerId)) ?? null;
   }
 
-  /// The room re-rooted (amendment K): every departure so far is cut out by
-  /// it, a step this member was building is moot, and nobody needs a
-  /// handover from the old root. `cutOut` is the removed peer's signing key.
-  reRooted(cutOut: Uint8Array | null): void {
+  /// The room re-rooted (amendment K): a step this member was building is
+  /// moot, and nobody needs a handover from the old root. `cutOut` is the
+  /// removed peer's signing key. `handedTo` are the peer ids the commit handed
+  /// the new way in to: its sender and every member it wrapped for.
+  ///
+  /// A departure is cut out by the re-root only if the departed connection
+  /// was not one of those. A member the commit was for that left while the
+  /// commit was on its way here, or still being checked here, holds the new
+  /// root, so its departure keeps its deadline and a step follows, as one
+  /// noted while a step was being built does in `receiveStep`.
+  reRooted(cutOut: Uint8Array | null, handedTo: Uint8Array[]): void {
     this.pendingStep?.secret.fill(0);
     this.pendingStep = null;
-    this.tracker.clear();
-    this.departed.clear();
+    const holdsRoot = new Set(handedTo.map(hex));
+    const settled = this.tracker.pendingKeys().filter((key) => {
+      const peer = this.departed.get(key);
+      return peer === undefined || !holdsRoot.has(peer);
+    });
+    this.tracker.cover(settled);
+    for (const k of settled) this.departed.delete(k);
+    for (const [key, peer] of [...this.departed]) if (!holdsRoot.has(peer)) this.departed.delete(key);
     this.handovers.clear();
     this.dueSince = null;
     this.awaitingEpoch = null;
