@@ -20,7 +20,7 @@ import { executeWipe } from "./shred/wipe";
 import { parseSecurityLevel, securityLevelOf, type SecurityLevel } from "./security-level";
 import { KdfUnavailableError } from "./crypto/kdf";
 import { fingerprintWords } from "./crypto/fingerprint";
-import { estimatePassphrase } from "./crypto/passphrase";
+import { estimatePassphrase, phraseEnterable } from "./crypto/passphrase";
 import { EPOCH_OVERLAP_MS } from "./epoch/rotation";
 import { EvictCoordinator, type EvictPrompt, type ReRooted, type SealedConfig } from "./evict/coordinator";
 import { newLinkWayIn, newPassWayIn, wayFragment, wipeWayIn, type WayIn, type WayKind } from "./evict/reroot";
@@ -661,6 +661,7 @@ export class Session {
       sendSealed: (ft, pt) => socket.sendEvictFrame(ft, pt),
       sendSigned: (h, b) => socket.sendSigned(h, b),
       sealedConfig: () => session.sealedConfig(),
+      wayKind: () => cfg.wayKind,
       applyReRoot: (r) => session.applyReRoot(r),
       prompt: (p) => void session.raiseEvictPrompt(p),
       state: (st, reason, vote) => session.evictStateChanged(st, reason, vote ? { id: toB64(vote.requestId), mine: vote.mine } : undefined),
@@ -924,6 +925,8 @@ export class Session {
     let way: WayIn;
     if (this.cfg.wayKind === "pass") {
       if (!passphrase || !estimatePassphrase(passphrase).ok) return "weak-passphrase";
+      // Every member refuses one it could not pass on exactly as shown.
+      if (!phraseEnterable(passphrase, { refuseUnassigned: true })) return "unenterable-passphrase";
       try {
         way = await newPassWayIn(passphrase);
       } catch (e) {

@@ -1,5 +1,5 @@
 import { generateDicewarePassphrase } from "../crypto/fingerprint";
-import { estimatePassphrase } from "../crypto/passphrase";
+import { estimatePassphrase, phraseEnterable } from "../crypto/passphrase";
 
 /// The passphrase input with its strength check and Generate button. The
 /// create form and the request to change a shared room's passphrase both use
@@ -10,8 +10,13 @@ export function PassphraseField(props: {
   value: string;
   onChange(value: string): void;
   autoComplete: string;
+  /// The passphrase will be shown to others to pass on, so it must be one a
+  /// person can type back exactly (the request to change a shared room's
+  /// passphrase sets this).
+  typeable?: boolean;
 }) {
   const verdict = props.value ? estimatePassphrase(props.value) : null;
+  const untypeable = !!props.typeable && !!props.value && !phraseEnterable(props.value, { refuseUnassigned: true });
   return (
     <div className="field">
       <label className="micro-label" htmlFor={props.id}>
@@ -32,7 +37,12 @@ export function PassphraseField(props: {
       {verdict && !verdict.ok && (
         <p className="error-text">This is too easy to guess. Press Generate, or add more words.</p>
       )}
-      {verdict?.ok && (
+      {verdict?.ok && untypeable && (
+        <p className="error-text">
+          Everyone has to be able to type this back exactly. Use single spaces between words and none at the start or end, or press Generate.
+        </p>
+      )}
+      {verdict?.ok && !untypeable && (
         <p className="hint">
           {verdict.dicewareWords > 0
             ? `${verdict.dicewareWords} random words make it strong, and easy to read aloud.`

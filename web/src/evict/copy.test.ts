@@ -27,6 +27,7 @@ const FAIL_REASONS = [
 ];
 const PROPOSE_CODES = [
   "weak-passphrase",
+  "unenterable-passphrase",
   "kdf-unavailable",
   "target-gone",
   "bad-target",

@@ -251,7 +251,10 @@ What that buys, exactly:
 - **Anyone not connected at that moment, or who arrived during the vote, is cut
   off too.** Their link stops working, and they need the new one from someone
   who was there. Each member is shown the new link or passphrase once, with a
-  reminder to send it to anyone who should still be here. A tab that was away
+  reminder to send it to anyone who should still be here. Each member checks
+  a new passphrase before showing it: that it opens the room and that it can
+  be typed back exactly. Letters from another script that look like Latin ones
+  pass that check, so copying the passphrase is safer than retyping it. A tab that was away
   when the way in changed comes back with the old link or passphrase, is
   refused, and shows the same "this room is gone" page as for an expired room.
   The page cannot tell the two apart, so the person needs the new one from

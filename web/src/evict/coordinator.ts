@@ -25,7 +25,7 @@ import {
   type EvictVote,
 } from "./frame";
 import { COMMIT_WAIT_MS, EvictMachine, SeenRequests, type EvictState, type Guard, type Proposal } from "./machine";
-import { decodeWayIn, deriveReRoot, encodeWayIn, wipeWayIn, type ReRootKeys, type WayIn } from "./reroot";
+import { decodeWayIn, deriveReRoot, encodeWayIn, wayInHolds, wipeWayIn, type ReRootKeys, type WayIn, type WayKind } from "./reroot";
 import { bytesEqual as eq, hexOf, keyDigest, rosterDigest, voteStatement } from "./statement";
 
 /// Removing someone and changing the link, for one session (PROTOCOL.md
@@ -118,6 +118,9 @@ export interface EvictDeps {
   sendSealed(frameType: number, plaintext: Uint8Array): Promise<boolean>;
   sendSigned(header: Uint8Array, body: Uint8Array): boolean;
   sealedConfig(): SealedConfig;
+  /// How the room is entered now: a link, or a shared name's passphrase. A
+  /// commit cannot change it.
+  wayKind(): WayKind;
   applyReRoot(r: ReRooted): void;
   prompt(p: EvictPrompt): void;
   /// `vote` is left out only when a commit left this member out and it had
@@ -885,6 +888,20 @@ export class EvictCoordinator {
         return refuse("commit-keys");
       }
       if (!(await this.configMatches(clear.config, keys.contentKey))) return refuse("commit-config");
+      // A way in this member did not make is held to the room's kind, and a
+      // passphrase to its strength check, to being typeable as shown, and to
+      // the secret it came with. Last of the checks, since it runs Argon2id.
+      // Argon2id failing here (a phone short of memory) is a refusal too:
+      // the room has moved on and this member has to be told.
+      if (!mine && !mineLate) {
+        let holds = false;
+        try {
+          holds = await wayInHolds(way, this.d.wayKind());
+        } catch {
+          holds = false;
+        }
+        if (!holds) return refuse("commit-keys");
+      }
       // The request named the target's key, and the commit's digest was
       // checked against it.
       const named = placed.request.targetKey;

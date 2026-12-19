@@ -210,6 +210,7 @@ export function EvictModal(props: {
           </div>
           {props.wayKind === "pass" && (
             <PassphraseField
+              typeable
               id="evict-passphrase"
               label={EVICT_COPY.newPassphraseLabel}
               value={passphrase}
