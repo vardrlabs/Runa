@@ -845,3 +845,39 @@ async fn frames_queued_behind_a_hold_do_not_trip_the_frame_limit() {
     assert!(v_seen.close().is_none(), "V was closed: {:?}", v_seen.close().map(|c| c.1));
     assert_eq!(acks.len(), 2, "V's frames were never taken");
 }
+
+/// Review r5 I1. A member the room drops for a full queue used to keep its
+/// socket while everything queued for it drained, and on a slow link that
+/// took longer than the 30 seconds a departure is waited for. Its socket is
+/// now closed at once: what was queued is dropped, and the member resyncs
+/// when it rejoins anyway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_dropped_for_a_full_queue_is_closed_at_once() {
+    let (server, _) = spawn(runa_server::config::Config { max_log_bytes: 256 * MIB as u64, ..config() }).await;
+    let k = create_room(&server).await;
+    let (m, _) = joined(&server, &k, &[1; 32], json!({ "heartbeat": true })).await;
+    let (mut m_tx, mut m_seen) = tap(m);
+    let (a, a_ack) = join_on(connect_narrow(&server, &k.room).await, &k, &[2; 32], json!({})).await;
+    let a_id = a_ack["peer_id"].as_str().unwrap().to_string();
+    // A reads 200 KB a second; the room sends edits at its budget, 1 MiB a
+    // second, so A's 4 MiB queue fills in about five seconds.
+    let a_seen = read_at(a, 200 * 1000);
+    let mut ps = puppets(&server, &k, 4, Arc::new(AtomicUsize::new(0))).await;
+    let room = k.room.clone();
+    let floods = flood(&mut ps, move || sized(&room, FT_DOC_UPDATE, 64 * KIB, 0x42), usize::MAX);
+    let t0 = std::time::Instant::now();
+    let dropped_at = loop {
+        assert!(t0.elapsed() < Duration::from_secs(30), "A was never dropped");
+        if !roster(&mut m_tx, &mut m_seen, &k.room).await.contains(&a_id) {
+            break std::time::Instant::now();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    for h in floods {
+        h.abort();
+    }
+    until("A's socket to end", 40, || a_seen.closed.load(Ordering::SeqCst)).await;
+    let took = dropped_at.elapsed();
+    eprintln!("A dropped {:.1} s in; its socket ended {took:?} after", (dropped_at - t0).as_secs_f64());
+    assert!(took < Duration::from_secs(6), "A's socket stayed open {took:?} after the room dropped it");
+}

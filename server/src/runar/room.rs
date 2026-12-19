@@ -82,6 +82,62 @@ impl CloseFlag {
     }
 }
 
+/// Set when the room drops a connection while its socket is still open (a
+/// full queue, a step it cannot follow, a room replaced by a restart ticket),
+/// so the connection's writer stops at once instead of draining what was
+/// queued, and, for a connection that had not acked a purge, so the room
+/// knows to count it as departing until its socket has ended (review r5 I1).
+/// Shared between the room's `PeerTx` and the connection, like `CloseFlag`.
+#[derive(Clone, Default)]
+pub struct DropFlag(std::sync::Arc<DropState>);
+
+#[derive(Default)]
+struct DropState {
+    /// `DROP_LIVE`, `DROP_DROPPED` or `DROP_DEPARTING`.
+    state: std::sync::atomic::AtomicU8,
+    wake: tokio::sync::Notify,
+}
+
+const DROP_LIVE: u8 = 0;
+const DROP_DROPPED: u8 = 1;
+/// Dropped without having acked, and counted in `Shred::departing`.
+const DROP_DEPARTING: u8 = 2;
+
+impl DropFlag {
+    /// Whether the room has dropped this connection.
+    pub fn is_set(&self) -> bool {
+        self.0.state.load(Ordering::SeqCst) != DROP_LIVE
+    }
+
+    /// Resolves once the room has dropped this connection.
+    pub async fn dropped(&self) {
+        loop {
+            let wake = self.0.wake.notified();
+            if self.is_set() {
+                return;
+            }
+            wake.await;
+        }
+    }
+
+    /// Mark the connection dropped. True if it is now counted as departing,
+    /// which happens once at most.
+    fn set(&self, departing: bool) -> bool {
+        let to = if departing { DROP_DEPARTING } else { DROP_DROPPED };
+        let counted = self.0.state.compare_exchange(DROP_LIVE, to, Ordering::SeqCst, Ordering::SeqCst).is_ok() && departing;
+        self.0.wake.notify_waiters();
+        counted
+    }
+
+    /// Stop counting the connection as departing. True if it was.
+    fn end_departing(&self) -> bool {
+        self.0
+            .state
+            .compare_exchange(DROP_DEPARTING, DROP_DROPPED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RosterEntry {
     pub peer_id: [u8; 16],
@@ -143,6 +199,8 @@ pub struct PeerTx {
     pub indexed: bool,
     /// See `CloseFlag`.
     close: CloseFlag,
+    /// See `DropFlag`.
+    dropped: DropFlag,
 }
 
 impl PeerTx {
@@ -153,7 +211,14 @@ impl PeerTx {
             max_bytes,
             indexed: false,
             close: CloseFlag::default(),
+            dropped: DropFlag::default(),
         }
+    }
+
+    /// The flag the room sets when it drops this connection, for the
+    /// connection's writer.
+    pub fn drop_flag(&self) -> DropFlag {
+        self.dropped.clone()
     }
 
     /// Queue `error` and close the connection with `code` once the writer has
@@ -622,6 +687,25 @@ struct ShredOpened {
 struct Shred {
     opened: Option<ShredOpened>,
     last_departure: Option<Instant>,
+    /// Connections the room dropped without their having acked, whose
+    /// sockets are still open (`DropFlag`). Until a socket has ended, its
+    /// page has not seen the drop and cannot be back, so each counts as a
+    /// departure happening now (review r5 I1). Without this the 30 seconds
+    /// ran from when the room dropped it, and a slow link took longer than
+    /// that to close.
+    departing: usize,
+}
+
+impl Shred {
+    /// The latest departure that counts at `now`: now itself while a
+    /// connection the room dropped is still closing.
+    fn departure(&self, now: Instant) -> Option<Instant> {
+        if self.departing > 0 {
+            Some(now)
+        } else {
+            self.last_departure
+        }
+    }
 }
 
 /// Acks for one request id, with the instant they were first seen so the
@@ -804,6 +888,17 @@ fn check_commit(
 /// for any code path that sets the flag without removing the peer.
 fn live<'a>(peers: &'a [ConnectedPeer], id: &[u8; 16]) -> Option<&'a ConnectedPeer> {
     peers.iter().find(|p| p.peer_id == *id && p.tx.close.get().is_none())
+}
+
+/// Why `take_out` takes connections out of the list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Out {
+    /// The connection's socket task is ending.
+    Left,
+    /// The room dropped it while its socket is still open.
+    Dropped,
+    /// A commit removed it on purpose (amendment K): not a departure.
+    Removed,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1174,7 +1269,7 @@ impl Room {
             // order: `epochs`, `peers`, then `shred`.
             if generation.is_some() {
                 let mut shred = self.shred.lock().unwrap();
-                if let Some(at) = shred.last_departure {
+                if let Some(at) = shred.departure(now) {
                     if now.saturating_duration_since(at) < SHRED_DEPARTURE_GRACE {
                         shred.last_departure = Some(at.max(now));
                     }
@@ -1200,38 +1295,56 @@ impl Room {
         Ok((entry, epochs.view()))
     }
 
+    /// The connection's own leaving, from its socket task as it ends (or a
+    /// test standing in for one). A sender's holds go when it leaves, so its
+    /// hold ends and nothing of it is kept. Lock order: `epochs`, then
+    /// `peers`.
     pub fn remove_peer(&self, peer_id: &[u8; 16]) -> bool {
-        // A sender's holds go when it leaves, so its hold ends and nothing of
-        // it is kept. Lock order: `epochs`, then `peers`.
         let mut epochs = self.epochs.lock().unwrap();
         epochs.step_holds.remove(peer_id);
         let mut peers = self.peers.lock().unwrap();
-        self.drop_listed(&mut peers, std::slice::from_ref(peer_id))
+        self.take_out(&mut peers, std::slice::from_ref(peer_id), Out::Left)
     }
 
-    /// Take `ids` out of the list while the caller holds the `peers` guard.
-    /// Dropping the room's `PeerTx` leaves anything already queued in place,
-    /// so a final error still reaches the connection's writer. Any of them
-    /// may come back, so this is a departure for the purge cohort (`Shred`).
+    /// A connection whose socket task is ending. One the room dropped
+    /// without its having acked stops counting as departing now, and its
+    /// departure is stamped now, when its page can see it and come back
+    /// (review r5 I1). Lock order: `shred` alone.
+    pub fn connection_ended(&self, dropped: &DropFlag) {
+        if dropped.end_departing() {
+            let now = Instant::now();
+            let mut shred = self.shred.lock().unwrap();
+            shred.departing = shred.departing.saturating_sub(1);
+            shred.last_departure = Some(shred.last_departure.map_or(now, |at| at.max(now)));
+        }
+    }
+
+    /// Take `ids` out of the list while the caller holds the `peers` guard,
+    /// because the room cannot keep them (a full queue, a step they cannot
+    /// follow, a newer restart ticket). Their writers stop at once, unless a
+    /// final error is queued for them, which they still send. Any of them
+    /// may come back, so this is a departure for the purge cohort (`Shred`),
+    /// and it lasts until each socket has ended (`connection_ended`).
     fn drop_listed(&self, peers: &mut Vec<ConnectedPeer>, ids: &[[u8; 16]]) -> bool {
-        self.take_out(peers, ids, true)
+        self.take_out(peers, ids, Out::Dropped)
     }
 
     /// `drop_listed` for connections a commit removes on purpose (amendment
     /// K): they cannot come back under the old link, so their going is not a
     /// departure.
     fn drop_removed(&self, peers: &mut Vec<ConnectedPeer>, ids: &[[u8; 16]]) -> bool {
-        self.take_out(peers, ids, false)
+        self.take_out(peers, ids, Out::Removed)
     }
 
     /// A departure counts only for a connection that has not acked a purge
     /// still on the ledger (see `Shred`). Lock order: `peers`, then
     /// `last_peer_left`, `purge_acks` and `shred`, one at a time.
-    fn take_out(&self, peers: &mut Vec<ConnectedPeer>, ids: &[[u8; 16]], departure: bool) -> bool {
+    fn take_out(&self, peers: &mut Vec<ConnectedPeer>, ids: &[[u8; 16]], why: Out) -> bool {
         if ids.is_empty() {
             return false;
         }
-        let gone: Vec<[u8; 16]> = peers.iter().filter(|p| ids.contains(&p.peer_id)).map(|p| p.peer_id).collect();
+        let gone: Vec<([u8; 16], DropFlag)> =
+            peers.iter().filter(|p| ids.contains(&p.peer_id)).map(|p| (p.peer_id, p.tx.dropped.clone())).collect();
         peers.retain(|p| !ids.contains(&p.peer_id));
         if gone.is_empty() {
             return false;
@@ -1240,16 +1353,31 @@ impl Room {
         if peers.is_empty() {
             *self.last_peer_left.lock().unwrap() = now;
         }
-        if departure {
-            let unacked = {
-                let acks = self.purge_acks.lock().unwrap();
-                gone.iter().any(|id| !acks.values().any(|set| kept(set, now) && set.peers.contains(id)))
-            };
-            if unacked {
-                self.shred.lock().unwrap().last_departure = Some(now);
+        let unacked: Vec<bool> = if why == Out::Removed {
+            vec![false; gone.len()]
+        } else {
+            let acks = self.purge_acks.lock().unwrap();
+            gone.iter().map(|(id, _)| !acks.values().any(|set| kept(set, now) && set.peers.contains(id))).collect()
+        };
+        let mut departing = 0;
+        if why != Out::Left {
+            for ((_, flag), unacked) in gone.iter().zip(&unacked) {
+                if flag.set(*unacked && why == Out::Dropped) {
+                    departing += 1;
+                }
             }
         }
+        if unacked.contains(&true) {
+            let mut shred = self.shred.lock().unwrap();
+            shred.last_departure = Some(now);
+            shred.departing += departing;
+        }
         true
+    }
+
+    /// Whether `peer_id` is in the room's list and not being closed.
+    pub fn is_live(&self, peer_id: &[u8; 16]) -> bool {
+        live(&self.peers.lock().unwrap(), peer_id).is_some()
     }
 
     pub fn sender_for(&self, peer_id: &[u8; 16]) -> Option<PeerTx> {
@@ -1483,20 +1611,13 @@ impl Room {
     /// out of the body. `broadcast` would prepend 16 sender bytes and make
     /// that JSON unparseable, so event frames must come through here.
     pub async fn broadcast_event(&self, frame: &Bytes, exclude: Option<[u8; 16]>) {
-        let peers = self.peers.lock().unwrap();
-        let mut dead = Vec::new();
-        for p in peers.iter() {
-            if Some(p.peer_id) == exclude {
-                continue;
-            }
-            if p.tx.try_send(frame.clone()).is_err() {
-                dead.push(p.peer_id);
-            }
-        }
-        drop(peers);
-        for id in dead {
-            self.remove_peer(&id);
-        }
+        let mut peers = self.peers.lock().unwrap();
+        let dead: Vec<[u8; 16]> = peers
+            .iter()
+            .filter(|p| Some(p.peer_id) != exclude && p.tx.try_send(frame.clone()).is_err())
+            .map(|p| p.peer_id)
+            .collect();
+        self.drop_listed(&mut peers, &dead);
     }
 
     /// Fan out a frame to every connected peer except the origin. A relayed
@@ -1555,7 +1676,7 @@ impl Room {
     /// `peers`, then `shred`.
     fn open_shred(&self, peers: &[ConnectedPeer], now: Instant) {
         let mut shred = self.shred.lock().unwrap();
-        let departed = shred.last_departure.is_some_and(|at| now.saturating_duration_since(at) < SHRED_DEPARTURE_GRACE);
+        let departed = shred.departure(now).is_some_and(|at| now.saturating_duration_since(at) < SHRED_DEPARTURE_GRACE);
         let reached = if departed {
             std::collections::HashSet::new()
         } else {
@@ -1719,7 +1840,7 @@ impl Room {
         let connected: std::collections::HashSet<[u8; 16]> =
             listed.iter().filter(|p| p.tx.close.get().is_none()).map(|p| p.peer_id).collect();
         let shred = self.shred.lock().unwrap();
-        let last_departure = shred.last_departure;
+        let last_departure = shred.departure(now);
         let live = match shred.opened.as_ref() {
             Some(o)
                 if now.saturating_duration_since(o.at) < SHRED_REQUEST_WINDOW
@@ -1771,7 +1892,7 @@ impl Room {
         let listed = self.peers.lock().unwrap();
         let connected: std::collections::HashSet<[u8; 16]> =
             listed.iter().filter(|p| p.tx.close.get().is_none()).map(|p| p.peer_id).collect();
-        let last_departure = self.shred.lock().unwrap().last_departure;
+        let last_departure = self.shred.lock().unwrap().departure(now);
         let mut acks = self.purge_acks.lock().unwrap();
         let Some(set) = acks.get_mut(request_id) else {
             return PurgeAckStatus::Pending;
@@ -2935,9 +3056,13 @@ mod purge_ack_tests {
         let a = connect_as(&r, 2);
         let (tx, rx) = mpsc::channel(8);
         std::mem::forget(rx);
-        r.add_peer(Some(vec![3; 32]), None, PeerTx::new(tx, 1)).unwrap();
+        let slow = PeerTx::new(tx, 1);
+        let slow_dropped = slow.drop_flag();
+        r.add_peer(Some(vec![3; 32]), None, slow).unwrap();
         assert!(r.relay_shred_request(&Bytes::from(vec![0x5A; 96]), m));
         assert_eq!(r.peer_count(), 2, "the backlogged peer was dropped by the fan-out");
+        // Its socket ends, and its page comes back.
+        r.connection_ended(&slow_dropped);
         let back = connect_as(&r, 3);
         assert_eq!(r.note_purge_ack("consensus", m), PurgeAckStatus::Pending);
         assert_eq!(r.note_purge_ack("consensus", a), PurgeAckStatus::Pending);
@@ -3027,6 +3152,50 @@ mod purge_ack_tests {
         );
         assert_eq!(
             r.note_purge_ack_at("consensus", a_again, t + Duration::from_secs(32)),
+            PurgeAckStatus::AllAcked("consensus".into())
+        );
+    }
+
+    /// Review r5 I1. A member the room drops for a full queue still has its
+    /// socket open while that socket closes, and on a slow link that used to
+    /// take as long as its whole queue took to drain. The departure was
+    /// stamped when the room dropped it, so 30 seconds later the others could
+    /// purge before the member's page had even seen its socket close.
+    #[test]
+    fn a_member_dropped_for_a_full_queue_holds_the_purge_until_its_socket_has_ended() {
+        let r = room();
+        let m = connect_as(&r, 1);
+        let (tx, rx) = mpsc::channel(8);
+        std::mem::forget(rx);
+        // A queue with room for one small frame only.
+        let a_tx = PeerTx::new(tx, 256);
+        let a_dropped = a_tx.drop_flag();
+        let a = r.add_peer(Some(vec![2; 32]), None, a_tx).unwrap().peer_id;
+        let f = Bytes::from(vec![0x52, 0x55, 1, 3].into_iter().chain([0u8; 60]).collect::<Vec<u8>>());
+        while r.roster().iter().any(|p| p.peer_id == a) {
+            assert!(matches!(r.append_update(&f, m, 0), Some(Ok(_))));
+        }
+        let t = Instant::now();
+        // Long after the drop, with A's socket still open, M alone cannot
+        // purge: A has not seen its connection end, so has not knocked.
+        assert!(
+            !matches!(
+                r.note_purge_ack_at("consensus", m, t + Duration::from_secs(60)),
+                PurgeAckStatus::AllAcked(_)
+            ),
+            "the room was purged while the member it dropped still had its socket"
+        );
+        assert!(a_dropped.is_set(), "A's writer was told to stop at once");
+        // A's socket ends at `t`, its page sees it and knocks: 30 seconds
+        // from then are A's to come back in. After that, M acks alone.
+        r.connection_ended(&a_dropped);
+        let ended = Instant::now();
+        assert!(matches!(
+            r.settle_purge_at("consensus", ended + Duration::from_secs(29)),
+            PurgeAckStatus::Deferred(..) | PurgeAckStatus::Pending
+        ));
+        assert_eq!(
+            r.settle_purge_at("consensus", ended + SHRED_DEPARTURE_GRACE + Duration::from_secs(1)),
             PurgeAckStatus::AllAcked("consensus".into())
         );
     }

@@ -201,6 +201,12 @@ impl RoomBudget {
         Err(Duration::from_secs_f64(short / self.rate).clamp(MIN_WAIT, MAX_WAIT))
     }
 
+    /// Take `flow`'s waiting frame, if any, out of line without passing it:
+    /// its connection is closing and will never send it.
+    pub fn withdraw(&self, flow: &Flow<'_>) {
+        self.state.lock().unwrap().waiting.retain(|w| w.flow != flow.id);
+    }
+
     /// How many frames in this room have had to wait.
     pub fn waits(&self) -> u64 {
         self.waits.load(Ordering::Relaxed)

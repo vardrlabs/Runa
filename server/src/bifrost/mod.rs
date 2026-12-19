@@ -326,6 +326,40 @@ struct Held {
     retry: tokio::time::Instant,
 }
 
+/// What became of a write to the socket.
+enum Wrote {
+    Ok,
+    /// The socket failed, or the room dropped this connection meanwhile.
+    Ended,
+    /// The write took longer than the write limit.
+    Stalled,
+}
+
+/// Write one frame, giving up after `limit`, or at once if the room drops
+/// this connection with no final error queued: what is queued for it then
+/// is thrown away rather than drained (review r5 I1), and the member
+/// resyncs when it rejoins.
+async fn write_frame<S>(sink: &mut S, frame: Bytes, limit: Duration, dropped: &crate::runar::room::DropFlag, closing: bool) -> Wrote
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let send = timeout(limit, sink.send(Message::Binary(frame)));
+    let result = if closing {
+        send.await
+    } else {
+        tokio::select! {
+            biased;
+            () = dropped.dropped() => return Wrote::Ended,
+            r = send => r,
+        }
+    };
+    match result {
+        Ok(Ok(())) => Wrote::Ok,
+        Ok(Err(_)) => Wrote::Ended,
+        Err(_) => Wrote::Stalled,
+    }
+}
+
 pub async fn handle_socket(mut socket: WebSocket, state: AppState, room_hex: String, ip: String) {
     // The restart tickets are out: this process takes nobody in, whatever the
     // room, so a page reconnecting after its 1012 cannot join the stopping
@@ -547,6 +581,7 @@ async fn run_connection(
         .with_indexes(join.indexed);
     let queue_meter = peer_tx.meter();
     let final_error = peer_tx.close_flag();
+    let dropped = peer_tx.drop_flag();
     let generation = auth.expect("checked above");
     let (entry, view) = match room.join(generation, session_pubkey.clone(), kx, peer_tx) {
         Ok(joined) => joined,
@@ -636,9 +671,13 @@ async fn run_connection(
             config_blob: view.config_blob.as_ref().map(|b| B64.encode(b)),
             roster: roster_json(&room),
         };
+        // Under the same write limit as everything else this connection is
+        // sent: a client that never reads would otherwise hold this task, its
+        // slot in the room and its queue until TCP gave up.
         let frame = json_frame(room_id, FT_JOIN_ACK, &ack);
-        if sink.send(Message::Binary(frame)).await.is_err() {
+        if !matches!(timeout(write_limit, sink.send(Message::Binary(frame))).await, Ok(Ok(()))) {
             room.remove_peer(&peer_id);
+            room.connection_ended(&dropped);
             return Err(WireCode::ProtocolError);
         }
     }
@@ -647,8 +686,9 @@ async fn run_connection(
     // someone start writing into a room with seconds left.
     if let Some(in_secs) = state.restart_in_secs() {
         let notice = restart_notice(room_id, &state.restart_notice_body(in_secs));
-        if sink.send(Message::Binary(notice)).await.is_err() {
+        if !matches!(timeout(write_limit, sink.send(Message::Binary(notice))).await, Ok(Ok(()))) {
             room.remove_peer(&peer_id);
+            room.connection_ended(&dropped);
             return Err(WireCode::ProtocolError);
         }
     }
@@ -701,10 +741,11 @@ async fn run_connection(
                     Some(Ok(Message::Binary(data))) => {
                         idle.as_mut().reset(tokio::time::Instant::now() + cfg.socket_idle_limit);
                         // This connection's last frame is queued (ERROR 4005
-                        // or 4014): nothing it sends now is acted on, so a
-                        // peer the room has just removed cannot slip one
-                        // more edit in under the epoch it held.
-                        if final_error.get().is_some() {
+                        // or 4014), or the room has dropped it: nothing it
+                        // sends now is acted on, so a peer the room has just
+                        // removed cannot slip one more edit in under the
+                        // epoch it held.
+                        if final_error.get().is_some() || dropped.is_set() {
                             continue;
                         }
                         if data.len() > cfg.max_frame_bytes {
@@ -750,19 +791,16 @@ async fn run_connection(
                     Some(bytes) => {
                         let is_purge = bytes.len() >= HEADER_LEN && bytes[3] == FT_PURGE;
                         let is_ticket = bytes.len() >= HEADER_LEN && bytes[3] == FT_RESTART_TICKET;
-                        let closing = if bytes.len() >= HEADER_LEN && bytes[3] == FT_ERROR {
-                            final_error.get()
-                        } else {
-                            None
-                        };
+                        let closing = final_error.get();
+                        let last = if bytes.len() >= HEADER_LEN && bytes[3] == FT_ERROR { closing } else { None };
                         let n = bytes.len();
-                        let sent = timeout(write_limit, sink.send(Message::Binary(bytes))).await;
+                        let wrote = write_frame(&mut sink, bytes, write_limit, &dropped, closing.is_some()).await;
                         // Quota returns once the frame is off our hands.
                         queue_meter.release(n);
-                        match sent {
-                            Ok(Ok(())) => {}
-                            Ok(Err(_)) => break,
-                            Err(_) => {
+                        match wrote {
+                            Wrote::Ok => {}
+                            Wrote::Ended => break,
+                            Wrote::Stalled => {
                                 write_stalled = true;
                                 break;
                             }
@@ -781,22 +819,23 @@ async fn run_connection(
                         // The last frame this connection gets: ERROR 4005
                         // for a client that cannot be handed the room's new
                         // key, ERROR 4014 for a peer the room removed.
-                        if let Some(code) = closing {
+                        if let Some(code) = last {
                             conn_ok = Err(code);
                             break;
                         }
-                    }
-                    // The room dropped this connection. If a newer restart
-                    // ticket replaced the room (audit S6), say so with the
-                    // restart code: the client joins again with what it holds
-                    // and either gets into the room that replaced it or is
-                    // told its key no longer opens it.
-                    None => {
-                        if room.is_replaced() {
-                            conn_ok = Err(WireCode::ServiceRestart);
+                        // Dropped by the room with no final error to send:
+                        // the rest of the queue is not drained (review r5
+                        // I1). The member resyncs when it rejoins, and its
+                        // page sees the drop now rather than once a slow link
+                        // has carried everything that was queued.
+                        if dropped.is_set() && closing.is_none() {
+                            break;
                         }
-                        break;
                     }
+                    // The room dropped this connection, and everything
+                    // queued before it was sent. A room replaced by a newer
+                    // restart ticket is handled after the loop.
+                    None => break,
                 }
             }
         }
@@ -804,6 +843,13 @@ async fn run_connection(
         let Some(mut h) = held.take() else {
             continue;
         };
+        // Closed or dropped while the frame waited: it is dropped like any
+        // other frame sent after the last error was queued, and gives up its
+        // place in the room's line.
+        if final_error.get().is_some() || dropped.is_set() {
+            budget.withdraw(&flow);
+            continue;
+        }
         let now = tokio::time::Instant::now();
         // The room's inbound budget, shared by all of its connections, for
         // every frame that reaches anyone else (ADR 0017). A frame it cannot
@@ -825,11 +871,6 @@ async fn run_connection(
         if now - since >= Duration::from_millis(10) {
             limits.credit_hold(now - since, std::time::Instant::now());
         }
-        // Closed while the frame waited: it is dropped like any other frame
-        // sent after the last error was queued.
-        if final_error.get().is_some() {
-            continue;
-        }
         // The room has taken the frame, which is progress however long it
         // was held: a hold must not leave the deadline nearly spent.
         idle.as_mut().reset(tokio::time::Instant::now() + cfg.socket_idle_limit);
@@ -846,13 +887,13 @@ async fn run_connection(
         // reader to its own socket, which is the backpressure it should have.
         let mut direct_write_failed = false;
         for frame in direct.drain(..) {
-            match timeout(write_limit, sink.send(Message::Binary(frame))).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => {
+            match write_frame(&mut sink, frame, write_limit, &dropped, final_error.get().is_some()).await {
+                Wrote::Ok => {}
+                Wrote::Ended => {
                     direct_write_failed = true;
                     break;
                 }
-                Err(_) => {
+                Wrote::Stalled => {
                     write_stalled = true;
                     direct_write_failed = true;
                     break;
@@ -864,6 +905,13 @@ async fn run_connection(
         }
     }
 
+    // Dropped by a room a newer restart ticket replaced (audit S6): closed
+    // with the restart code, so the client joins again with what it holds
+    // and either gets into the room that replaced it or is told its key no
+    // longer opens it.
+    if conn_ok.is_ok() && dropped.is_set() && room.is_replaced() {
+        conn_ok = Err(WireCode::ServiceRestart);
+    }
     // A client that is not reading would not take the close frame either.
     if let (Err(code), false) = (conn_ok, write_stalled) {
         let close = sink.send(Message::Close(Some(axum::extract::ws::CloseFrame {
@@ -874,6 +922,7 @@ async fn run_connection(
     }
 
     room.remove_peer(&peer_id);
+    room.connection_ended(&dropped);
     let leave = peer_leave_event(room_id, peer_id, conn_ok.err());
     room.broadcast_event(&leave, Some(peer_id)).await;
     if room.peer_count() == 0 && room.current_state() == RoomState::Active {
@@ -1280,7 +1329,13 @@ async fn process_frame(
         // relay traffic cannot make a live connection look dead. The roster
         // rides along: it is taken here, in the task that writes it, so no
         // earlier view of it can arrive after a later one (amendment G).
+        // Only for a live member: a connection the room has dropped or is
+        // closing is not answered, so its page's liveness check tells it
+        // that it is out (review r5 I1).
         FT_PING if caps.heartbeat => {
+            if !room.is_live(&sender) {
+                return Ok(());
+            }
             direct.push(json_frame(
                 room.id,
                 FT_PONG,
@@ -1679,6 +1734,27 @@ mod closing_sender_tests {
         t.flag.set(WireCode::Evicted);
         assert!(r.roster().iter().any(|p| p.peer_id == t.id), "the test needs it listed");
         assert_nothing_lands(&s, &r, t.id, &mut [&mut a, &mut b]).await;
+    }
+
+    /// Review r5 I1. A connection the room has dropped (a full queue) used
+    /// to get its PONG while its socket drained, so the page's liveness check
+    /// never told it that it was out of the room. A PING is answered only
+    /// for a live member.
+    #[tokio::test]
+    async fn a_connection_the_room_has_dropped_gets_no_pong() {
+        let s = state();
+        let r = room();
+        let a = peer(&r, 1, true);
+        let ping = frame(FT_PING, 0, b"{}");
+        let caps = Caps { acks: true, heartbeat: true };
+        let slot = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let mut direct = Vec::new();
+        let _ = process_frame(&s, &r, a.id, &ping, &slot, &vote_budget(), caps, &mut direct).await;
+        assert_eq!(direct.len(), 1, "a live member is answered");
+        r.remove_peer(&a.id);
+        direct.clear();
+        let _ = process_frame(&s, &r, a.id, &ping, &slot, &vote_budget(), caps, &mut direct).await;
+        assert!(direct.is_empty(), "a connection out of the room was answered: {} frame(s)", direct.len());
     }
 
     #[tokio::test]
