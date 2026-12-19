@@ -294,6 +294,12 @@ impl ConnLimits {
     }
 }
 
+/// How long the room's budget holds a frame before its connection is told
+/// so (HELD), and how often it is told again while the hold lasts. The page
+/// gives a connection 10 seconds to answer, from the latest HELD.
+const HELD_NOTICE_AFTER: Duration = Duration::from_secs(1);
+const HELD_NOTICE_EVERY: Duration = Duration::from_secs(3);
+
 /// What a join costs the room's budget: the PEER_JOIN every member's queue
 /// takes for it now and the PEER_LEAVE it takes when the connection goes,
 /// each with the queue's per-frame charge (flood review F2). Both are
@@ -324,6 +330,8 @@ struct Held {
     since: tokio::time::Instant,
     /// When to ask the budget again.
     retry: tokio::time::Instant,
+    /// When to tell the connection it is held (HELD).
+    notice: tokio::time::Instant,
 }
 
 /// What became of a write to the socket.
@@ -705,7 +713,8 @@ async fn run_connection(
     // A frame this connection sent that the room's budget cannot take yet.
     // While one is held this connection's socket is not read, so its own TCP
     // window pushes back on the sender and frames keep their order; what is
-    // queued for it is still written out.
+    // queued for it is still written out, and so is HELD, which tells a page
+    // that asked for heartbeats that its connection is only waiting its turn.
     let mut held: Option<Held> = None;
     let mut conn_ok: ConnResult = Ok(());
     // One sync replay in flight per connection. Each DOC_SYNC_REQ can pull the
@@ -730,7 +739,7 @@ async fn run_connection(
     let mut write_stalled = false;
 
     loop {
-        let wake = held.as_ref().map_or_else(tokio::time::Instant::now, |h| h.retry);
+        let wake = held.as_ref().map_or_else(tokio::time::Instant::now, |h| h.retry.min(h.notice));
         tokio::select! {
             // A message that has arrived is read before the idle deadline is
             // checked, so a connection whose presence frames waited unread
@@ -757,7 +766,7 @@ async fn run_connection(
                             break;
                         }
                         let now = tokio::time::Instant::now();
-                        held = Some(Held { data, since: now, retry: now });
+                        held = Some(Held { data, since: now, retry: now, notice: now + HELD_NOTICE_AFTER });
                     }
                     Some(Ok(Message::Text(_))) => {
                         conn_ok = Err(WireCode::ProtocolError);
@@ -851,6 +860,21 @@ async fn run_connection(
             continue;
         }
         let now = tokio::time::Instant::now();
+        // Held for a while: say so, straight to the socket, at most once
+        // every few seconds. Nothing is queued for it, so it is charged to
+        // nobody's budget and can never fill a queue.
+        if caps.heartbeat && now >= h.notice {
+            let body = serde_json::json!({ "held_ms": (now - h.since).as_millis() as u64 });
+            match write_frame(&mut sink, json_frame(room_id, FT_HELD, &body), write_limit, &dropped, false).await {
+                Wrote::Ok => {}
+                Wrote::Ended => break,
+                Wrote::Stalled => {
+                    write_stalled = true;
+                    break;
+                }
+            }
+            h.notice = now + HELD_NOTICE_EVERY;
+        }
         // The room's inbound budget, shared by all of its connections, for
         // every frame that reaches anyone else (ADR 0017). A frame it cannot
         // take yet is held, never refused: see `heimdall::roombudget`.

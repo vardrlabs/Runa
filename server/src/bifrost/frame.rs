@@ -20,6 +20,10 @@ pub const FT_RESTART_NOTICE: u8 = 0x15;
 pub const FT_RESTART_TICKET: u8 = 0x16;
 pub const FT_PING: u8 = 0x17;
 pub const FT_PONG: u8 = 0x18;
+/// Server to client: a frame this connection sent is being held by the
+/// room's inbound budget, and has been for `held_ms`. Sent only to a
+/// connection that asked for heartbeats.
+pub const FT_HELD: u8 = 0x19;
 pub const FT_EPOCH_KEY: u8 = 0x20;
 pub const FT_EVICT_COMMIT: u8 = 0x23;
 pub const FT_EVICT_REQUEST: u8 = 0x24;

@@ -70,6 +70,7 @@ async function makeSocket(
     events?: Partial<SocketEvents>;
     ackTimeoutMs?: number;
     heartbeatMs?: number;
+    heldMaxPauseMs?: number;
     compact?: (w: Uint8Array[]) => Uint8Array[];
     epochOverlapMs?: number;
     presentTicket?: (ticket: string) => Promise<"restored" | "retry" | "gone" | "name-taken">;
@@ -95,6 +96,7 @@ async function makeSocket(
     insecureAllowed: true,
     ackTimeoutMs: opts.ackTimeoutMs,
     heartbeatMs: opts.heartbeatMs,
+    heldMaxPauseMs: opts.heldMaxPauseMs,
     compactUpdates: opts.compact,
     presentTicket: opts.presentTicket,
     events: {
@@ -426,6 +428,96 @@ describe("a connection nobody is typing into", () => {
     ws.deliver(joinAck());
     await sleep(200);
     expect(ws.sent.filter((f) => f[3] === FT.PING)).toHaveLength(0);
+    expect(FakeWebSocket.all).toHaveLength(1);
+  });
+});
+
+/// Delivers `frame` to `ws` every `every` ms until the returned function is
+/// called.
+function keepDelivering(ws: FakeWebSocket, frame: () => Uint8Array, every: number): () => void {
+  const t = setInterval(() => ws.deliver(frame()), every);
+  return () => clearInterval(t);
+}
+
+const held = () => buildJsonFrame(FT.HELD, ROOM, 0, { held_ms: 1000 });
+
+describe("a connection whose frame the room is holding", () => {
+  it("keeps waiting for its ack while the server says it is held, and gives up once it stops", async () => {
+    const { socket } = await makeSocket({ ackTimeoutMs: 150 });
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck({ heartbeat: true }));
+    await socket.sendUpdate(text("waiting behind someone else's flood"));
+    await waitFor(() => docFrames(ws).length === 1);
+    const stop = keepDelivering(ws, held, 50);
+    await sleep(600);
+    expect(FakeWebSocket.all).toHaveLength(1);
+    stop();
+    await waitFor(() => FakeWebSocket.all.length === 2, 1000);
+  });
+
+  it("does not cut the wait short for the next held frame when an earlier one is acked", async () => {
+    const { socket } = await makeSocket({ ackTimeoutMs: 150 });
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck({ heartbeat: true }));
+    await socket.sendUpdate(text("the first part"));
+    await socket.sendUpdate(text("the second part, still held after the first is stored"));
+    await waitFor(() => docFrames(ws).length === 2);
+    const stop = keepDelivering(ws, held, 50);
+    await sleep(300);
+    stop();
+    // The first is stored; the next HELD, for the second, comes 90 ms later,
+    // within the deadline counted from the last one.
+    ws.deliver(docAck());
+    await sleep(40);
+    const again = keepDelivering(ws, held, 50);
+    await sleep(300);
+    again();
+    expect(ws.onmessage).not.toBeNull();
+    expect(FakeWebSocket.all).toHaveLength(1);
+  });
+
+  it("gives up in the end however long the server keeps saying so", async () => {
+    const { socket } = await makeSocket({ ackTimeoutMs: 150, heldMaxPauseMs: 300 });
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck({ heartbeat: true }));
+    await socket.sendUpdate(text("held for good"));
+    await waitFor(() => docFrames(ws).length === 1);
+    const start = performance.now();
+    const stop = keepDelivering(ws, held, 50);
+    // Abandoning a connection detaches its handlers at once.
+    await waitFor(() => ws.onmessage === null, 2000);
+    const after = performance.now() - start;
+    stop();
+    expect(after).toBeGreaterThanOrEqual(300);
+    expect(after).toBeLessThan(1000);
+  });
+
+  it("counts any frame from the server as a sign of life while a PING waits", async () => {
+    await makeSocket({ heartbeatMs: 40, ackTimeoutMs: 150 });
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck({ heartbeat: true }));
+    const leave = () => buildJsonFrame(FT.PEER_LEAVE, ROOM, 0, { peer_id: toB64(OTHER) });
+    const stop = keepDelivering(ws, leave, 50);
+    await sleep(600);
+    expect(ws.sent.filter((f) => f[3] === FT.PING).length).toBeGreaterThan(0);
+    expect(FakeWebSocket.all).toHaveLength(1);
+    stop();
+    await waitFor(() => FakeWebSocket.all.length === 2, 1000);
+  });
+
+  it("ignores a frame type it does not know", async () => {
+    const errors: number[] = [];
+    await makeSocket({ events: { onError: (c) => errors.push(c) } });
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck({ heartbeat: true }));
+    ws.deliver(buildJsonFrame(0x7e, ROOM, 0, { anything: true }));
+    await sleep(50);
+    expect(errors).toEqual([]);
     expect(FakeWebSocket.all).toHaveLength(1);
   });
 });

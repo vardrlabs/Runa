@@ -608,6 +608,7 @@ async fn an_honest_busy_room_is_never_held_back() {
 // F1 to F3, r5 I1).
 // ---------------------------------------------------------------------------
 
+const FT_HELD: u8 = 0x19;
 const MIB: usize = 1024 * 1024;
 
 /// The shipped deployment: a 1 MiB queue setting, floored to two frames,
@@ -736,6 +737,52 @@ async fn thirty_one_connections_from_one_address_get_one_addresss_share() {
     eprintln!("V's 64 KiB edits stored in 6 s against 31 connections from another address: {acked}");
     assert!(acked >= 24, "V got {acked} edits of 64 KiB through in six seconds, under a quarter of the room");
     assert!(v_seen.close().is_none(), "V was closed");
+}
+
+/// Flood review F1, the page's side. While the room's budget holds a
+/// connection's frame for more than a second, the server tells it so with a
+/// HELD frame, and again every few seconds, so the page does not give up a
+/// connection that is only waiting its turn. A connection that did not ask
+/// for heartbeats (an older page) is never sent one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_whose_frame_is_held_is_told_so() {
+    let (server, _) = spawn(deployed()).await;
+    let k = create_room(&server).await;
+    let (v, _) = joined(&server, &k, &[1; 32], json!({ "acks": true, "heartbeat": true })).await;
+    let (mut v_tx, v_seen) = watch(v);
+    let (w, _) = joined(&server, &k, &[2; 32], json!({ "acks": true })).await;
+    let (mut w_tx, w_seen) = watch(w);
+    let mut ps = puppets(&server, &k, 30, Arc::new(AtomicUsize::new(0))).await;
+    let room = k.room.clone();
+    let floods = flood(&mut ps, move || sized(&room, FT_AWARENESS, 4 * KIB, 0x41), usize::MAX);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    // A first half megabyte goes in the next turn; the second waits for its
+    // sender's share, one part in thirty-two, for well over the seven seconds
+    // watched.
+    let t = std::time::Instant::now();
+    for _ in 0..2 {
+        v_tx.send(sized(&k.room, FT_DOC_UPDATE, 512 * KIB, 0x56)).await.unwrap();
+        w_tx.send(sized(&k.room, FT_DOC_UPDATE, 512 * KIB, 0x57)).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let held = v_seen.all(FT_HELD);
+    let w_held = w_seen.all(FT_HELD).len();
+    let acks = v_seen.all(FT_DOC_ACK);
+    for h in floods {
+        h.abort();
+    }
+    eprintln!(
+        "HELD frames in 7 s: {}, first after {:?}; acks after {:?}",
+        held.len(),
+        held.first().map(|h| h.0 - t),
+        acks.iter().map(|a| a.0 - t).collect::<Vec<_>>()
+    );
+    assert!(held.len() >= 2, "V was told {} time(s) that its frame was held", held.len());
+    let ms = body_json(&held[0].1)["held_ms"].as_u64().unwrap();
+    assert!(ms >= 1000, "held_ms {ms}");
+    assert!(acks.len() < 2 || acks[1].0 > held[1].0, "a notice came after the frame was taken");
+    assert_eq!(w_held, 0, "a page that did not ask for heartbeats was sent HELD");
 }
 
 /// Flood review F2. Joins used to reach every member outside the room's

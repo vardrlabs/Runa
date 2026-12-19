@@ -136,6 +136,9 @@ export interface SocketOptions {
   ackTimeoutMs?: number;
   /// How often a quiet connection is asked to prove it is alive.
   heartbeatMs?: number;
+  /// The longest the server's HELD notices may put off giving up on a
+  /// connection, counted from the first of them. Tests shorten it.
+  heldMaxPauseMs?: number;
   /// Present a held restart ticket to the server (amendment I). With it, a
   /// ticket from a restart close is presented before the next JOIN, not only
   /// after a 4001, so a newer ticket replaces a room brought back from an
@@ -178,6 +181,17 @@ const ACK_TIMEOUT_MS = 10_000;
 /// next keystroke, and until then the page said it was connected while
 /// everyone else's edits went nowhere.
 const HEARTBEAT_MS = 15_000;
+
+/// While the room's budget holds a frame this connection sent, the server
+/// stops reading the connection until the room can take it, so an ack, or
+/// the PONG for a PING sent behind it, waits too. The server says so with a
+/// HELD frame after a second and every few seconds after that, and the
+/// deadlines above then count from the latest one: a connection that is only
+/// waiting its turn behind someone else's flood is not given up for dead.
+/// They count from no later than this long after the first HELD of a run,
+/// so a server that kept sending HELD and never took anything cannot keep a
+/// page waiting on it for good. Two minutes is the longest vote.
+const HELD_MAX_PAUSE_MS = 120_000;
 
 /// Split updates this client has finished assembling, remembered so that a
 /// part arriving again afterwards (a resend of one whose ack was lost) is
@@ -337,6 +351,16 @@ export class RunaSocket {
   private heartbeat = false;
   private pingSentAt: number | null = null;
   private lastPingAt = 0;
+  /// When the server last sent anything on this connection. Any frame shows
+  /// the connection is alive, so a PING is only given up on once nothing at
+  /// all has arrived for the timeout.
+  private lastFrameAt = 0;
+  /// The latest HELD on this connection, and the first since the last ack
+  /// or PONG (see HELD_MAX_PAUSE_MS). An ack ends a run but not the credit
+  /// of the latest HELD: the next frame in flight may be held too, and its
+  /// next HELD can be up to three seconds away.
+  private heldSince: number | null = null;
+  private lastHeldAt: number | null = null;
   /// The ticket the last process handed over as it stopped, until a join
   /// succeeds. Kept past that, a room shredded after coming back could be
   /// brought back again by a second restart inside the ticket's lifetime.
@@ -742,6 +766,7 @@ export class RunaSocket {
   private async handleMessage(bytes: Uint8Array): Promise<void> {
     const parsed = parseFrame(bytes);
     if (!parsed) return;
+    this.lastFrameAt = performance.now();
     const { header } = parsed;
     if (header.version !== PROTOCOL_VERSION) {
       this.events.onError(4005);
@@ -760,7 +785,8 @@ export class RunaSocket {
       header.frameType === FT.DOC_ACK ||
       header.frameType === FT.RESTART_NOTICE ||
       header.frameType === FT.RESTART_TICKET ||
-      header.frameType === FT.PONG;
+      header.frameType === FT.PONG ||
+      header.frameType === FT.HELD;
     // Presence and shred traffic is live-only, so a copy from before the
     // overlap is stale and said so. Stored entries are not checked here: a
     // replayed log spans epochs, and each is read under its own key below.
@@ -835,7 +861,14 @@ export class RunaSocket {
       return;
     }
     if (header.frameType === FT.DOC_ACK) {
+      this.endHeld();
       this.handleAck(parsed.body);
+      return;
+    }
+    if (header.frameType === FT.HELD) {
+      const now = performance.now();
+      this.heldSince ??= now;
+      this.lastHeldAt = now;
       return;
     }
     if (header.frameType === FT.RESTART_NOTICE) {
@@ -867,6 +900,7 @@ export class RunaSocket {
     }
     if (header.frameType === FT.PONG) {
       this.pingSentAt = null;
+      this.endHeld();
       try {
         const { roster } = JSON.parse(textDecoder.decode(parsed.body)) as { roster: unknown };
         if (Array.isArray(roster)) this.events.onRoster?.(roster as WireRoster);
@@ -1372,6 +1406,19 @@ export class RunaSocket {
     }
   }
 
+  /// The reader moved: a new run of HELD starts with the next one.
+  private endHeld(): void {
+    this.heldSince = null;
+  }
+
+  /// The latest HELD the deadlines may count from, if any: the latest one,
+  /// but never later than HELD_MAX_PAUSE_MS after the first of its run.
+  private heldCredit(): number {
+    if (this.lastHeldAt === null) return -Infinity;
+    if (this.heldSince === null) return this.lastHeldAt;
+    return Math.min(this.lastHeldAt, this.heldSince + (this.opts.heldMaxPauseMs ?? HELD_MAX_PAUSE_MS));
+  }
+
   private startLiveness(): void {
     this.stopLiveness();
     const timeout = this.opts.ackTimeoutMs ?? ACK_TIMEOUT_MS;
@@ -1379,20 +1426,24 @@ export class RunaSocket {
     const gen = this.generation;
     this.pingSentAt = null;
     this.lastPingAt = performance.now();
+    this.lastFrameAt = this.lastPingAt;
+    this.heldSince = null;
+    this.lastHeldAt = null;
     this.livenessTimer = setInterval(() => {
       if (gen !== this.generation) {
         this.stopLiveness();
         return;
       }
       const now = performance.now();
+      const held = this.heldCredit();
       const oldest = this.inflight[0];
-      if (oldest && now - oldest.sentAt > timeout) {
+      if (oldest && now - Math.max(oldest.sentAt, held) > timeout) {
         this.abandonConnection();
         return;
       }
       if (!this.heartbeat) return;
       if (this.pingSentAt !== null) {
-        if (now - this.pingSentAt > timeout) this.abandonConnection();
+        if (now - Math.max(this.pingSentAt, this.lastFrameAt, held) > timeout) this.abandonConnection();
         return;
       }
       if (now - this.lastPingAt >= beat) {

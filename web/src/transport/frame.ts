@@ -21,6 +21,7 @@ export const FT = {
   RESTART_TICKET: 0x16,
   PING: 0x17,
   PONG: 0x18,
+  HELD: 0x19,
   EPOCH_KEY: 0x20,
   TTL_EXTEND: 0x22,
   SNAPSHOT: 0x21,
