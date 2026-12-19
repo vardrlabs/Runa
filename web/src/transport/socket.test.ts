@@ -574,6 +574,49 @@ describe("a split update that does not arrive whole", () => {
     expect(applied[0]).toEqual(paste);
   });
 
+  it("is put together only from its own sender's parts, so another member cannot inject one or fake its end", async () => {
+    const { key, ws, applied } = await receiver();
+    const paste = text("P".repeat(2000));
+    const id = new Uint8Array(8).fill(0xaa);
+    const parts = splitIntoParts(paste, Math.ceil(paste.length / 2) + 1, id);
+    const fake = splitIntoParts(text("F".repeat(2000)), Math.ceil(paste.length / 2) + 1, id);
+    let i = 0;
+    ws.deliver(await fromMember(PEER, key, parts[0], i++));
+    // Another member, having read part 0, sends a part 1 of their own under
+    // the same id, then a whole fake message under it.
+    ws.deliver(await fromMember(OTHER, key, fake[1], i++));
+    await sleep(50);
+    expect(applied).toEqual([]);
+    ws.deliver(await fromMember(OTHER, key, fake[0], i++));
+    await waitFor(() => applied.length === 1);
+    ws.deliver(await fromMember(PEER, key, parts[1], i++));
+    await waitFor(() => applied.length === 2);
+    // Each sender's message is its own: the fake is OTHER's, and the paste
+    // arrives whole and unchanged.
+    expect(applied[1]).toEqual(paste);
+  });
+
+  it("from a sender that reconnected halfway completes from the copy it sends on its new connection", async () => {
+    const { socket, key, ws, taken, applied } = await receiver();
+    const update = text("R".repeat(3000));
+    const parts = splitIntoParts(update, 1100, new Uint8Array(8).fill(0xbb));
+    expect(parts.length).toBe(3);
+    const before = new Uint8Array(16).fill(0x51);
+    const after = new Uint8Array(16).fill(0x52);
+    // Two parts go out, then the connection drops; the same tab joins again
+    // under a new peer id and sends every part again.
+    ws.deliver(await fromMember(before, key, parts[0], 10));
+    ws.deliver(await fromMember(before, key, parts[1], 11));
+    for (let p = 0; p < parts.length; p++) ws.deliver(await fromMember(after, key, parts[p], 12 + p));
+    await waitFor(() => applied.length === 1);
+    expect(applied[0]).toEqual(update);
+    expect([...taken].sort((a, b) => a - b)).toEqual([12, 13, 14]);
+    // The first connection's half is given up in time and counted too.
+    offset += 121_000;
+    socket.readyForSnapshot();
+    expect([...taken].sort((a, b) => a - b)).toEqual([10, 11, 12, 13, 14]);
+  });
+
   it("from a log that has been replaced is forgotten without counting its entries", async () => {
     const { socket, key, ws, taken } = await receiver();
     ws.deliver(await fromMember(OTHER, key, orphan(1), 4));

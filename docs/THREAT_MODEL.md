@@ -684,7 +684,11 @@ until every part is stored, sending every part again on each reconnect and
 after its parts stall for a minute, so it completes from parts sent after any
 that were given up. A page holds at most four unfinished updates per sender and
 drops a sender's own oldest first, so one member's unfinished parts can't push
-out another member's update, which through 0.5.5 took 32 of them. What a member
+out another member's update, which through 0.5.5 took 32 of them. A page puts
+parts together per sender and message id, so a member can't slip a part of
+their own into someone else's update or end it with a fake; through 0.5.5 the
+id alone named it, and a member who had read the first part could do either.
+What a member
 in the room can still do is keep one unfinished update open for as long as they
 stay, by sending another of its parts every two minutes, which holds snapshots
 back at that point while they do it. That is no more than a member can do by

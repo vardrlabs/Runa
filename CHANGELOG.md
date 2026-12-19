@@ -304,6 +304,22 @@ section, so this file is not documentation of the release, it is part of it.
   longer waits for every update to finish before it takes a snapshot, since
   the snapshot already stops short of an unfinished one. Nothing in a room
   was exposed.
+
+  A page also used to put an update together from any parts that carried
+  its id, whoever sent them. A member who had read the first part of someone
+  else's paste could send a part of their own under the same id, or a whole
+  fake message first, and every other page then pieced together garbage or
+  threw the real parts away. A page now puts an update together only from
+  parts sent by the same connection. There is one cost while people update:
+  a tab still running 0.5.5 or earlier that reconnects halfway through
+  sending a large paste sends only the rest from its new connection, and
+  pages on this version can't piece that together, so they miss the paste.
+  It reaches them only in a snapshot taken by a tab that has it, which is the
+  sender or another older tab, and only if that tab is the one whose turn it
+  is to take snapshots. Reloading the older tab moves it to this version,
+  which stops it happening again but doesn't bring back a paste already
+  missed. A tab on this version sends every part again when it reconnects,
+  so its pastes arrive.
 - **url 2.5.9, clear of an advisory published in November 2026.**
   RUSTSEC-2026-0592 is a stack overflow in `Url::origin()`: a `blob:` URL
   nested thousands of times makes it call itself until the process aborts.

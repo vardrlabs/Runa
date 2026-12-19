@@ -176,9 +176,11 @@ const ACK_TIMEOUT_MS = 10_000;
 /// everyone else's edits went nowhere.
 const HEARTBEAT_MS = 15_000;
 
-/// Split updates this client has finished assembling, remembered so that a
-/// part arriving again afterwards (a resend of one whose ack was lost) is
-/// recognised instead of starting an assembly that can never complete.
+/// Split updates this client has finished assembling, by sender and id,
+/// remembered so that a part the same connection sends again afterwards (a
+/// restart after a stall) is recognised instead of starting an assembly that
+/// can never complete. A sender that reconnects sends every part again under
+/// its new peer id, which completes again and applies twice, harmlessly.
 const COMPLETED_PARTS_REMEMBERED = 256;
 
 /// Updates queued while disconnected are merged once there are this many,
@@ -300,7 +302,8 @@ interface Pending {
 }
 
 interface Group {
-  /// Hex of the peer id whose part started it, for the per-sender bound.
+  /// Hex of the peer id that sent it. Groups are keyed by this and the
+  /// message id together, and the per-sender bound counts by it.
   sender: string;
   total: number;
   parts: (Uint8Array | undefined)[];
@@ -1147,13 +1150,21 @@ export class RunaSocket {
     if (!isPart(pt)) return { whole: pt, taken: own };
     const part = readPart(pt);
     if (!part) return { whole: null, taken: own };
-    if (this.completedPartsSet.has(part.id)) return { whole: null, taken: own };
+    // A message is its sender's: parts are put together per (sender, id).
+    // Through 0.5.5 the id alone named it, so a member who had read part 0 of
+    // someone's update could send a part of their own under its id, or a
+    // whole fake message first, and every receiver assembled garbage or
+    // ignored the real parts. A sender that reconnects has a new peer id and
+    // sends every part again from the new one, so nothing honest spans two.
+    const from = hex(sender);
+    const key = `${from}:${part.id}`;
+    if (this.completedPartsSet.has(key)) return { whole: null, taken: own };
     this.pruneReassembly();
-    let group = this.reassembly.get(part.id);
+    let group = this.reassembly.get(key);
     if (group && group.total !== part.total) return { whole: null, taken: own };
     if (!group) {
       group = {
-        sender: hex(sender),
+        sender: from,
         total: part.total,
         parts: new Array(part.total),
         have: 0,
@@ -1161,7 +1172,7 @@ export class RunaSocket {
         at: performance.now(),
         indexes: [],
       };
-      this.reassembly.set(part.id, group);
+      this.reassembly.set(key, group);
     }
     group.indexes.push(...own);
     // Any part keeps it alive, one already held too: a sender starting again
@@ -1174,12 +1185,12 @@ export class RunaSocket {
     group.bytes += part.data.length;
     this.reassemblyBytes += part.data.length;
     if (group.have < group.total) {
-      this.enforceReassemblyBounds(part.id);
+      this.enforceReassemblyBounds(key);
       return { whole: null, taken: [] };
     }
-    this.dropGroup(part.id, group);
-    this.completedParts.push(part.id);
-    this.completedPartsSet.add(part.id);
+    this.dropGroup(key, group);
+    this.completedParts.push(key);
+    this.completedPartsSet.add(key);
     while (this.completedParts.length > COMPLETED_PARTS_REMEMBERED) {
       this.completedPartsSet.delete(this.completedParts.shift() as string);
     }

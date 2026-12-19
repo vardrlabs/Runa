@@ -260,7 +260,15 @@ window were lost, and nothing noticed.
   message again on each new connection, acknowledged or not, and starts again
   from the first part when more than a minute passed since its previous part
   went out, so completing a message never depends on a part a receiver may
-  have given up. Receivers ignore a part they already hold.
+  have given up. Receivers ignore a part they already hold. A message is its
+  sender's: receivers put parts together per (sender peer id, message id),
+  so a part under another sender's id starts a message of its own and can
+  neither complete nor replace someone else's. Through 0.5.5 the id alone
+  named a message. A 0.5.5 or earlier sender that reconnects mid-message
+  sends only its unacknowledged parts, from a new peer id, which a receiver
+  keying by sender cannot complete. Newer receivers then miss that message
+  unless a snapshot from a member that holds it (the sender, or another
+  older client that assembled it) reaches them.
 
 The server writes DOC_ACK straight to the sender's socket rather than through
 its outbound queue, so a queue full of log replay cannot cost a client its
