@@ -128,7 +128,19 @@ three minutes is closed with 4015 (the page sends a presence update every 10
 seconds and pings every 15), and one that has not taken a frame the server
 is writing to it within three minutes is dropped without a close frame, so
 nobody holds those bytes
-for long without using the connection. While it is open, they count.
+for long without using the connection. While it is open, they count. A
+message the room's sending budget holds back takes the place of the two
+inbound frames rather than adding to them: while it waits, nothing more is
+read from that connection, so no other message is being assembled, and the
+one copy the server makes of it while handling it is the second. In a local
+test, 64 connections each keeping 1 MiB messages held back peaked at
+154 MB, about 2.4 MB each, under the 5 MB each the formula gives them.
+
+The formula leaves out HTTP connections that have not become websockets yet.
+Nothing caps how many there are at once, only how long each lives (10 s, see
+"HTTP limits"), so their memory, about 27 KB each, grows with how fast
+connections arrive. On the clearnet side Caddy meets them first; on the onion
+side Tor's proof-of-work defence slows them down.
 
 The last term is the record the server keeps of every room it ends, for
 fifteen minutes, so a restart ticket cannot bring the room back. Live rooms
@@ -166,8 +178,11 @@ whose queue is full and keeps the other half of it for edits. The shipped
 there the room's burst is one frame. Raising
 `RUNA_ROOM_BYTE_RATE` lets busy rooms move faster, but every member then has
 to keep up with that rate to stay in the room. The room's budget never
-closes a connection: a frame over it waits. Details are in PROTOCOL.md,
-"Flow limits".
+closes a connection: a frame over it waits its turn, and so does a join, which
+pays for the join and leave notices every member receives. Waiting frames are
+shared out evenly between client addresses, so behind Caddy
+`RUNA_TRUSTED_PROXY=1` matters here too: without it every visitor is one
+address. Details are in PROTOCOL.md, "Flow limits".
 
 Two variables must stay unset in production:
 

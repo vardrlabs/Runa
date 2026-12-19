@@ -57,6 +57,7 @@ Encrypted body = `counter` (8 B BE) `||` AES-256-GCM output `||` tag (16 B).
 | 0x16 | **RESTART_TICKET** | S→C | JSON `{ticket}`, sent as the process stops; the connection is then closed with 1012; amendment I |
 | 0x17 | **PING** | C→S | JSON `{}`, only on a connection whose JOIN asked for `heartbeat`; amendment G |
 | 0x18 | **PONG** | S→C | JSON `{roster:[{peer_id,pubkey_b64,joined_at_seq,kx_pubkey?,kx_sig?}]}`; amendments G, J |
+| 0x19 | **HELD** | S→C | JSON `{held_ms}`, only on a connection whose JOIN asked for `heartbeat`: a frame it sent is waiting for the room's budget; amendment G |
 | 0x20 | **EPOCH_KEY** | both | signed canonical-CBOR body holding one wrapped secret per recipient. The server reads only the header epoch; amendment J |
 | 0x23 | **EVICT_COMMIT** | both | a fixed binary clear part the server reads, then a signed CBOR tail it does not; amendment K |
 | 0x24 | **EVICT_REQUEST** / **EVICT_VOTE** / **EVICT_CANCEL** (0x25, 0x26) | both | encrypted canonical-CBOR payload, relayed like the SHRED frames; amendment K |
@@ -188,32 +189,70 @@ Each connection may send `RUNA_FRAME_RATE` frames (default 100) and
 that. A connection that goes past either is closed with 4002, and a client
 that asked for acks is told both in `limits` so it can pace itself under half.
 
-On top of that, every frame that reaches anyone but its sender counts against
+On top of that, everything that reaches anyone but its sender counts against
 one budget for the whole room, shared by all of its connections:
 `RUNA_ROOM_BYTE_RATE` bytes a second (default 1 MiB, never below
 `RUNA_BYTE_RATE`), with a burst of twice that but no more than half of one
 peer's outbound queue, and never less than one whole frame. Each frame costs
-its length plus 88 bytes, what a peer's queue is charged for it at most.
-PING, DOC_SYNC_REQ and PURGE_ACK are answered to the sender alone and are
-not counted. The room's budget is not a reason to close anyone: a frame it
-cannot take yet waits, the server stops reading that connection until the
-room can take it, and the sender's own TCP window pushes back. Frames from one
-connection keep their order. A connection that has sent more than its fair
-share lately (the burst divided by the connections present) may only spend
-the budget down to a quarter of it, so a flooding connection waits before
-someone typing does. Without the room budget, a member with 31 extra
-connections could send 31 bursts at once and fill a slower member's queue.
+what it puts in each peer's queue: its length plus 88 bytes. A TTL_EXTEND is
+answered with a larger event to every member, so it costs that event (256
+bytes plus 88). A join costs its PEER_JOIN and the PEER_LEAVE that will
+follow it (768 bytes), paid before the connection is let in, so connections
+joining and leaving over and over reach nobody's queue faster than the room
+may send. PING, DOC_SYNC_REQ and PURGE_ACK are answered to the sender alone
+and are not counted.
+
+The room's budget is not a reason to close anyone: a frame it cannot take yet
+waits, the server stops reading that connection until the room can take it,
+and the sender's own TCP window pushes back. A join it cannot pay for yet waits
+the same way. Frames from one connection keep their order. Waiting frames are
+served in turn by start-time fair queueing. A frame's place in line is where
+its connection's previous frame ended, or the room's progress if that is
+later, and each frame moves its connection's place on by its cost times the
+number of connections its client address has in the room. Frames go in order
+of place, and a frame passes once the budget holds enough for it and for
+every frame ahead of it, so nobody spends what a frame ahead of them is
+waiting for. Bytes are therefore shared evenly between the client addresses
+that keep something waiting, and evenly between one address's connections: a
+member with 31 connections from one address gets one address's share, not 31.
+A connection that has sent little lately is next in line, so its frame,
+however large, waits for about one frame from each connection ahead of it and
+for the budget to hold its own size: on the shipped settings, under a flood
+from 31 connections, about 0.1 seconds for 64 KiB and one second for a whole
+1 MiB frame, from the same address as the flood or another. A connection that
+keeps sending gets its share and waits for it. An IPv6 client counts by its
+/64, as for every per-address limit. A client
+over Tor arrives with an address per circuit, so an onion flooder gets a
+share per circuit, as every connection did before; nobody gets less than one
+connection's share. A frame whose connection has not asked for 500 ms (busy
+writing to a slow link, say) is passed over until it asks again, so one
+stalled connection cannot hold the room. Once the budget takes a frame that
+waited, the connection's own frame and byte limits are credited with what
+they refilled while it waited (up to 10 seconds of it, spent first and only
+for as long as the wait lasted), so frames the client went on sending at its
+usual pace, which reach the server together when the wait ends, are not taken
+for a burst and closed with 4002. A connection whose frame has waited for a
+second is told so (HELD, amendment G). Without the room budget, a member with
+31 extra connections could send 31 bursts at once and fill a slower member's
+queue.
 
 Each peer's outbound queue holds `RUNA_MAX_QUEUE_KB` (default 4 MiB, never
 below two frames), counting every frame's length plus 64 bytes. A peer whose
 queue cannot take a DOC_UPDATE, SNAPSHOT, SHRED, EVICT, EPOCH_KEY, TTL or
 roster frame is dropped from the room: losing one silently would leave it out
-of step. AWARENESS and log replay (DOC_SYNC_REQ's answer) may only use half
+of step. Its connection is then closed at once, with no close code and without
+sending what was still queued (a removal's final ERROR excepted),
+and its PINGs are no longer answered, so the client sees the drop now rather
+than once a slow link has carried everything that was queued, and resyncs when
+it joins again. AWARENESS and log replay (DOC_SYNC_REQ's answer) may only use half
 of the queue. AWARENESS that does not fit is skipped for that peer; replay
 waits for room. The other half is kept for the frames a peer must have, and
 the room's burst is no larger than that half (give or take one frame's 88
 bytes), so a peer is dropped only when it cannot keep up with what the room
-as a whole may send, however many connections one member opens.
+as a whole may send, however many connections one member opens. A peer whose
+link is slower than the room's budget can still be dropped by a member who
+sends frames it must have (DOC_UPDATE) at the budget: the server drops a
+reader that cannot keep up rather than slow the whole room down to it.
 
 ## Amendments to the master spec's table (documented honestly)
 
@@ -248,7 +287,10 @@ after any connection left the room, a wait that a JOIN refused because the
 room is full can keep open (below), is recorded as reaching nobody, which
 voids it in the same way: the member who left was not reached, and would come back
 after the request as a newcomer. 30 seconds covers the client's longest
-reconnect delay (15 seconds plus jitter, under 20 seconds). Only a connection
+reconnect delay (15 seconds plus jitter, under 20 seconds), counted from when
+the client can see its connection end: a connection the room dropped while its
+socket was still open counts as leaving now for as long as that socket lasts,
+and its 30 seconds start when the socket has ended. Only a connection
 that had not acked counts as leaving here: one that has acked is leaving to
 wipe. A connection removed by an EVICT_COMMIT
 (amendment K), the target or a peer closed with 4005, is taken out of the
@@ -263,8 +305,9 @@ own mid-vote, which the server cannot tell from a voter's, so that the record
 then includes them. Both have been true since the cohort was introduced.
 
 The same 30 seconds hold a purge back. If a connection that had not acked left
-the room less than 30 seconds before the ack that would complete a set, the
-purge waits until that departure is 30 seconds old, and from then on it also
+the room less than 30 seconds before the ack that would complete a set, or
+the room dropped one whose socket has not closed yet, the purge waits until
+that departure is 30 seconds old, and from then on it also
 needs an ack from every connection connected at that point. With no request
 recorded, the cohort is everyone connected, so a member who made the server
 drop the others (a full queue is dropped from the room) could otherwise ack in
@@ -276,10 +319,12 @@ honest client that never saw the vote does not, so the purge then does not
 happen. A JOIN that presented the room's key and was refused because the room
 is full (4003) while such a departure's 30 seconds are running starts them
 again, so filling the room's own slots does not keep a member out past the
-wait: pushing a member out is itself a departure, the client tries again
-within 20 seconds, and so while the person who left keeps being refused, the
-purge keeps waiting. A refusal never opens a wait: someone knocking at a full
-room when nobody has left does not hold back an honest purge, which would
+wait: pushing a member out is itself a departure, the server closes the
+pushed-out connection at once and holds the wait open until it has closed, the
+client tries again within 20 seconds of seeing it close, and so while the
+person who left keeps being refused, the purge keeps waiting. A refusal never opens a wait: someone knocking at a full
+room when nobody has left in the 30 seconds before does not hold back an
+honest purge, which would
 otherwise end with the members wiped and gone and the knocker let in, holding
 the room open. A member away for longer than 30 seconds who then finds the
 room full is not waited for, as one still away would not be. Someone able to
@@ -326,7 +371,7 @@ original_body`. These 16 bytes are written by the server, never inspected by
 it, and are consumed by receivers as an AAD input. Sync responses reuse the
 stored entry's original frame type; frame type 0x05 therefore stays reserved.
 Server-authored event frames (JOIN_ACK, PEER_JOIN, PEER_LEAVE, PURGE, ERROR,
-TTL_EXTEND, DOC_ACK, RESTART_NOTICE, RESTART_TICKET, PONG) are **never enveloped**: receivers read their JSON directly from
+TTL_EXTEND, DOC_ACK, RESTART_NOTICE, RESTART_TICKET, PONG, HELD) are **never enveloped**: receivers read their JSON directly from
 the body; only relayed peer ciphertext carries the sender envelope. These
 frames also carry epoch 0 by construction, so receivers must exempt them from
 the epoch-staleness check. Both invariants are pinned by tests in
@@ -410,6 +455,29 @@ nowhere.
 - A PING is also what keeps a quiet connection from being closed as idle
   (4015, after three minutes without a complete message). Browsers slow the
   timers of a background tab, and three minutes leaves room for that.
+- The server answers a PING only while the connection is a live member of the
+  room. A connection the room has dropped (a full queue, see "Flow limits") is
+  not answered, so its client does not take a socket that is on its way out
+  for a live one.
+- Any frame from the server shows the connection is alive, so a client gives
+  up on a PING only once nothing at all has arrived for 10 seconds.
+- HELD (0x19), server to client, JSON `{held_ms}`. While the room's budget
+  holds a frame a connection sent (see "Flow limits"), the server reads nothing
+  more from that connection, so an ack, or the PONG for a PING sent behind
+  that frame, waits too. Once a frame has been held for a second the server
+  says so with HELD, and again every three seconds while the hold lasts.
+  `held_ms` is how long it has been held. HELD is written straight to the
+  socket, is charged to no budget and is never queued, so it cannot fill a
+  queue. It goes only to a connection that asked for `heartbeat`. A client
+  then counts its ack and PING deadlines from the latest HELD instead of from
+  when it sent, so a connection that is only waiting its turn behind someone
+  else's flood is not given up for dead. It counts them from no later than
+  two minutes (the longest vote) after the first HELD since its last ack or
+  PONG, so a server that kept sending HELD and never took anything cannot
+  hold a page on that connection for good. A client that predates HELD
+  ignores it: released clients up to and including 0.5.5 read an unknown
+  frame type, find nothing to do with it and drop it, as they do any frame
+  they cannot place.
 
 **H · Log indexes on relayed updates.** A snapshot tells the server which log
 index it covers, and the server discards everything below it. The client could

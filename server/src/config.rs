@@ -282,7 +282,13 @@ impl Config {
     /// queue stops counting a frame once it is written. A frame the room's
     /// inbound budget holds back is a whole message the websocket layer has
     /// handed over, and while it is held the socket is not read, so it takes
-    /// the place of the message being assembled. A sync replay holds nothing
+    /// the place of the message being assembled, and the one copy made of it
+    /// while it is handled takes the place of the next fragment's buffer.
+    /// Flood review F4 asked for a held frame's own term: measured, 64
+    /// connections each holding 1 MiB frames peaked at about 2.4 MiB each,
+    /// under the five frames' worth counted here. HTTP connections that have
+    /// not upgraded are not counted: nothing bounds their number, only their
+    /// life (`http_header_timeout`). A sync replay holds nothing
     /// outside the queue while it waits, and retained history is the log
     /// budget, plus the 56-byte record and allocation of every entry. The
     /// registry also remembers every room it ended for fifteen minutes, up to

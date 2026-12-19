@@ -142,7 +142,10 @@ request or kept being turned away from the full room since, it waits for everyon
 drops cannot be left out of a vote. A purge that would complete less than 30
 seconds after someone left without acking waits until that is 30 seconds old,
 and then needs everyone connected, so a member cannot make the server drop the
-others and ack before they are back. The server cannot read a request, so
+others and ack before they are back. A member the server drops counts as
+leaving until its connection has actually closed, which the server does at
+once, so a slow link that takes a long time to close does not eat into those
+30 seconds. The server cannot read a request, so
 three edges remain. A member alone in the room when it sends a request, with
 nobody having left in the 30 seconds before or kept being turned away from
 the full room since, can purge the room alone for the
@@ -169,25 +172,41 @@ connections were everyone present: they could approve a shred nobody had
 asked for, keep the room full while the member tried to come back, or change
 the room's link on their own votes. Now a room has one sending budget shared
 by all of its connections (PROTOCOL.md, "Flow limits"), so extra connections
-add nothing to what reaches anyone else; a frame over budget waits on its
-sender's connection rather than closing anyone, and the connection that has
-sent more than its share waits first. Presence frames are skipped for a
-member whose queue is busy rather than getting them dropped, and presence and
-log replay may fill only half of a queue, so the edits and removal frames
-behind them always fit. What is left is ordinary: a member whose connection
-cannot keep up with what one room may send (1 MiB a second by default) can
-still fall behind and be dropped, by a flooder or by an honest paste. And
-because shares are per connection, a flooder with many connections still
-gets most of the room's rate, so a large frame from someone else (a big paste
-or a snapshot) can wait a long time behind the flood; small frames such as
-typing go through. A tab whose edit has waited ten seconds for its
-acknowledgement treats the connection as dead and reconnects, and a tab that
-reconnects during a removal vote is a newcomer to that vote. So a member who
-floods from many connections during a removal vote can still leave out
-someone who is sending something large at the time: a big paste, or a
-snapshot with an edit typed behind it. The one large frame a member can
-provoke is a snapshot: the member who has been in the room longest takes one
-as the log grows, and it is as large as the document. This is an open item.
+add nothing to what reaches anyone else, and joins pay for the join and leave
+notices every member receives, so connecting and disconnecting over and over
+adds nothing either. A frame over budget waits on its sender's connection
+rather than closing anyone, and waiting frames are served in turn, shared
+evenly between client addresses and then between one address's connections:
+31 connections from one address get one address's share. Someone who has sent
+little lately goes next, so a large frame from them (a paste, or the snapshot
+the longest member takes) waits about one frame from each flooding connection
+and the time the budget takes to hold it, not for as long as the flood runs:
+measured on the shipped settings under 31 flooding connections, 0.1 seconds
+for 64 KiB and one second for a whole 1 MiB snapshot, whether the flood comes
+from the member's own address (an office) or another. A member who keeps
+sending large frames gets their address's share and waits for it. While a
+connection's frame waits for more than a second, the server tells its page so
+every few seconds, and the page counts its acknowledgement and heartbeat
+deadlines from the latest of those notices rather than giving the connection
+up, for up to two minutes, so a member busy sending something large stays in
+the room and in its votes.
+Presence frames are skipped for a member whose queue is busy rather than
+getting them dropped, and presence and log replay may fill only half of a
+queue, so the edits and removal frames behind them fit.
+
+What is left is a member whose link is slower than what one room may send
+(1 MiB a second by default). The server drops a member who cannot keep up
+with the frames it must deliver, such as edits, rather than slow the whole
+room down to that member, so a flooder sending edits at the room's budget can
+still push such a member out, and so can an honest paste on a busy day. Once
+out, that member is a newcomer to any vote that was running, and a link
+change or removal decided in the meantime leaves them out. The purge does
+not: the server waits for a dropped member to come back as described above.
+Changing that tradeoff would mean letting one slow reader hold back everyone
+else's edits, and it is not made here. Someone with many client addresses
+(many IPv6 ranges, or many Tor circuits) still gets a share per address, so
+a member who keeps sending large frames against them gets one share among
+that many.
 
 If that distinction matters for your use, the mitigation is the same as for
 every other A3 risk: run the server yourself. Nothing in the protocol can fix
@@ -312,8 +331,8 @@ What that buys, exactly:
 - **Anyone not connected at that moment, or who arrived during the vote, is cut
   off too.** Their link stops working, and they need the new one from someone
   who was there. Another member cannot make someone "not connected" by
-  flooding the room: see the shred section above on the room's sending
-  budget. Each member is shown the new link or passphrase once, with a
+  flooding the room unless that person's link is slower than what the room
+  may send: see the shred section above on the room's sending budget. Each member is shown the new link or passphrase once, with a
   reminder to send it to anyone who should still be here. Each member checks
   a new passphrase before showing it: that it opens the room and that it can
   be typed back exactly. Letters from another script that look like Latin ones

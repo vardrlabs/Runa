@@ -103,14 +103,24 @@ section, so this file is not documentation of the release, it is part of it.
   A room now has one sending budget shared by all of its connections, the
   same 1 MiB a second as a single connection by default (`RUNA_ROOM_BYTE_RATE`),
   with a burst of at most half a member's queue. A frame the room can't take
-  yet waits on its sender's connection, so nobody is closed for it, and a
-  connection that has sent more than its fair share waits first, so someone
-  typing goes straight through a flood. Presence frames are now skipped for a
-  member whose queue is busy instead of getting them dropped: the page sends
-  presence again every ten seconds. Presence and log replay may only fill
-  half of a member's queue, so the edits, snapshots and removal frames behind
-  them always fit. A member who can't keep up with one connection's worth of
-  traffic can still fall behind and be dropped, as before. Nobody's key or
+  yet waits on its sender's connection, so nobody is closed for it, and
+  waiting frames take turns, shared evenly between client addresses and then
+  between one address's connections, so 31 connections from one address get
+  one address's share, and someone who has sent little lately goes next:
+  their large paste or snapshot waits about a second, not for as long as the
+  flood goes on. While a frame
+  waits, the server tells the page so every few seconds, and the page doesn't
+  give the connection up for dead meanwhile (for up to two minutes). Joining
+  pays for the notices every member gets about the join and the leave, so
+  connecting and disconnecting over and over can't flood anyone either. What
+  a page kept sending while its frame waited isn't taken for a burst once the
+  wait ends. Presence frames are now skipped for a member whose queue is busy
+  instead of getting them dropped: the page sends presence again every ten
+  seconds. Presence and log replay may only fill half of a member's queue, so
+  the edits, snapshots and removal frames behind them fit. A member whose
+  link is slower than what the room may send can still fall behind and be
+  dropped by a steady stream of edits, as before; the server drops a reader
+  that can't keep up rather than slow the whole room down. Nobody's key or
   text was exposed.
 - **One member could purge a room with no shred request at all, by having
   the others dropped first.** When no shred request is on record, the server
@@ -125,7 +135,11 @@ section, so this file is not documentation of the release, it is part of it.
   if someone left without acknowledging less than 30 seconds before a purge
   would complete, the purge waits until that is 30 seconds old and then needs
   everyone connected at that point, including the person who left, once
-  back. A page reconnects within 20 seconds, so it is back in time. An honest
+  back. Someone the server drops counts as leaving until their connection has
+  actually closed, and the server now closes it at once instead of first
+  sending everything that was queued for it, which on a slow link took longer
+  than the 30 seconds. A page reconnects within 20 seconds of seeing its
+  connection close, so it is back in time. An honest
   purge with nobody leaving completes at once as before, and members closing
   their pages right after they acknowledge do not hold it back. The room's
   shared sending budget in the entry above now stops the flood itself, and
@@ -133,8 +147,8 @@ section, so this file is not documentation of the release, it is part of it.
   bad link. Filling the room so the person who
   left is turned away does not keep them out of the count: while they keep
   being turned away because the room is full, the purge keeps waiting.
-  Someone turned away from a full room when nobody has left does not hold
-  back an honest purge. Someone who can keep a member out for
+  Someone turned away from a full room when nobody has left in the 30 seconds
+  before does not hold back an honest purge. Someone who can keep a member out for
   longer than 30 seconds in another way, by using up the connections one
   address or the whole server may hold, can still purge without them.
 - **One member could purge a room alone once the others had reconnected.**
