@@ -335,6 +335,16 @@ describe("Session.create wiring: eviction frames and votes", () => {
     expect(announce).toHaveBeenCalledTimes(1);
   });
 
+  it("says hello after a JOIN_ACK that finds the tab already holding the keys, and not while it waits for them (audit J3)", async () => {
+    const { session, socket, join, me, a, b } = await joined();
+    const announce = vi.spyOn(session, "announcePresence");
+    await join([me, wire(a), wire(b)]);
+    expect(announce).toHaveBeenCalledTimes(1);
+    (socket as unknown as { isAwaitingKeys: boolean }).isAwaitingKeys = true;
+    await join([me, wire(a), wire(b)]);
+    expect(announce).toHaveBeenCalledTimes(1);
+  });
+
   it("tells the epoch coordinator which epoch a member's frame opened under (audit J3)", async () => {
     const { session, socket, a } = await joined();
     const reads = vi.spyOn(session.coordinator, "memberReads");

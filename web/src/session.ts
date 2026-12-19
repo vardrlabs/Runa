@@ -848,6 +848,10 @@ export class Session {
     // A JOIN_ACK without root_epoch comes from a server that predates
     // amendment J: it never advances a room, so no step is sent or followed.
     await this.coordinator.joined(typeof ack.epoch === "number" ? ack.epoch : 0, ack.root_epoch !== undefined);
+    // A tab that comes back already holding the keys says hello at once: the
+    // members would otherwise each hand it the keys in turn until its next
+    // heartbeat. One still waiting for keys says it when they arrive.
+    if (!this.socket.isAwaitingKeys) void this.announcePresence();
 
     switch (effectiveTtl.kind) {
       case "none":
