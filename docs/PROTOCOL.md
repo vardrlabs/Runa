@@ -558,6 +558,14 @@ members had shredded.
   zero. Yjs merges every member's copy and drops what repeats. A member that
   was offline at the restart and has no ticket catches up the same way once
   anyone has restored the room.
+- A restored room's idle clocks start at the restore: its last edit and its
+  last departure count from then. So a room that ends after a stretch with no
+  edits, with someone connected at every restart, lives past that stretch if
+  restarts come more often than it. This is deliberate. A ticket describes
+  the room only as it stood when it was issued, and one issued after a commit
+  (below) would overstate the idle time once people had written after it, so
+  carrying the idle time over could end a room people were writing in.
+  Restarts are the operator's, not something a member can cause.
 - Only members connected when the process stopped are handed tickets. A room
   with nobody in it at that moment still ends, as before.
 - Every ticket is issued first, then all of them are handed out at once. A

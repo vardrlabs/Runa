@@ -209,14 +209,15 @@ A websocket leaves these limits once it is upgraded; the per-connection frame
 and byte limits take over from there.
 
 The stop limit comes after the restart countdown and the handover. The
-handover gives the members still connected their room's tickets one at a
-time, with up to 2 s for each member whose connection is backed up, then
-waits up to 3 s for those connections to close. So the longest stop is
-`RUNA_SHUTDOWN_GRACE_SECS`, plus up to 2 s for each backed-up member, plus
-3 s, plus the 10 s drain, and that has to stay below `TimeoutStopSec` in
-`runa.service` (90 s as shipped). With the shipped 60 s grace, that leaves
-room for about eight members whose connections are backed up. A pending
-change sends the tickets together under one 2 s bound.
+handover gives every member still connected their room's ticket at once,
+ahead of anything queued for them, waits up to 2 s in all for the tickets to
+be written, then waits up to 3 s for the connections to close. So the
+longest stop is `RUNA_SHUTDOWN_GRACE_SECS`, plus 2 s, plus 3 s, plus the 10 s
+drain, however many members there are, and that has to stay below
+`TimeoutStopSec` in `runa.service` (90 s as shipped). With the shipped 60 s
+grace that is 75 s. Through 0.5.5 the tickets went out one member at a time,
+with up to 2 s for each member whose connection was backed up, behind
+whatever was already queued for them.
 
 Through 0.5.5 none of the first three existed: a connection that sent part of
 its headers and stopped was held forever, with up to about 400 KB of buffer
@@ -343,12 +344,12 @@ curl -s https://runa.example.com/version
   0600), written once by the deploy script. Do not rotate it casually: tickets
   signed under the old key cannot be read under a new one, so the restart that
   changes it ends every open room. A crash skips the handover, so
-  `Restart=on-failure` brings the service back without them — a non-zero
+  `Restart=on-failure` brings the service back without them. A non-zero
   restart count in `systemctl status runa` is worth investigating.
 - **The handover needs about five seconds after the countdown.** Tickets go
-  to every member at once, with at most 2 s spent on members whose
-  connections are not reading, and the process then waits up to 3 s for the
-  connections to close. `TimeoutStopSec` must cover `RUNA_SHUTDOWN_GRACE_SECS`
+  to every member at once, ahead of anything queued for them, with at most
+  2 s spent waiting for them to be written, and the process then waits up to
+  3 s for the connections to close. `TimeoutStopSec` must cover `RUNA_SHUTDOWN_GRACE_SECS`
   plus that; the shipped 90 s against a 60 s countdown does.
 - **Shared rooms cannot be created for a minute after each start** while a
   restart key is set: `POST /api/rooms/named` answers 503 `RESTARTING`, and

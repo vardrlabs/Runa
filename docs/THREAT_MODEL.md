@@ -574,7 +574,14 @@ server writing anything down. What makes that safe is what a ticket cannot do:
 
 - **It cannot open a room.** It recreates one with the verifier it had, so
   joining still takes the key. A leaked ticket lets its holder recreate an
-  empty room nobody can enter without the key, and only for ten minutes.
+  empty room nobody can enter without the key, and only for ten minutes. A
+  ticket is signed, not sealed, though: it carries the room's verifier, salt
+  and Argon2id parameters, so for a shared room it also lets whoever holds it
+  guess the passphrase offline, at Argon2id's cost per guess, where guessing
+  online is held to a few tries a minute. A passphrase of the strength the
+  page asks for still holds against that, and only members are handed
+  tickets, which their pages keep in memory and send only to the server they
+  came from, but a weak passphrase does not.
 - **It cannot undo a shred, except across two restarts inside ten minutes,
   and then only as an empty room.** Tickets are issued when the process
   stops, only for rooms still alive at that moment, so a room shredded before
