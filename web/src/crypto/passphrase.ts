@@ -62,13 +62,15 @@ export function estimatePassphrase(passphrase: string): PassphraseVerdict {
     const unique = new Set(passphrase).size;
     // A pattern repeated end to end is worth one copy of it.
     const len = shortestPeriod(passphrase);
-    const effectiveLen = Math.min(len, unique * 2 + 4);
+    // Each distinct character is worth little more than once: "a a a a a!"
+    // must not score as ten fresh characters.
+    const effectiveLen = Math.min(len, unique + 2);
     bits = passphrase.length === 0 ? 0 : effectiveLen * Math.log2(Math.max(pool, 2));
   }
   return {
     ok: bits >= MIN_PASSPHRASE_BITS,
     bits: Math.round(bits),
-    dicewareWords: allDiceware ? words.length : 0,
+    dicewareWords: allDiceware ? counted : 0,
   };
 }
 
@@ -90,11 +92,17 @@ function shortestPeriod(s: string): number {
 /// to this. Letters from other scripts that look alike cannot be told apart
 /// here without refusing honest passphrases in those scripts; the page's Copy
 /// button is the reliable way to pass one on.
-export function phraseEnterable(p: string): boolean {
+///
+/// Characters this browser's Unicode tables do not know are refused only when
+/// `refuseUnassigned` is set, by the page that makes the passphrase. A member
+/// on an older browser would otherwise refuse a character a newer one made,
+/// and be left out of a change everyone approved.
+export function phraseEnterable(p: string, opts?: { refuseUnassigned?: boolean }): boolean {
   if (!p || p !== p.trim() || p.includes("  ")) return false;
   if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(p)) return false;
   if (p !== p.normalize("NFC")) return false;
-  if (/[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/u.test(p)) return false;
+  if (/[\p{Cc}\p{Cf}\p{Co}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/u.test(p)) return false;
+  if (opts?.refuseUnassigned && /\p{Cn}/u.test(p)) return false;
   // Any whitespace other than U+0020.
   if (/[^\S ]/u.test(p)) return false;
   return true;

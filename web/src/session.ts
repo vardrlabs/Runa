@@ -926,7 +926,7 @@ export class Session {
     if (this.cfg.wayKind === "pass") {
       if (!passphrase || !estimatePassphrase(passphrase).ok) return "weak-passphrase";
       // Every member refuses one it could not pass on exactly as shown.
-      if (!phraseEnterable(passphrase)) return "unenterable-passphrase";
+      if (!phraseEnterable(passphrase, { refuseUnassigned: true })) return "unenterable-passphrase";
       try {
         way = await newPassWayIn(passphrase);
       } catch (e) {

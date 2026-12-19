@@ -40,6 +40,18 @@ describe("what the estimate credits", () => {
     expect(estimatePassphrase("copper lantern copper lantern copper").ok).toBe(false);
   });
 
+  it("is not fooled by one character added at the end", () => {
+    for (const p of ["a a a a a!", "a a a a a1", "the the the the the!", "ox ox ox ox ox ox!", "abcabcabc!", "Aa1!Aa1!Aa1!x"]) {
+      expect(estimatePassphrase(p).ok, p).toBe(false);
+    }
+    expect(estimatePassphrase("Xk9#mP2$qL").ok).toBe(true);
+    expect(estimatePassphrase("hello world 2024!").ok).toBe(true);
+  });
+
+  it("reports only the words it counted", () => {
+    expect(estimatePassphrase("go to the big red barn now").dicewareWords).toBe(5);
+  });
+
   it("credits a repeated pattern once", () => {
     for (const p of ["Aa1!Aa1!Aa1!", "Xy9#Xy9#Xy9#Xy9#", "abc123abc123abc123"]) {
       expect(estimatePassphrase(p).ok).toBe(false);
@@ -76,8 +88,20 @@ describe("a passphrase a person can type back", () => {
       "line\u2028separator",
       "lone \ud800 surrogate",
       "e\u0301 not composed",
+      "hangul\u3164filler",
+      "grapheme\u034fjoiner",
+      "braille\u2800blank",
+      "khmer\u17b4vowel",
     ];
     for (const p of bad) expect(phraseEnterable(p), JSON.stringify(p)).toBe(false);
+  });
+});
+
+describe("characters this browser does not know", () => {
+  it("are refused by the page that makes the passphrase, not by the members who receive it", () => {
+    const unassigned = "new \u0378 char";
+    expect(phraseEnterable(unassigned)).toBe(true);
+    expect(phraseEnterable(unassigned, { refuseUnassigned: true })).toBe(false);
   });
 });
 

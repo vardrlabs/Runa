@@ -62,6 +62,7 @@ export function generateRoomName(withSuffix: boolean): string {
 /// Distinct words: the strength estimate counts a repeated word once, so a
 /// draw that repeated one would come out weaker than it says.
 export function generateDicewarePassphrase(words = 4): string {
+  if (!Number.isInteger(words) || words < 1 || words > WORDS.length) throw new RangeError("word count out of range");
   const picked = new Set<number>();
   while (picked.size < words) {
     for (const i of randomWordIndices(words - picked.size)) picked.add(i);
