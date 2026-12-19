@@ -143,6 +143,35 @@ section, so this file is not documentation of the release, it is part of it.
   down or a key hadn't arrived. Tabs on 0.5.4 and earlier read the padded
   frames as usual. The threat model and the button's tooltip now say exactly
   this.
+- **Requests to the API are held to a size and a deadline.** A request body
+  can now be at most 80 KiB, which still fits the largest restart ticket, and
+  once its headers are in, every `/api` request has ten seconds for its body to
+  arrive and its answer to go out. Until now a body could be up to 1 MiB and
+  take as long as it liked. This shipped first in 0.5.5.
+- **A connection can no longer hold memory by never finishing its request.**
+  The HTTP server hyper needs a timer to enforce its header timeout, and the
+  way RÚNA started it gave it none. So a connection that sent part of a
+  request's headers and stopped was kept open forever, with up to about 400 KB
+  of buffer behind it, and a kept-alive connection that went quiet stayed open
+  just as long. In a local test 1,000 such connections held 425 MB, and about
+  5,000 from one source would have passed the 2 GB the deploy allows the
+  service. On the clearnet side Caddy meets those connections first, but where
+  the onion service is turned on, Tor connects straight to RÚNA. RÚNA now runs
+  its own accept loop on both listeners: a request's headers have ten seconds
+  to arrive and can be at most 16 KiB, and a kept-alive connection closes after
+  ten idle seconds. With that, 1,000 such
+  connections held about 27 MB and were all closed ten seconds later. When the
+  service stops, open HTTP connections get ten seconds to finish, after the
+  restart countdown and handover, which are unchanged. The Caddy vhost the
+  deploy installs now caps `/api` request bodies at 96 KB and lets go of an
+  idle connection to RÚNA after 5 seconds, before RÚNA closes it, since a POST
+  sent on a connection RÚNA is closing would fail with a 502. The deploy still
+  leaves an existing vhost alone, so on a box that already runs RÚNA those
+  lines go in by hand; the deploy prints them, and `docs/DEPLOY.md` lists the
+  limits and the lines. On a first deploy it now puts the real host name in
+  the vhost it appends, and builds and checks the new Caddyfile before
+  renaming it into place. A failed accept, such as running out of file
+  descriptors, now reaches the log.
 - **The limits on how fast one connection may send never limited.** Each
   connection is meant to be held to 100 frames and 1 MiB a second, with a burst
   of twice that, and closed with 4002 when it goes past. From 0.2.0 through
