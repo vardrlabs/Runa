@@ -5,7 +5,8 @@ import * as monacoModule from "monaco-editor";
 import type { editor as MonacoEditor } from "monaco-editor";
 import { clipboardReadAsksEveryTime, openBrowserMenuOnRightClick } from "../ui/contextmenu";
 import { silenceReadOnlyMessage } from "../ui/readonlymessage";
-import { createLinkFollower, editorLinkHref, type LinkHost } from "../ui/follow-link";
+import { createLinkFollower, type LinkHost } from "../ui/follow-link";
+import { routeEditorLinks } from "../ui/editor-links";
 
 loader.config({ monaco: monacoModule });
 
@@ -26,21 +27,14 @@ function linkHost(): LinkHost {
 }
 
 // Monaco opens a Cmd/Ctrl-clicked link itself, straight into a new window,
-// without the question the preview asks. Handled here it gets the same rules;
-// returning true stops Monaco's own opener, which would set
-// `location.href` for any scheme it does not open in a window. Registered
-// once, when the first editor exists, so Monaco's services are not started
-// before the editor is.
+// without the question the preview asks. Routed through the follower it gets
+// the same rules (`ui/editor-links.ts`). Routed once, when the first editor
+// exists, so Monaco's services are not started before the editor is.
 let editorLinksRouted = false;
-function routeEditorLinks(): void {
+function routeEditorLinksOnce(): void {
   if (editorLinksRouted) return;
   editorLinksRouted = true;
-  monacoModule.editor.registerLinkOpener({
-    open: (resource) => {
-      const href = editorLinkHref(resource);
-      return href === null || !followLink(href, linkHost());
-    },
-  });
+  routeEditorLinks(followLink, linkHost);
 }
 
 self.MonacoEnvironment = {
@@ -582,7 +576,7 @@ function JoinableRoom(props: RoomProps) {
       // message breaks the page's Trusted Types policy, and the banner or the
       // burn countdown already says why typing does nothing.
       silenceReadOnlyMessage(editor);
-      routeEditorLinks();
+      routeEditorLinksOnce();
       const model = editor.getModel();
       if (!model || !sessionRef.current) return;
       editorRef.current = editor;

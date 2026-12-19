@@ -500,7 +500,8 @@ the key out of the address bar (`web/src/keyhandoff.ts`):
   this server opens in a new tab without an opener after a question that
   names the path, and another site opens in a new tab without an opener or
   a referrer after the question the page asks once. A Cmd- or Ctrl-click on
-  a link in the editor goes through the same handler. The pages the PDF
+  a link in the editor goes through the same handler, with its address
+  exactly as written. The pages the PDF
   export lays out on screen hold a second copy of the links, outside that
   handler, so they are inert: nothing in them can be clicked or focused.
   Behind that, a key in the address is taken when the page opens, or later

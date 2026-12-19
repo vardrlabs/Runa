@@ -83,8 +83,13 @@ export interface EditorLinkUri {
   fragment: string;
 }
 
-/// The address of a link Cmd/Ctrl-clicked in the editor, as the follower
-/// takes it.
+/// The address of a link Monaco hands over as a `Uri`, as the follower takes
+/// it. A Cmd/Ctrl-clicked link in the editor arrives as the text written and
+/// never comes here (`editor-links.ts`); a `Uri` comes from Monaco's other
+/// callers, such as a link in a hover message. A `Uri` has already decoded
+/// every escape, so `%2B`, `%26`, `%3D` and `%2F` come back as the plain
+/// characters: no rebuild from its parts can be exact, which is why the
+/// editor's own links skip it.
 ///
 /// Monaco's `Uri.toString()` percent-encodes every = and & in the query and
 /// the fragment, so a search link lost its parameters and a room link's

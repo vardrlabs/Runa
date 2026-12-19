@@ -195,7 +195,7 @@ section, so this file is not documentation of the release, it is part of it.
   in a new tab after a question that names it, and another site opens in a new
   tab after the question the page has always asked. A Cmd- or Ctrl-click on a
   link in the editor used to skip that question, and it goes through the same
-  place now. The pages the PDF export lays out on screen, for the few seconds
+  place now, with its address exactly as written. The pages the PDF export lays out on screen, for the few seconds
   before and after the print dialog, held a second copy of the links that
   skipped all of this, and nothing in them can be clicked now. As a second line,
   once a tab holds a room's key, a key that turns up in its address later is
