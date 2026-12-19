@@ -426,6 +426,15 @@ describe("EvictCoordinator (amendment K)", () => {
       expect(b.applied).toHaveLength(0);
     }, 30_000);
 
+    it("is refused when a person could not type it back from what is shown", async () => {
+      for (const phrase of ["violet harbour copper lantern meadow\nquartz", "violet harbour copper\u200b lantern meadow quartz"]) {
+        const way = await newPassWayIn(phrase);
+        const { b } = await commitWith("pass", way);
+        expect(b.refusals).toContain("commit-keys");
+        expect(b.keyring.rootEpoch).toBe(0);
+      }
+    }, 30_000);
+
     it("is refused in a room entered by link", async () => {
       const way = await newPassWayIn(STRONG);
       const { b } = await commitWith("link", way);

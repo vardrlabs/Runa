@@ -59,7 +59,12 @@ export function generateRoomName(withSuffix: boolean): string {
   return `${WORDS[a]}-${WORDS[b]}-${hex4.slice(0, 4)}`;
 }
 
+/// Distinct words: the strength estimate counts a repeated word once, so a
+/// draw that repeated one would come out weaker than it says.
 export function generateDicewarePassphrase(words = 4): string {
-  const idx = randomWordIndices(words);
-  return idx.map((i) => WORDS[i]).join(" ");
+  const picked = new Set<number>();
+  while (picked.size < words) {
+    for (const i of randomWordIndices(words - picked.size)) picked.add(i);
+  }
+  return [...picked].map((i) => WORDS[i]).join(" ");
 }

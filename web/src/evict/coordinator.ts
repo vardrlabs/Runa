@@ -883,14 +883,25 @@ export class EvictCoordinator {
         }
         this.refused(reason);
       };
-      // A way in this member did not make is held to the room's kind, and a
-      // passphrase to its strength check and to the secret it came with.
-      if (!mine && !mineLate && !(await wayInHolds(way, this.d.wayKind()))) return refuse("commit-keys");
       keys ??= await deriveReRoot(way);
       if (!eq(keys.verifier, clear.verifier) || !eq(way.salt, clear.salt) || !confirmsEqual(keys.confirm, tail.confirm)) {
         return refuse("commit-keys");
       }
       if (!(await this.configMatches(clear.config, keys.contentKey))) return refuse("commit-config");
+      // A way in this member did not make is held to the room's kind, and a
+      // passphrase to its strength check, to being typeable as shown, and to
+      // the secret it came with. Last of the checks, since it runs Argon2id.
+      // Argon2id failing here (a phone short of memory) is a refusal too:
+      // the room has moved on and this member has to be told.
+      if (!mine && !mineLate) {
+        let holds = false;
+        try {
+          holds = await wayInHolds(way, this.d.wayKind());
+        } catch {
+          holds = false;
+        }
+        if (!holds) return refuse("commit-keys");
+      }
       // The request named the target's key, and the commit's digest was
       // checked against it.
       const named = placed.request.targetKey;

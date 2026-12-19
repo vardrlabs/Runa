@@ -43,20 +43,26 @@ export function estimatePassphrase(passphrase: string): PassphraseVerdict {
 
   const words = trimmed.length ? trimmed.split(/[\s-]+/).filter(Boolean) : [];
   const allDiceware = words.length >= 3 && words.every((w) => /^[a-z]+$/.test(w.toLowerCase()));
+  // A word counts once however often it is repeated, and only if it has at
+  // least three letters, as every word Generate draws from does. Counting
+  // every word let "a a a a a" or one word typed five times through.
+  const counted = new Set(words.map((w) => w.toLowerCase()).filter((w) => w.length >= 3)).size;
   let bits: number;
   if (allDiceware) {
-    bits = words.length * 11;
+    bits = counted * 11;
   } else if (words.length === 2 && words.every((w) => /^[a-z]+$/.test(w))) {
-    bits = 2 * 11 - 1;
+    bits = Math.max(counted * 11 - 1, 0);
   } else if (words.length >= 1 && words.every((w) => /^[a-z]+$/.test(w))) {
     // All-lowercase single-word or short-word passphrases are dictionary-
     // attackable regardless of what a pool-size estimate claims.
-    bits = Math.min(words.length * 11 - 4, trimmed.length);
+    bits = Math.max(Math.min(counted * 11 - 4, trimmed.length), 0);
   } else {
     let pool = 0;
     for (const p of CHAR_POOLS) if (p.re.test(passphrase)) pool += p.bits;
     const unique = new Set(passphrase).size;
-    const effectiveLen = Math.min(passphrase.length, unique * 2 + 4);
+    // A pattern repeated end to end is worth one copy of it.
+    const len = shortestPeriod(passphrase);
+    const effectiveLen = Math.min(len, unique * 2 + 4);
     bits = passphrase.length === 0 ? 0 : effectiveLen * Math.log2(Math.max(pool, 2));
   }
   return {
@@ -64,4 +70,32 @@ export function estimatePassphrase(passphrase: string): PassphraseVerdict {
     bits: Math.round(bits),
     dicewareWords: allDiceware ? words.length : 0,
   };
+}
+
+/// The length of the shortest piece that, repeated, makes up all of `s`.
+function shortestPeriod(s: string): number {
+  for (let k = 1; k <= s.length / 2; k++) {
+    if (s.length % k === 0 && s.slice(0, k).repeat(s.length / k) === s) return k;
+  }
+  return s.length;
+}
+
+/// Whether a person can type this passphrase back exactly as it is shown: in
+/// composed form, with single ordinary spaces and none at either end, and
+/// with nothing invisible or that a password field would drop or change
+/// (line breaks, tabs, non-breaking or zero-width spaces, direction marks,
+/// other format and control characters, unpaired surrogates). A new
+/// passphrase made when someone is removed is shown to every member to pass
+/// on, so the page that makes one and every member that receives one hold it
+/// to this. Letters from other scripts that look alike cannot be told apart
+/// here without refusing honest passphrases in those scripts; the page's Copy
+/// button is the reliable way to pass one on.
+export function phraseEnterable(p: string): boolean {
+  if (!p || p !== p.trim() || p.includes("  ")) return false;
+  if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(p)) return false;
+  if (p !== p.normalize("NFC")) return false;
+  if (/[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/u.test(p)) return false;
+  // Any whitespace other than U+0020.
+  if (/[^\S ]/u.test(p)) return false;
+  return true;
 }

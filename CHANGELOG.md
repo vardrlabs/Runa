@@ -100,6 +100,15 @@ section, so this file is not documentation of the release, it is part of it.
   since 23 November, and that check has to be green to mean anything. The
   bump brings `form_urlencoded` 1.2.3 with it, which the server does use to
   read query strings.
+- **The passphrase strength check counted words it should not have.** A
+  shared room's passphrase has to reach 50 bits by the check's estimate, and
+  each word of letters counted for 11 bits. It counted every word, so "a a a a
+  a" or one word typed five times scored 55 and was accepted, and a pattern
+  like "Aa1!Aa1!Aa1!" scored as if each character were new. Now a word counts
+  once however often it appears, only if it has at least three letters, and a
+  pattern repeated end to end counts once. Generate now draws five different
+  words, so what it makes always passes. A passphrase someone already uses
+  keeps working: the check runs only when a room is made.
 - **serde_json 1.0.157 and ed25519-dalek 3, clear of four advisories
   published in December 2026.** RUSTSEC-2026-0650 lets a crafted document
   overflow the stack when it is parsed into a `serde_json::Value`. The server

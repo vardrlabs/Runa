@@ -724,7 +724,9 @@ the policy needed (the roster the request froze, without every entry holding
 the target's signing key), each with a valid signature; its own wrap opens; the
 way in is of the room's kind, a link for a room entered by link and a
 passphrase for a shared name; a passphrase clears the create form's strength
-check and runs through Argon2id, with the way in's salt, to the very secret the
+check, can be typed back exactly as shown (composed form, single U+0020 spaces
+and none at either end, no control, format, private-use, unassigned or
+separator characters, no unpaired surrogates), and runs through Argon2id, with the way in's salt, to the very secret the
 way in carries, since everything else below derives from that secret alone and
 would accept a passphrase that never opens the room; the way in derives the
 verifier and salt the clear part names and the `confirm` in the tail; and the

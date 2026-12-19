@@ -1,7 +1,7 @@
 import * as cbor2 from "cbor2";
 import { confirmFor } from "../crypto/epoch";
 import { hkdfBits, INFO_FP } from "../crypto/keys";
-import { estimatePassphrase } from "../crypto/passphrase";
+import { estimatePassphrase, phraseEnterable } from "../crypto/passphrase";
 import { deriveRoomKeys, fragmentWithKey, passphraseMaterial, randomLinkSecret, randomSalt } from "../keys-session";
 
 /// The new way into a room after an eviction or a link change (PROTOCOL.md
@@ -53,7 +53,8 @@ export async function newPassWayIn(phrase: string): Promise<WayIn> {
 
 /// Whether a way in someone else made is one this room can use: the room's own
 /// kind, and for a shared name a passphrase that clears the create form's
-/// strength check and runs through Argon2id to the very secret it came with.
+/// strength check, can be typed back exactly as it is shown, and runs through
+/// Argon2id to the very secret it came with.
 /// Every other check of a commit (verifier, salt, confirmation, fingerprint)
 /// derives from the secret alone, so without this a proposer could seal a
 /// passphrase that never opens the room, and every member would apply the
@@ -61,7 +62,7 @@ export async function newPassWayIn(phrase: string): Promise<WayIn> {
 export async function wayInHolds(way: WayIn, roomKind: WayKind): Promise<boolean> {
   if (way.kind !== roomKind) return false;
   if (way.kind === "link") return true;
-  if (!estimatePassphrase(way.phrase).ok) return false;
+  if (!phraseEnterable(way.phrase) || !estimatePassphrase(way.phrase).ok) return false;
   const { material } = await passphraseMaterial(way.phrase, way.salt);
   if (!material) return false;
   try {

@@ -144,6 +144,8 @@ export function proposeErrorText(code: string, way?: WayKind): string {
   switch (code) {
     case "weak-passphrase":
       return "This room's passphrase is the only key protecting it. Use a longer one, or press Generate.";
+    case "unenterable-passphrase":
+      return "Everyone has to be able to type this passphrase back exactly. Use single spaces between words and none at the start or end, or press Generate.";
     case "kdf-unavailable":
       return "This browser could not run Argon2, which protects a shared room's passphrase.";
     case "target-gone":
