@@ -467,19 +467,21 @@ and the preview keeps the last good render with a note saying the document
 is too large to preview. What remains is that such a document cannot be
 previewed or exported to PDF in its current form, and each change to it
 costs a worker 1.5 seconds of CPU on every member's machine. The preview
-starts a render once edits pause for 150 ms, and at least once a second
-while they don't, so a member who keeps typing can no longer hold
-everyone's preview behind for as long as they type. The PDF is not printed
-from the preview, which can be behind the editor: at the click the export
-takes the editor's text and has the preview's worker draw it, under the
-same budget, size cap and sanitiser, as a render tagged for the export
-alone (`PreviewRenderer.snapshot`), and prints that render and nothing
-else. If the text can't be drawn (too complex for the budget, too large, or
-the worker failed), the export prints nothing and says why: otherwise a
-member could freeze everyone's preview at a moment they choose and keep
-every later edit, by anyone, out of every PDF without a word. Markdown
-export writes the editor's text and is not affected. The worker holds a
-copy of the text; it is stopped in the wipe and dies with the page.
+asks for a render once edits pause for 150 ms, and at least once a second
+while they don't; a render already under way finishes first, so on a
+document close to the budget the preview moves about every 1.5 seconds. A
+member who keeps typing can no longer hold everyone's preview behind for as
+long as they type. The PDF is not printed from the preview, which can be
+behind the editor: at the click the export takes the editor's text and has
+the preview's worker draw it, under the same budget, size cap and
+sanitiser, as a render tagged for the export alone
+(`PreviewRenderer.snapshot`), and prints that render and nothing else. If
+the text can't be drawn (too complex for the budget, too large, or the
+worker failed), the export prints nothing and says why: otherwise a member
+could freeze everyone's preview at a moment they choose and keep every
+later edit, by anyone, out of every PDF without a word. Markdown export
+writes the editor's text and is not affected. The worker holds a copy of
+the text; it is stopped in the wipe and dies with the page.
 
 The unlisted room key travels in the URL fragment. A fragment is never sent
 to the server, but browsers write the full URL into their history, and a

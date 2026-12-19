@@ -4,8 +4,10 @@
 /// for a render on every keystroke. A plain pause, though, never ends while
 /// someone keeps typing: their edits arrive every few tens of milliseconds,
 /// each one restarted the wait, and the preview didn't draw at all for as long
-/// as they kept going. So it also draws at least every `maxWaitMs` while edits
-/// keep arriving, each time with the newest text it has.
+/// as they kept going. So it also asks for a render at least every
+/// `maxWaitMs` while edits keep arriving, each time with the newest text it
+/// has. The renderer runs one render at a time, so one asked for while
+/// another is under way starts when that one ends.
 export interface Debouncer<T> {
   push(value: T): void;
   cancel(): void;

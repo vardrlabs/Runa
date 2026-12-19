@@ -557,9 +557,10 @@ function JoinableRoom(props: RoomProps) {
       }
     });
     rendererRef.current = renderer;
-    // It draws 150 ms after edits pause, and at least once a second while
-    // they don't: a plain pause never ended while someone kept typing, and
-    // the preview stayed behind for as long as they did (render/debounce.ts).
+    // It asks for a render 150 ms after edits pause, and at least once a
+    // second while they don't: a plain pause never ended while someone kept
+    // typing, and the preview stayed behind for as long as they did
+    // (render/debounce.ts).
     // A second is far above an honest render (tens of milliseconds) and below
     // the 1.5 s budget, and renders run one at a time with only the newest
     // text waiting, so this never queues work in the worker.

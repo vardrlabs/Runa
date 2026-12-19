@@ -99,11 +99,14 @@ describe("PDF export", () => {
     expect(PDF_REFUSED_COPY).toMatch(/Markdown/);
   });
 
-  it("refuses when the drawing worker could not start", async () => {
-    const { exportPdf, PDF_REFUSED_COPY } = await fresh();
+  it("refuses when the drawing worker could not start, without blaming the document", async () => {
+    const { exportPdf, NOT_LOADED_PDF_COPY } = await fresh();
     await exportPdf("normal", "x", drawer(() => ({ kind: "not-started", retrying: false })).draw);
     expect(printed).toBe(0);
-    expect(alerted).toEqual([PDF_REFUSED_COPY]);
+    expect(alerted).toEqual([NOT_LOADED_PDF_COPY]);
+    expect(NOT_LOADED_PDF_COPY).toMatch(/hasn't loaded/);
+    expect(NOT_LOADED_PDF_COPY).not.toMatch(/document couldn't/);
+    expect(NOT_LOADED_PDF_COPY).toMatch(/Markdown/);
   });
 
   it("prints nothing for a document that draws to nothing, rather than the page", async () => {

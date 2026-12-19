@@ -72,6 +72,11 @@ export const PDF_REFUSED_COPY =
 /// Said while the export draws and lays out the pages.
 export const PREPARING_PDF_COPY = "Preparing the PDF...";
 
+/// Said instead of printing when the preview's worker never loaded: the
+/// document is not the reason.
+export const NOT_LOADED_PDF_COPY =
+  "The part of RÚNA that draws documents hasn't loaded, so there is no PDF yet. Try again in a moment. Markdown export writes what is in the editor now.";
+
 let exportRunning = false;
 
 /// Said instead of printing a document that draws to nothing.
@@ -117,7 +122,7 @@ export async function exportPdf(
   try {
     const outcome = await draw(source);
     if (outcome.kind !== "rendered" || outcome.source !== source) {
-      refusal = PDF_REFUSED_COPY;
+      refusal = outcome.kind === "not-started" ? NOT_LOADED_PDF_COPY : PDF_REFUSED_COPY;
     } else if (!outcome.html) {
       // Printing the page instead would print the preview, which may be behind.
       refusal = EMPTY_PDF_COPY;
