@@ -4,9 +4,11 @@ on:
   push:
     tags: ["v*"]
 
+# Read-only by default. Each job below names the few extra scopes it needs, so a
+# job that only checks or builds cannot publish a release or mint a signing
+# token it never uses.
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -25,6 +27,8 @@ jobs:
   # itself never gets built.
   release-gate:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: The tag, the manifests and the changelog must agree
@@ -139,6 +143,11 @@ jobs:
   build-release:
     needs: release-gate
     runs-on: ${{ matrix.os }}
+    # id-token is for the keyless cosign signatures. Nothing here writes to the
+    # repository or the release; `publish` does that from a job that builds nothing.
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       # Without this, the first target to fail cancels the rest, so one
       # problem masks every other one and each fix costs a full round trip.
@@ -287,6 +296,10 @@ jobs:
   publish:
     needs: [release-gate, build-release]
     runs-on: ubuntu-latest
+    # The only job that writes to the release. It runs no dependency install
+    # and no build, only the release notes, the download and the upload.
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Release notes for this tag

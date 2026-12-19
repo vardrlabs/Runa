@@ -77,6 +77,16 @@ section, so this file is not documentation of the release, it is part of it.
 
 ### Security
 
+- **Dependency install scripts no longer run in CI, the release build or the
+  Docker build.** Four packages in the web lockfile ship install scripts
+  (esbuild and fsevents for development, and core-js and es5-ext through the PDF
+  export library), and every `npm ci` ran them on jobs that hold signing and
+  publish credentials. None of them is needed, so `web/.npmrc` now turns them
+  off and the Docker build copies it in before it installs. The built bundle is
+  byte-identical with and without them. I also changed the release workflow so
+  each job gets only the permissions it uses, instead of write access to
+  everything.
+
 - **One member could pass off another member's old shred approval as a new
   one.** A shred vote signs the id of the request it answers, and the person
   asking chooses that id. From 0.2.0-rc.2 through 0.5.4 nothing refused a
