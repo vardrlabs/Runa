@@ -133,7 +133,13 @@ export class AwarenessHub {
 /// know is ignored, where bytes after the closing brace would make the parse
 /// fail and the frame be dropped.
 export function padPresence(plaintext: Uint8Array, minBytes: number, bucket = 256): Uint8Array {
-  const j = JSON.parse(new TextDecoder().decode(plaintext)) as Record<string, unknown>;
+  const parsed: unknown = JSON.parse(new TextDecoder().decode(plaintext));
+  // Only an object can carry the field; anything else is refused, and the
+  // Steady slot sends cover instead.
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error("presence is not a JSON object");
+  }
+  const j = parsed as Record<string, unknown>;
   j.p = "";
   const base = new TextEncoder().encode(JSON.stringify(j)).length;
   const target = base <= minBytes ? minBytes : Math.ceil(base / bucket) * bucket;

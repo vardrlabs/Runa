@@ -41,10 +41,10 @@ export function unwrapLengthPrefix(wrapped: Uint8Array): Uint8Array {
 
 /// Merge several wrapped updates into one, for resending a backlog in fewer
 /// frames. A Yjs merge is exact, so the result applies the same as the updates
-/// it replaces.
-export function mergeWrapped(items: Uint8Array[]): Uint8Array[] {
+/// it replaces. `minBytes` keeps Steady mode's minimum on the merged update.
+export function mergeWrapped(items: Uint8Array[], minBytes = 0): Uint8Array[] {
   if (items.length < 2) return items;
-  return [wrapWithLengthAndPad(Y.mergeUpdates(items.map((w) => unwrapLengthPrefix(w))))];
+  return [wrapWithLengthAndPad(Y.mergeUpdates(items.map((w) => unwrapLengthPrefix(w))), 256, minBytes)];
 }
 
 export class RunaDoc {

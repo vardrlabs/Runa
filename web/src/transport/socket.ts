@@ -128,8 +128,9 @@ export interface SocketOptions {
   insecureAllowed?: boolean;
   maxBackoffMs?: number;
   /// Merge queued updates before a backlog is resent. Takes and returns
-  /// wrapped payloads; without it every queued update goes out on its own.
-  compactUpdates?: (wrapped: Uint8Array[]) => Uint8Array[];
+  /// wrapped payloads, padded to at least `minBytes`; without it every queued
+  /// update goes out on its own.
+  compactUpdates?: (wrapped: Uint8Array[], minBytes: number) => Uint8Array[];
   /// How long a sent update may go unacknowledged before the connection it
   /// went out on is treated as dead. Also how long a PING may go unanswered.
   ackTimeoutMs?: number;
@@ -298,6 +299,9 @@ export class RunaSocket {
   /// fallen behind this member. Nothing encrypted is sent until a step or a
   /// handover settles it (amendment J).
   private awaitingKeys = false;
+  /// Steady mode: the minimum plaintext size, and the sign that document
+  /// frames leave only through sendQueuedOne, one per tick.
+  private steadyMin: number | null = null;
   private peerId: Uint8Array = new Uint8Array(16);
   private joined = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1154,6 +1158,26 @@ export class RunaSocket {
     if (i >= 0) this.outbox.splice(i, 1);
   }
 
+  /// Steady mode on (with its minimum plaintext size) or off (null). While it
+  /// is on, nothing drains the outbox by itself, not a reconnect and not keys
+  /// arriving: the Steady tick sends one frame at a time through
+  /// sendQueuedOne, so a backlog leaves on the tick grid and not as a burst.
+  /// Off drains whatever is queued at once, as before.
+  setSteady(minBytes: number | null): void {
+    this.steadyMin = minBytes;
+    if (minBytes === null) void this.pump();
+  }
+
+  /// Whether a document frame is queued and not yet sent.
+  get hasQueued(): boolean {
+    return this.outbox.some((i) => !i.refused && i.sent < (i.parts ? i.parts.length : 1));
+  }
+
+  /// Send the next queued document frame, if the connection can take it.
+  async sendQueuedOne(): Promise<void> {
+    await this.pump(1);
+  }
+
   /// Merge updates that have not been partly stored into fewer. A backlog of
   /// keystrokes resent one frame each is slow at a paced rate, and a split
   /// update keeps its parts so a resend completes the message it started.
@@ -1164,7 +1188,7 @@ export class RunaSocket {
     if (loose.length < 2) return;
     let merged: Uint8Array[];
     try {
-      merged = compact(loose.map((i) => i.wrapped));
+      merged = compact(loose.map((i) => i.wrapped), this.steadyMin ?? 0);
     } catch {
       return;
     }
@@ -1178,11 +1202,14 @@ export class RunaSocket {
   /// Send queued frames, one at a time and in order, for as long as the
   /// connection is joined. Order matters twice over: acks are matched to
   /// frames by position, and a part must not overtake the parts before it.
-  private async pump(): Promise<void> {
+  private async pump(limit = Infinity): Promise<void> {
     if (this.pumping) return;
+    // Steady mode sends only what its tick asks for.
+    if (this.steadyMin !== null && limit === Infinity) return;
     this.pumping = true;
+    let sentNow = 0;
     try {
-      while (this.canSendDocuments()) {
+      while (sentNow < limit && this.canSendDocuments()) {
         const item = this.outbox.find((i) => !i.refused && i.sent < this.framesFor(i).length);
         if (!item) return;
         const plaintext = this.framesFor(item)[item.sent];
@@ -1194,6 +1221,7 @@ export class RunaSocket {
         const envelope = await this.cipher.encrypt(header, plaintext);
         if (gen !== this.generation) continue;
         if (!this.rawSend(concatBytes(header, envelope))) return;
+        sentNow += 1;
         item.sent += 1;
         if (this.acksEnabled) {
           this.inflight.push({ item, sentAt: performance.now() });
@@ -1205,6 +1233,9 @@ export class RunaSocket {
       }
     } finally {
       this.pumping = false;
+      // Steady was turned off while one tick's frame was going out: drain
+      // the rest now rather than at the next update.
+      if (limit !== Infinity && this.steadyMin === null && this.hasQueued) void this.pump();
     }
   }
 

@@ -6,7 +6,7 @@ import * as Y from "yjs";
 import { Keyring } from "../epoch/keyring";
 import type { Identity } from "../crypto/identity";
 import { decryptEnvelope } from "../crypto/aead";
-import { RunaDoc, unwrapLengthPrefix, wrapWithLengthAndPad } from "./ydoc";
+import { RunaDoc, mergeWrapped, unwrapLengthPrefix, wrapWithLengthAndPad } from "./ydoc";
 import { AwarenessHub, padPresence } from "./awareness";
 import { PRESENCE_MAX_WAIT_MS, STEADY_INTERVAL_MS, STEADY_MIN_BYTES, SteadySlots } from "./steady";
 import { FT, HEADER_LEN, buildJsonFrame } from "../transport/frame";
@@ -145,6 +145,12 @@ describe("presence padding stays readable by the current release", () => {
     b.dispose();
   });
 
+  it("refuses anything but a JSON object, so the slot falls back to cover", () => {
+    expect(() => padPresence(enc("[1,2,3]"), STEADY_MIN_BYTES)).toThrow();
+    expect(() => padPresence(enc("null"), STEADY_MIN_BYTES)).toThrow();
+    expect(() => padPresence(enc("7"), STEADY_MIN_BYTES)).toThrow();
+  });
+
   it("pads to the next 256-byte bucket when a frame is already past the minimum", () => {
     const raw = enc(JSON.stringify({ h: "A-B", k: 0, l: 1, c: 1, x: "y".repeat(600) }));
     const padded = padPresence(raw, STEADY_MIN_BYTES);
@@ -223,19 +229,13 @@ describe("Steady on the wire", () => {
       keyring,
       kx: { publicKeyRaw: new Uint8Array(65).fill(4), sig: new Uint8Array(64).fill(6) },
       insecureAllowed: true,
+      compactUpdates: mergeWrapped,
       events: { onJoinAck: noop, onDocUpdate: noop, onSnapshot: noop, onAwareness: noop, onShredFrame: noop, onPeerJoin: noop, onPeerLeave: noop, onPurge: noop, onTtlExtended: noop, onError: noop, onSnapshotTooLarge: noop, onEpochStale: noop, onDisconnected: noop } as SocketEvents,
     });
     await socket.connect();
     const ws = FakeWebSocket.all[0];
     ws.open();
-    ws.deliver(
-      buildJsonFrame(FT.JOIN_ACK, ROOM, 0, {
-        peer_id: toB64(PEER), epoch: 0, log_len: 0, base_index: 0, has_snapshot: false,
-        ttl: { kind: "none", secs: 0 }, ceiling_optout: false, kdf: { alg: "argon2id", m_kib: 65536, t: 3, p: 1, salt: "" },
-        roster: [], acks: false, root_epoch: 0,
-        limits: { max_frame_bytes: 1 << 20, frames_per_sec: 100, bytes_per_sec: 1 << 20 },
-      }),
-    );
+    joinAck(ws, 0);
     await realSleep(5);
     const doc = new RunaDoc({ transport: socket });
     // The same three links Session.setSteadyTraffic gives the slots.
@@ -246,9 +246,13 @@ describe("Steady on the wire", () => {
     );
     const steadyOn = () => {
       doc.hold(STEADY_MIN_BYTES);
+      socket.setSteady(STEADY_MIN_BYTES);
       slots = new SteadySlots({
-        editWaiting: () => doc.hasPending,
-        sendEdit: () => doc.flush(),
+        editWaiting: () => doc.hasPending || socket.hasQueued,
+        sendEdit: async () => {
+          await doc.flush();
+          await socket.sendQueuedOne();
+        },
         sendAwareness: (pt) => socket.sendAwareness(pt),
       });
       slots.start();
@@ -256,20 +260,48 @@ describe("Steady on the wire", () => {
     const steadyOff = () => {
       const waiting = slots?.stop() ?? null;
       slots = null;
+      socket.setSteady(null);
       doc.release();
       if (waiting) void socket.sendAwareness(waiting);
     };
     ws.sent.length = 0;
-    const key = keyring.keyFor(0)!;
-    const open = (bytes: Uint8Array) => decryptEnvelope(key, bytes.slice(0, HEADER_LEN), PEER, bytes.slice(HEADER_LEN));
-    const activity = () => ws.sent.filter((f) => f.bytes[3] === FT.DOC_UPDATE || f.bytes[3] === FT.AWARENESS);
+    // Each frame opens under the key for the epoch its header names.
+    const open = (bytes: Uint8Array) => {
+      const epoch = new DataView(bytes.buffer, bytes.byteOffset + 20, 4).getUint32(0, false);
+      return decryptEnvelope(keyring.keyFor(epoch)!, bytes.slice(0, HEADER_LEN), PEER, bytes.slice(HEADER_LEN));
+    };
+    // Across every connection the socket has opened, in order.
+    const activity = () =>
+      FakeWebSocket.all.flatMap((w) => w.sent).filter((f) => f.bytes[3] === FT.DOC_UPDATE || f.bytes[3] === FT.AWARENESS);
     const teardown = () => {
       steadyOff();
       hub.dispose();
       doc.destroy();
       socket.close();
     };
-    return { socket, doc, hub, ws, steadyOn, steadyOff, open, activity, teardown };
+    return { socket, doc, hub, ws, keyring, steadyOn, steadyOff, open, activity, teardown };
+  }
+
+  function joinAck(ws: FakeWebSocket, epoch: number) {
+    ws.deliver(
+      buildJsonFrame(FT.JOIN_ACK, ROOM, epoch, {
+        peer_id: toB64(PEER), epoch, log_len: 0, base_index: 0, has_snapshot: false,
+        ttl: { kind: "none", secs: 0 }, ceiling_optout: false, kdf: { alg: "argon2id", m_kib: 65536, t: 3, p: 1, salt: "" },
+        roster: [], acks: false, root_epoch: 0,
+        limits: { max_frame_bytes: 1 << 20, frames_per_sec: 100, bytes_per_sec: 1 << 20 },
+      }),
+    );
+  }
+
+  /// Every activity frame since `from` is one tick apart at most once per
+  /// tick, on the tick grid that started at `t0`, and 572 bytes long.
+  function expectOnePerTick(frames: { at: number; bytes: Uint8Array }[], t0: number) {
+    const slots = frames.map((f) => Math.floor((f.at - t0) / STEADY_INTERVAL_MS));
+    expect(new Set(slots).size).toBe(slots.length);
+    for (const f of frames) {
+      expect((f.at - t0) % STEADY_INTERVAL_MS).toBeLessThan(10);
+      expect(f.bytes.length).toBe(HEADER_LEN + 4 + 8 + STEADY_MIN_BYTES + 16);
+    }
   }
 
   /// Advance the fake clock in small steps, letting real AES-GCM finish after
@@ -398,6 +430,73 @@ describe("Steady on the wire", () => {
     expect(seen[1].t).toBeLessThanOrEqual(90);
     expect(seen[1].len).toBe(HEADER_LEN + 4 + 8 + 256 + 16);
     expect(seen[0].len).toBeLessThan(seen[1].len);
+    w.teardown();
+  });
+
+  it("keeps one frame per tick and one length when edits held across a reconnect go out", async () => {
+    vi.useFakeTimers(FAKE);
+    const w = await wire();
+    const t0 = Date.now();
+    w.steadyOn();
+    await run(150);
+    // The connection drops. Edits typed over several ticks wait in the outbox.
+    w.ws.onclose?.();
+    for (const ch of "abcde") {
+      w.doc.ydoc.transact(() => w.doc.text.insert(w.doc.text.length, ch), "local");
+      await run(400);
+    }
+    // The socket reconnects after its backoff; the new connection joins.
+    const ws2 = FakeWebSocket.all[FakeWebSocket.all.length - 1];
+    expect(ws2).not.toBe(w.ws);
+    ws2.open();
+    await run(5);
+    joinAck(ws2, 0);
+    w.doc.ydoc.transact(() => w.doc.text.insert(w.doc.text.length, "f"), "local");
+    await run(2000);
+    const after = ws2.sent.filter((f) => f.bytes[3] === FT.DOC_UPDATE || f.bytes[3] === FT.AWARENESS);
+    expect(after.length).toBeGreaterThan(3);
+    expectOnePerTick(after, t0);
+    const receiver = new Y.Doc();
+    for (const f of w.activity().filter((x) => x.bytes[3] === FT.DOC_UPDATE)) {
+      Y.applyUpdate(receiver, unwrapLengthPrefix(await w.open(f.bytes)));
+    }
+    expect(receiver.getText("content").toString()).toBe("abcdef");
+    w.teardown();
+  });
+
+  it("sends edits held while waiting for keys one per tick once the keys arrive", async () => {
+    vi.useFakeTimers(FAKE);
+    const w = await wire();
+    const t0 = Date.now();
+    w.steadyOn();
+    await run(150);
+    // A reconnect lands on epoch 1, which this tab has no key for yet.
+    w.ws.onclose?.();
+    await run(400);
+    const ws2 = FakeWebSocket.all[FakeWebSocket.all.length - 1];
+    ws2.open();
+    await run(5);
+    joinAck(ws2, 1);
+    await run(5);
+    expect(w.socket.isAwaitingKeys).toBe(true);
+    for (const ch of "wxyz") {
+      w.doc.ydoc.transact(() => w.doc.text.insert(w.doc.text.length, ch), "local");
+      await run(400);
+    }
+    const before = ws2.sent.length;
+    const content = await crypto.subtle.importKey("raw", new Uint8Array(32).fill(3), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+    const chain = await crypto.subtle.importKey("raw", new Uint8Array(32).fill(4), "HKDF", false, ["deriveBits", "deriveKey"]);
+    expect(await w.keyring.reroot(1, content, chain)).not.toBeNull();
+    w.socket.adoptEpoch(1);
+    await run(2400);
+    const after = ws2.sent.slice(before).filter((f) => f.bytes[3] === FT.DOC_UPDATE || f.bytes[3] === FT.AWARENESS);
+    expect(after.filter((f) => f.bytes[3] === FT.DOC_UPDATE).length).toBeGreaterThanOrEqual(1);
+    expectOnePerTick(after, t0);
+    const receiver = new Y.Doc();
+    for (const f of w.activity().filter((x) => x.bytes[3] === FT.DOC_UPDATE)) {
+      Y.applyUpdate(receiver, unwrapLengthPrefix(await w.open(f.bytes)));
+    }
+    expect(receiver.getText("content").toString()).toBe("wxyz");
     w.teardown();
   });
 });

@@ -55,6 +55,9 @@ vi.mock("./transport/socket", async (importOriginal) => {
     sendUpdate = async () => {};
     sendSnapshot = async () => {};
     sendAwareness = async () => {};
+    hasQueued = false;
+    setSteady = (min: number | null) => void this.calls.push(`setSteady ${min}`);
+    sendQueuedOne = async () => void this.calls.push("sendQueuedOne");
     sendShredFrame = async () => {};
     sendEvictFrame = async (ft: number) => {
       this.evictSent.push(ft);
@@ -556,6 +559,25 @@ describe("Session.setSteadyTraffic (audit C1)", () => {
     expect(new Set(out.map((f) => f.len))).toEqual(new Set([512]));
     expect((JSON.parse(new TextDecoder().decode(out[1].pt)) as { c: number }).c).toBe(3);
     session.setSteadyTraffic(false);
+  });
+
+  it("gates the socket's outbox to the tick while on, and opens it again when off", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const { session, type } = await steadyRig();
+    const socket = fake.last as FakeSocket & { hasQueued: boolean };
+    session.setSteadyTraffic(true);
+    expect(socket.calls).toContain("setSteady 512");
+    type("a");
+    await vi.advanceTimersByTimeAsync(400);
+    // The tick hands the edit to the outbox and asks for exactly one frame.
+    expect(socket.calls.filter((c) => c === "sendQueuedOne")).toHaveLength(1);
+    // A backlog left from a reconnect counts as an edit waiting.
+    socket.hasQueued = true;
+    await vi.advanceTimersByTimeAsync(400);
+    expect(socket.calls.filter((c) => c === "sendQueuedOne")).toHaveLength(2);
+    socket.hasQueued = false;
+    session.setSteadyTraffic(false);
+    expect(socket.calls[socket.calls.length - 1]).toBe("setSteady null");
   });
 
   it("goes back to sending at once when turned off, and stops with the session", async () => {

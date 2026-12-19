@@ -754,7 +754,9 @@ export class Session {
       this.doc.baseIndex = 0;
       this.doc.storedCount = 0;
       this.lastCovered = 0;
-      this.socket.replaceBacklogWith(wrapWithLengthAndPad(Y.encodeStateAsUpdate(this.doc.ydoc)));
+      this.socket.replaceBacklogWith(
+        wrapWithLengthAndPad(Y.encodeStateAsUpdate(this.doc.ydoc), 256, this.steady ? STEADY_MIN_BYTES : 0),
+      );
       this.events.onRoomCarriedOver?.();
     }
     const previousPeerId = this.internals.myPeerId;
@@ -1352,14 +1354,22 @@ export class Session {
     const waiting = this.steady?.stop() ?? null;
     this.steady = null;
     if (!on || this.destroyed) {
+      this.socket.setSteady(null);
       this.doc.release();
       if (waiting && !this.destroyed) void this.socket.sendAwareness(waiting).catch(() => {});
       return;
     }
     this.doc.hold(STEADY_MIN_BYTES);
+    // The outbox drains one frame per tick too, so what was queued across a
+    // reconnect or a key handover leaves on the tick grid, at the minimum
+    // size, and not as a burst.
+    this.socket.setSteady(STEADY_MIN_BYTES);
     this.steady = new SteadySlots({
-      editWaiting: () => this.doc.hasPending,
-      sendEdit: () => this.doc.flush(),
+      editWaiting: () => this.doc.hasPending || this.socket.hasQueued,
+      sendEdit: async () => {
+        await this.doc.flush();
+        await this.socket.sendQueuedOne();
+      },
       sendAwareness: (pt) => this.socket.sendAwareness(pt),
     });
     if (waiting) this.steady.offerPresence(waiting);
