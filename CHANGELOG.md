@@ -159,9 +159,12 @@ section, so this file is not documentation of the release, it is part of it.
   back. A page reconnects within 20 seconds, so it is back in time. An honest
   purge with nobody leaving completes at once as before, and members closing
   their pages right after they acknowledge do not hold it back. The flood
-  still knocks people off for a moment, and someone who can keep a member out
-  for longer than 30 seconds, by using up the connections one address or the
-  whole server may hold, can still purge without them.
+  still knocks people off for a moment. Filling the room so the person who
+  left is turned away does not keep them out of the count: a join refused
+  because the room is full also holds the purge, so a full room can delay an
+  honest purge by up to 30 seconds. Someone who can keep a member out for
+  longer than 30 seconds in another way, by using up the connections one
+  address or the whole server may hold, can still purge without them.
 - **One member could purge a room alone once the others had reconnected.**
   Since 0.5.0 the server has decided who must agree to a purge from the
   latest shred request it passed on: everyone who was in the room then. It

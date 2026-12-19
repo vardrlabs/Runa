@@ -199,9 +199,15 @@ and gone to wipe by then and send nothing more, so the server settles the set
 itself when the wait is over. A member who left and does not come back delays
 an honest purge by up to 30 seconds; one who comes back has to ack, which an
 honest client that never saw the vote does not, so the purge then does not
-happen. Someone able to keep a member out for longer than 30 seconds, by using
-up the connections one address or the whole server may hold, can still purge
-without them. A partial set of acks is dropped after 30 seconds, counted again
+happen. A JOIN that presented the room's key and was refused because the room
+is full (4003) counts as a departure too, so filling the room's own slots does
+not keep a member out past the wait: the client tries again within 20 seconds,
+and each refusal starts the 30 seconds again. A full room therefore delays an
+honest purge by up to 30 seconds while someone is knocking. Someone able to
+keep a member out for longer than 30 seconds in another way, by using up the
+connections one address or the whole server may hold, can still purge without
+them. When the wait is over the server purges that room only if it still holds
+it under its id. A partial set of acks is dropped after 30 seconds, counted again
 from when such a wait ends: a real decision's acks all arrive within a round
 trip, and a stale set would otherwise hold its cohort over the next one.
 

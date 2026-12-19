@@ -1042,7 +1042,7 @@ async fn process_frame(
                     PurgeAckStatus::Pending => {}
                     PurgeAckStatus::AllAcked(id) => {
                         tracing::info!(request = %id, "all connected peers acked; purging");
-                        surtr::purge(&state.rooms, &room.id, "shred-consensus").await;
+                        surtr::purge_room(&state.rooms, room, "shred-consensus").await;
                     }
                     // Someone left without acking a moment ago (amendment A).
                     // The members have all acked and are wiping, and none of
@@ -1083,7 +1083,7 @@ async fn settle_purge_later(state: AppState, room: std::sync::Arc<Room>, request
             PurgeAckStatus::Deferred(_, again) => after = again,
             PurgeAckStatus::AllAcked(id) => {
                 tracing::info!(request = %id, "all connected peers acked; purging");
-                surtr::purge(&state.rooms, &room.id, "shred-consensus").await;
+                surtr::purge_room(&state.rooms, &room, "shred-consensus").await;
                 return;
             }
         }

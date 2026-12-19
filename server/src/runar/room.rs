@@ -527,7 +527,8 @@ struct ShredOpened {
 }
 
 /// The latest request's record, and when a connection last left the room
-/// other than by a removal (`drop_listed`) without having acked a purge. A
+/// other than by a removal (`drop_listed`) without having acked a purge, or
+/// a join holding the room's key was last refused for a full room (`admit`). A
 /// request that passes within `SHRED_DEPARTURE_GRACE` of such a departure is
 /// recorded as reaching nobody, which voids it: the member who left was not
 /// reached, will come back as a newcomer, and would otherwise not be waited
@@ -969,7 +970,7 @@ impl Room {
         kx: Option<PeerKx>,
         tx: PeerTx,
     ) -> Result<RosterEntry, JoinError> {
-        self.admit(None, pubkey, kx, tx).map(|(entry, _)| entry)
+        self.admit(None, pubkey, kx, tx, Instant::now()).map(|(entry, _)| entry)
     }
 
     /// Add a peer whose key was checked at `generation` (`check_auth`), and
@@ -983,7 +984,19 @@ impl Room {
         kx: Option<PeerKx>,
         tx: PeerTx,
     ) -> Result<(RosterEntry, AccessView), JoinError> {
-        self.admit(Some(generation), pubkey, kx, tx)
+        self.admit(Some(generation), pubkey, kx, tx, Instant::now())
+    }
+
+    #[cfg(test)]
+    fn join_at(
+        &self,
+        generation: u64,
+        pubkey: Option<Vec<u8>>,
+        kx: Option<PeerKx>,
+        tx: PeerTx,
+        now: Instant,
+    ) -> Result<(RosterEntry, AccessView), JoinError> {
+        self.admit(Some(generation), pubkey, kx, tx, now)
     }
 
     fn admit(
@@ -992,6 +1005,7 @@ impl Room {
         pubkey: Option<Vec<u8>>,
         kx: Option<PeerKx>,
         tx: PeerTx,
+        now: Instant,
     ) -> Result<(RosterEntry, AccessView), JoinError> {
         // Lock order, everywhere: `epochs`, then `peers`. The checks and the
         // insert are one critical section against `step_epoch` and
@@ -1004,6 +1018,17 @@ impl Room {
             return Err(JoinError::Rekeyed);
         }
         if peers.len() >= self.max_peers {
+            // Someone holding the room's key, kept out because every slot is
+            // taken, counts as a departure for the purge cohort (`Shred`): a
+            // member pushed out whose slot is then filled would otherwise be
+            // out longer than `SHRED_DEPARTURE_GRACE` and not waited for. The
+            // client tries again within 20 seconds, so while it is refused
+            // the stamp stays fresh. Only an authenticated join counts. Lock
+            // order: `epochs`, `peers`, then `shred`.
+            if generation.is_some() {
+                let mut shred = self.shred.lock().unwrap();
+                shred.last_departure = Some(shred.last_departure.map_or(now, |at| at.max(now)));
+            }
             return Err(JoinError::Full);
         }
         if kx.is_none() && epochs.state.epoch() != epochs.state.root_epoch() {
@@ -2064,6 +2089,25 @@ impl RoomRegistry {
 
     pub fn remove_room(&self, id: &[u8; 16]) -> Option<(std::sync::Arc<Room>, Option<String>)> {
         let removed = self.rooms.remove(id).map(|(_, r)| r);
+        self.retire(id, removed)
+    }
+
+    /// `remove_room` for this exact room: nothing happens if the id now
+    /// belongs to another one. For a caller that has held the room a while,
+    /// such as a purge put off by a timer (amendment A).
+    pub fn remove_exact(&self, room: &std::sync::Arc<Room>) -> bool {
+        let removed = self.rooms.remove_if(&room.id, |_, r| std::sync::Arc::ptr_eq(r, room)).map(|(_, r)| r);
+        if removed.is_none() {
+            return false;
+        }
+        self.retire(&room.id, removed).is_some()
+    }
+
+    fn retire(
+        &self,
+        id: &[u8; 16],
+        removed: Option<std::sync::Arc<Room>>,
+    ) -> Option<(std::sync::Arc<Room>, Option<String>)> {
         let name = removed.as_ref().and_then(|room| match &room.class {
             RoomClass::Named(n) => Some(n.clone()),
             RoomClass::Unlisted => None,
@@ -2766,6 +2810,46 @@ mod scheduler_tests {
     use super::*;
     use std::time::Duration;
 
+    /// A purge reached from a room someone has held for a while (a timer
+    /// settling a purge put off for 30 seconds) ends that room only. If the
+    /// id has since been given to another room, that one is left alone.
+    #[tokio::test]
+    async fn a_held_room_whose_id_now_names_another_room_is_not_purged() {
+        let registry = RoomRegistry::new();
+        let make = |registry: &RoomRegistry| {
+            registry
+                .create_unlisted(
+                    Ttl { kind: TtlKind::IdlePeers, secs: 3600 },
+                    false,
+                    [1u8; 32],
+                    65536,
+                    3,
+                    1,
+                    crate::runar::room::test_salt(),
+                    None,
+                    1024 * 1024,
+                    5,
+                    32,
+                )
+                .unwrap()
+        };
+        let old = make(&registry);
+        let newer = make(&registry);
+        // The older room's id now belongs to the newer one.
+        registry.rooms.remove(&old.id);
+        registry.rooms.remove(&newer.id);
+        let reused = std::sync::Arc::new(Room::new(
+            old.id, RoomClass::Unlisted, unix_now(), Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, false,
+            Some([1u8; 32]), 65536, 3, 1, test_salt(), None, 1024 * 1024, 5, 32,
+        ));
+        registry.rooms.insert(old.id, reused.clone());
+        assert!(!crate::surtr::purge_room(&registry, &old, "shred-consensus").await);
+        assert!(registry.get(&old.id).is_some_and(|r| std::sync::Arc::ptr_eq(&r, &reused)), "the newer room is still there");
+        assert_eq!(reused.current_state(), RoomState::Active);
+        assert!(crate::surtr::purge_room(&registry, &reused, "shred-consensus").await);
+        assert!(registry.get(&old.id).is_none());
+    }
+
     #[tokio::test]
     async fn expired_absolute_ttl_room_is_swept_and_actually_removed() {
         let registry = RoomRegistry::new();
@@ -2962,6 +3046,39 @@ mod evict_tests {
         assert_eq!(commit(&r, &rr, &frame, m.id), Err(Refusal::SameWayIn), "a commit must change the link");
         assert_eq!((r.epoch(), r.root_epoch()), (0, 0));
         assert_eq!(r.peer_count(), 3, "the filler was not removed");
+    }
+
+    /// Review r4 B1: M pushes A out and fills A's slot, so A's reconnects are
+    /// refused with 4003 and every connection live is M's. The departure is
+    /// 30 seconds old by the time the timer settles, and the held set needed
+    /// only those connected. A join refused because the room is full is a
+    /// member kept out, so it counts as a departure, and while A keeps
+    /// knocking the purge does not complete.
+    #[test]
+    fn a_member_kept_out_by_a_full_room_still_holds_the_purge() {
+        let r = room_for(3);
+        let m = member(&r, 1, true);
+        let p = member(&r, 3, true);
+        let a = member(&r, 2, true);
+        r.remove_peer(&a.id);
+        let f = member(&r, 4, true);
+        let t = Instant::now();
+        assert_eq!(r.note_purge_ack_at("consensus", m.id, t), PurgeAckStatus::Pending);
+        assert_eq!(r.note_purge_ack_at("consensus", p.id, t), PurgeAckStatus::Pending);
+        assert!(matches!(r.note_purge_ack_at("consensus", f.id, t), PurgeAckStatus::Deferred(..)));
+        // A's client knocks again, under 20 seconds after its last try.
+        let generation = r.check_auth(&OLD_AUTH).unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let kx = Some(PeerKx { pubkey: vec![4u8; 65], sig: vec![1u8; 64] });
+        assert_eq!(
+            r.join_at(generation, Some(key(2)), kx, PeerTx::new(tx, 1 << 20), t + Duration::from_secs(25)).err(),
+            Some(JoinError::Full)
+        );
+        assert_ne!(
+            r.settle_purge_at("consensus", t + Duration::from_secs(31)),
+            PurgeAckStatus::AllAcked("consensus".into()),
+            "A was refused 6 seconds ago and is still trying to get back in"
+        );
     }
 
     /// A connection a commit removes on purpose cannot come back under the
