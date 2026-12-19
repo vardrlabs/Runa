@@ -2,7 +2,7 @@ import { Worker } from "node:worker_threads";
 import { isBuiltin } from "node:module";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { build, type Rollup } from "vite";
+import { build, parseAst, type Rollup } from "vite";
 import { beforeAll, describe, expect, it } from "vitest";
 import { PreviewRenderer, type PreviewOutcome, type WorkerLike } from "./preview";
 
@@ -64,10 +64,84 @@ beforeAll(async () => {
   const chunk = first.output.find((o): o is Rollup.OutputChunk => o.type === "chunk" && o.isEntry);
   if (!chunk) throw new Error("the build produced no entry chunk");
   code = chunk.code;
-  // Everything but Node's own modules is in the bundle.
-  const imported = [...code.matchAll(/^import .* from "([^"]+)";$/gm)].map((m) => m[1]);
-  expect(imported.filter((name) => !isBuiltin(name))).toEqual([]);
+  // Everything but Node's own modules is in the bundle. The entry's own
+  // import shows the check sees the bundle's imports at all.
+  const requests = moduleRequests(code);
+  expect(requests).toContain("node:worker_threads");
+  expect(requests.filter((name) => !isBuiltin(name))).toEqual([]);
 }, 60_000);
+
+/// Every module the code asks for, however it asks: an import of any shape,
+/// side effect only or over several lines, an `export ... from`, a dynamic
+/// `import()` and a `require()`. An address the code computes is
+/// "<computed>". Read from Rollup's own parse of the code, so text in a
+/// comment or a string is not mistaken for one.
+function moduleRequests(source: string): string[] {
+  const found: string[] = [];
+  const named = (node: unknown) => {
+    const n = node as { type?: string; value?: unknown } | null;
+    found.push(n?.type === "Literal" && typeof n.value === "string" ? n.value : "<computed>");
+  };
+  const visit = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      node.forEach(visit);
+      return;
+    }
+    if (typeof node !== "object" || node === null) return;
+    const n = node as Record<string, unknown> & { type?: string };
+    switch (n.type) {
+      case "ImportDeclaration":
+      case "ImportExpression":
+        named(n.source);
+        break;
+      case "ExportNamedDeclaration":
+      case "ExportAllDeclaration":
+        if (n.source) named(n.source);
+        break;
+      case "CallExpression": {
+        const callee = n.callee as { type?: string; name?: string };
+        if (callee.type === "Identifier" && callee.name === "require") named((n.arguments as unknown[])[0]);
+        break;
+      }
+    }
+    for (const [key, value] of Object.entries(n)) {
+      if (key !== "type" && key !== "start" && key !== "end") visit(value);
+    }
+  };
+  visit(parseAst(source));
+  return found;
+}
+
+describe("the check that the bundle imports nothing but Node's own modules", () => {
+  it("sees every way a module can be asked for, and nothing in a comment", () => {
+    const source = [
+      `import "side-effect";`,
+      `import {\n  a,\n  b,\n} from "split-over-lines";`,
+      `import c from 'single-quoted';`,
+      `export { d } from "re-exported";`,
+      `export * from "re-exported-all";`,
+      `const e = await import("dynamic");`,
+      `const f = await import(a + b);`,
+      `const g = require("required");`,
+      `import { h } from "node:path";`,
+      `/** @typedef { import("in-a-comment").T } T */`,
+      `const s = 'import x from "in-a-string";';`,
+    ].join("\n");
+    expect(moduleRequests(source).sort()).toEqual(
+      [
+        "side-effect",
+        "split-over-lines",
+        "single-quoted",
+        "re-exported",
+        "re-exported-all",
+        "dynamic",
+        "<computed>",
+        "required",
+        "node:path",
+      ].sort(),
+    );
+  });
+});
 
 class ThreadWorker implements WorkerLike {
   onmessage: ((e: { data: unknown }) => void) | null = null;
