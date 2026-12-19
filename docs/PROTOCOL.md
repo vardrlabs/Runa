@@ -420,8 +420,12 @@ rotated more often than that since its root can no longer be joined, which at
 one rotation per 5 seconds takes over eleven hours of continuous departures.
 A receiver checks the signature against its roster, unwraps its own entry,
 derives, and compares `confirm`. A frame
-that fails any of these is refused, and the refusal is shown. It also compares
-the roster hash with its own: a mismatch is shown as a warning that someone may
+that fails any of these is refused, and the refusal is shown. The roster it
+checks against is the one it held when the frame arrived, not when its turn
+came: the server relays a frame before the PEER_LEAVE of a sender that closes
+straight after sending it, and a member still applies what the server applied.
+A step from a sender that roster did not list is refused and shown. It also
+compares the roster hash with that roster: a mismatch is shown as a warning that someone may
 be hidden from the room, but does not stop the step, because two honest peers
 can briefly disagree about a departure that is still in flight.
 
@@ -445,11 +449,23 @@ sends no steps and ignores any it receives.
 *Newcomers.* JOIN_ACK carries `root_epoch`. A newcomer whose JOIN_ACK says
 `epoch == root_epoch` derives its keys as it always has. Otherwise the member
 with the lowest `joined_at_seq` sends it a handover when it sees the PEER_JOIN,
-and the next member in that order does so if none has arrived after 10 seconds.
-A member that reconnects cannot rely on having seen every PEER_JOIN, so it
-schedules a handover for every member its JOIN_ACK lists whose signing key it
-has not seen before. A second handover is harmless: a member that already
-holds the epoch ignores it.
+and each later member in that order sends its own 10 seconds after the one
+before it. A member stops waiting for its turn once a live frame from the
+newcomer opens under the room's current key, which only a handover or a step
+could have given it; a tab that was waiting for a handover sends a presence
+frame as soon as it has the key, so in practice one or two handovers are sent.
+Seeing another member's handover for the newcomer does not stop a member's
+own: it cannot open someone else's wrap, so it cannot tell whether that one
+opens, and a member who sent one that does not open, under the room's real
+`confirm`, would otherwise keep the newcomer out without anyone being told. A
+newcomer that never sends a frame is handed the keys once by every member,
+one every 10 seconds. A member that reconnects cannot rely on having seen
+every PEER_JOIN, so it schedules a handover for every member its JOIN_ACK
+lists whose signing key it has not seen before. A second handover is
+harmless: the newcomer applies the first that opens and matches its
+`confirm`, shows any that does not open as refused while it is still waiting,
+and ignores the rest once it holds the epoch, unless their `confirm`
+disagrees with the one it applied.
 
 A handover's `confirm` is chosen by its sender, so a member who holds the link
 could hand a newcomer secrets that match a confirm it made up. Any other member
@@ -780,7 +796,8 @@ the other, and whichever commit arrives first wins.
 
 *Members.* A member applies a commit only for a request it saw, opened and
 still holds a record of, and only if, one at a time with every EPOCH_KEY it
-receives: the sender signed it and is one of the voters; its target, target key
+receives: the sender signed it, under the key the roster listed for it when
+the commit arrived (the sender may have left since), and is one of the voters; its target, target key
 digest and verifier are those of that request, the digest being SHA-256 of its
 `targetKey`; its header epoch is the epoch this member holds, and the root that
 request named is still this member's root; its votes cover exactly the members
@@ -803,7 +820,12 @@ uses the new `auth` key for every later JOIN, and shows the new link or
 passphrase once, with the new fingerprint and a prompt to compare it again. An
 everyday private room replaces the key the tab keeps for a refresh. The
 snapshotter writes a snapshot under the new root as soon as it can, as after a
-step. Once the overlap after the re-root has passed, every member drops a live
+step. A re-root settles the departures this member has noted (amendment J),
+since nobody who left before it was handed the new way in, with one exception:
+a departure of the commit's sender or of a member the commit carries a wrap
+for. Such a member holds the new root, and its PEER_LEAVE can arrive while the
+commit is still on its way or being checked, so its departure keeps its
+deadline and a step follows, as for any other departure. Once the overlap after the re-root has passed, every member drops a live
 DOC_UPDATE whose header epoch is below its root epoch. It tells a sync response
 apart by index, against the log length the server gave in JOIN_ACK, so a server
 that lies about its log can still pass such entries as a sync response, and it

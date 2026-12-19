@@ -133,6 +133,7 @@ function reRooted(kind: "link" | "pass", targetKey: Uint8Array | null): { r: ReR
     },
     target: targetKey ? new Uint8Array(16).fill(2) : null,
     targetKey,
+    handedTo: [new Uint8Array(16).fill(3)],
   };
   return { r, authKey, seedCopy: fingerprintSeed.slice() };
 }

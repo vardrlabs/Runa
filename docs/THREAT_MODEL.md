@@ -163,6 +163,11 @@ What that buys is narrow, so here it is exactly:
   away.
 - **It gives no backward secrecy.** A departed peer keeps everything they saw
   while they were there.
+- **A removal or link change does not excuse anyone from it.** A change of
+  link starts the key again, which cuts out everyone who had already left.
+  Someone who was handed the new link by that change and leaves straight
+  after it, even before everyone else has finished applying it, still counts
+  as a departure, and the key changes again a minute later.
 - **Everyday rooms do not rotate when someone leaves.** An everyday room
   promises that its link opens it later, and a rotated room cannot keep that
   promise: what was written after a rotation can be opened only through someone
@@ -195,7 +200,13 @@ What that buys is narrow, so here it is exactly:
 A peer who joins after a rotation still gets the whole history. A member who is
 present hands them the secrets drawn since the room began, and they derive each
 key from their own link or passphrase. Until that happens, the room shows them
-that it is waiting for a member.
+that it is waiting for a member. Every member hands them over in turn, ten
+seconds apart, until someone receives a frame the newcomer sealed under the
+room's current key, so one member cannot keep a newcomer out by sending them a
+handover that does not open: the newcomer shows that one as refused, and the
+next member's lets them in. A newcomer whose tab sends nothing at all, in a big
+room, is handed the secrets once by each member, which costs bandwidth and
+nothing else.
 
 Every rotation is signed, and it carries a confirmation value that each
 recipient recomputes from the key it derived. A peer who hands different

@@ -554,6 +554,7 @@ export class Session {
           sessionRef?.handleRemoteUpdate(envelope) ?? void sender,
         onSnapshot: (sender, covers, blob, epoch) => sessionRef?.handleSnapshot(sender, covers, blob, epoch),
         onAwareness: (sender, pt) => sessionRef?.awareness?.receive(sender, pt),
+        onOpened: (sender, epoch) => sessionRef?.coordinator?.memberReads(sender, epoch),
         onShredFrame: (ft, sender, pt) => void sessionRef?.handleShredFrame(ft, sender, pt),
         onPeerJoin: (entry) => peerJoined(entry, true),
         onPeerLeave: (peerId, reason) => peerLeft(peerId, reason),
@@ -847,6 +848,10 @@ export class Session {
     // A JOIN_ACK without root_epoch comes from a server that predates
     // amendment J: it never advances a room, so no step is sent or followed.
     await this.coordinator.joined(typeof ack.epoch === "number" ? ack.epoch : 0, ack.root_epoch !== undefined);
+    // A tab that comes back already holding the keys says hello at once: the
+    // members would otherwise each hand it the keys in turn until its next
+    // heartbeat. One still waiting for keys says it when they arrive.
+    if (!this.socket.isAwaitingKeys) void this.announcePresence();
 
     switch (effectiveTtl.kind) {
       case "none":
@@ -887,7 +892,12 @@ export class Session {
 
   /// A step or handover has given this tab the keys for `epoch`.
   keysAdopted(epoch: number): void {
+    const waited = this.socket.isAwaitingKeys;
     this.socket.adoptEpoch(epoch);
+    // A tab handed the keys says hello at once: it sent nothing while it
+    // waited, and a presence frame under the room's key is how the members
+    // still due to hand it the keys learn that they need not.
+    if (waited && !this.socket.isAwaitingKeys) void this.announcePresence();
     // A step does not end a vote, but a commit this tab sent before it names
     // an epoch the room has left, and is built again (amendment K). Called
     // from inside the task that applied the step, so it is only queued.
@@ -1005,9 +1015,9 @@ export class Session {
       quietly(() => this.events.onTemper("COLD"));
       throw e;
     }
-    // Clears the departures the re-root cut out and reports "ok", which
-    // reaches the page.
-    quietly(() => this.coordinator.reRooted(r.targetKey));
+    // Clears the departures the re-root cut out, keeps those of anyone it
+    // handed the new way in to, and reports "ok", which reaches the page.
+    quietly(() => this.coordinator.reRooted(r.targetKey, r.handedTo));
     quietly(() => this.machine.reset());
     quietly(() => this.events.onShredState("IDLE"));
     this.rerootGen += 1;

@@ -631,6 +631,23 @@ describe("epochs (amendment J)", () => {
     expect(onAwareness).toHaveBeenCalledTimes(1);
   });
 
+  it("says which epoch a presence frame opened under, and says nothing of one that did not open", async () => {
+    const onOpened = vi.fn();
+    const { socket, key, keyring } = await makeSocket({ epochOverlapMs: 60_000, events: { onOpened } });
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck());
+    await sleep(0);
+    await stepRing(keyring);
+    socket.adoptEpoch(1);
+    ws.deliver(await incoming(FT.AWARENESS, 1, keyring.current.contentKey, text("{}")));
+    ws.deliver(await incoming(FT.AWARENESS, 0, key, text("{}")));
+    // Sealed under the root key but labelled epoch 1: it does not open.
+    ws.deliver(await incoming(FT.AWARENESS, 1, key, text("{}")));
+    await sleep(20);
+    expect(onOpened.mock.calls.map((c) => c[1])).toEqual([1, 0]);
+  });
+
   it("drops a frame from an epoch it does not hold, without a warning", async () => {
     const onAwareness = vi.fn();
     const onEpochStale = vi.fn();
