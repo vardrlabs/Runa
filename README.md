@@ -663,7 +663,7 @@ at startup:
 resource ceiling: retained ciphertext will not exceed max_total_log_mib across
 all rooms, and clients cannot make the process hold more than worst_case_mib
 max_rooms=512 max_log_mib_per_room=32 max_total_log_mib=512 ...
-max_connections=1024 max_queue_kib_per_conn=4096 worst_case_mib=7965
+max_connections=1024 max_queue_kib_per_conn=4096 worst_case_mib=7975
 ```
 
 That last figure is the closed form below, worked out for the values the
@@ -733,6 +733,7 @@ peak ≈ 25 MB baseline
      + 1.4 × RUNA_MAX_TOTAL_LOG_MB      (entry overhead and allocator slack)
      + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB + 3 × RUNA_MAX_FRAME)
      + ~32 MB rate-limiter tables, fully saturated
+     + 160 B × max(64 × RUNA_MAX_ROOMS, 65,536)   (records of ended rooms)
 ```
 
 The 1.4 factor is because the budget counts frame bytes; each log entry also
@@ -751,7 +752,11 @@ server is writing to it within three minutes is dropped without a close
 frame, so nobody can sit on those bytes indefinitely (the page sends a presence update every 10 seconds and
 pings every 15). A log replay for a member who has just
 joined reads the log as the queue drains, so it holds nothing beyond the
-queue.
+queue. The last term is the record the server keeps of every room it ends,
+for fifteen minutes, so a restart ticket cannot bring the room back. Live
+rooms and records together are capped at 64 for each room `RUNA_MAX_ROOMS`
+allows, and never fewer than 65,536, and a new room is refused at the cap
+rather than a record forgotten early: about 10 MB at the defaults.
 
 > On Linux the server calls `mlockall(MCL_CURRENT | MCL_FUTURE)` so key
 > material cannot reach swap. It needs a raised `RLIMIT_MEMLOCK` (or

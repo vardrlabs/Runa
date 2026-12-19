@@ -1920,6 +1920,19 @@ pub enum RestoreError {
 /// 128-bit and random, so refusing a reissued one is not what it is for.
 pub const TOMBSTONE_LIFETIME: Duration = Duration::from_secs(15 * 60);
 
+/// A hard cap on live rooms and tombstones together, for a registry of
+/// `max_rooms` live rooms. Reaching it refuses new rooms rather than dropping
+/// a tombstone early, which would let a held ticket undo a shred. Counted in
+/// the memory ceiling (`Config::worst_case_bytes`) at `TOMBSTONE_BYTES` each.
+pub fn tombstone_cap(max_rooms: usize) -> usize {
+    max_rooms.saturating_mul(64).max(65_536)
+}
+
+/// The most one tombstone costs, with its queue entry and the slack of both
+/// tables. Measured at about 113 bytes for 65,536 tombstones; a table that
+/// has just doubled holds up to about 146.
+pub const TOMBSTONE_BYTES: u64 = 160;
+
 /// A room this process ended, kept so no ticket brings it back while one
 /// could still be presented.
 struct Tombstone {
@@ -1971,11 +1984,7 @@ impl RoomRegistry {
             retired_order: Mutex::new(std::collections::VecDeque::new()),
             log_budget: std::sync::Arc::new(LogBudget::with_room_floor(total_log_bytes, max_rooms)),
             max_rooms: max_rooms.max(1),
-            // A hard cap on live rooms and tombstones together. Reaching it
-            // refuses new rooms rather than dropping a tombstone early, which
-            // would let a held ticket undo a shred. A tombstone is well under
-            // a hundred bytes, so the default cap costs a few megabytes.
-            max_retired: max_rooms.saturating_mul(64).max(65_536),
+            max_retired: tombstone_cap(max_rooms),
         }
     }
 

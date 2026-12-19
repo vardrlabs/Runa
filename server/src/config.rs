@@ -279,15 +279,22 @@ impl Config {
     /// outbound: the websocket layer copies every frame it writes into a
     /// buffer it drains but never shrinks, so a connection that has once been
     /// sent a full frame keeps that much for the rest of its life, and the
-    /// queue stops counting a frame once it is written. A sync replay holds
-    /// nothing outside the queue while it waits, and retained history is the
-    /// log budget, plus the 56-byte record and allocation of every entry.
+    /// queue stops counting a frame once it is written. A frame the room's
+    /// inbound budget holds back is a whole message the websocket layer has
+    /// handed over, and while it is held the socket is not read, so it takes
+    /// the place of the message being assembled. A sync replay holds nothing
+    /// outside the queue while it waits, and retained history is the log
+    /// budget, plus the 56-byte record and allocation of every entry. The
+    /// registry also remembers every room it ended for fifteen minutes, up to
+    /// `tombstone_cap` of them with the live rooms.
     pub fn worst_case_bytes(&self) -> u64 {
         const MIB: u64 = 1024 * 1024;
         let per_conn = self.max_queued_bytes_per_conn as u64 + 3 * self.transport_message_cap() as u64;
+        let tombstones = crate::runar::room::tombstone_cap(self.max_rooms) as u64 * crate::runar::room::TOMBSTONE_BYTES;
         (BASELINE_MIB + LIMITER_TABLES_MIB) * MIB
             + self.max_total_log_bytes / 10 * 14
             + self.max_connections as u64 * per_conn
+            + tombstones
     }
 }
 
@@ -359,6 +366,7 @@ mod tests {
         };
         let mut c = super::Config {
             max_total_log_bytes: get("RUNA_MAX_TOTAL_LOG_MB") * 1024 * 1024,
+            max_rooms: get("RUNA_MAX_ROOMS") as usize,
             max_connections: get("RUNA_MAX_CONNECTIONS") as usize,
             max_queued_bytes_per_conn: get("RUNA_MAX_QUEUE_KB") as usize * 1024,
             ..super::Config::default()

@@ -27,6 +27,7 @@ SKIP_WEB_BUILD=${RUNA_SKIP_WEB_BUILD:-0}
 # Sizing. The cgroup cap and the RUNA_* ceilings must move together, or the
 # kernel kills the process and every live document dies with it:
 #   peak ~= 25 MB + 1.4 x LOG_MB + CONNECTIONS x (QUEUE_KB + 3 x 1 MiB frame) + ~32 MB
+#           + 160 B x max(64 x ROOMS, 65536) records of ended rooms (~10 MB)
 # The queue is never less than two frames (2048 KB), whatever QUEUE_KB says.
 # Defaults suit a host with ~4 GB to spare. Override for a bigger one.
 MEM_MAX=${RUNA_MEM_MAX:-2G}
@@ -281,16 +282,20 @@ $SSH "MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
       { v = $2; gsub(/["\047]/, "", v) }
       /^RUNA_MAX_TOTAL_LOG_MB=/ { log_mb = v }
       /^RUNA_MAX_CONNECTIONS=/  { conns = v }
+      /^RUNA_MAX_ROOMS=/        { rooms = v }
       /^RUNA_MAX_QUEUE_KB=/     { queue = v }
       /^RUNA_MAX_FRAME=/        { frame = v }
       END {
         if (log_mb == "") log_mb = 512
         if (conns == "")  conns = 1024
+        if (rooms == "")  rooms = 512
         if (queue == "")  queue = 4096
         if (frame == "")  frame = 1048576
         fk = frame / 1024
         if (queue < 2 * fk) queue = 2 * fk
-        worst = 57 + 1.4 * log_mb + conns * (queue + 3 * (fk + 8)) / 1024
+        tombs = 64 * rooms
+        if (tombs < 65536) tombs = 65536
+        worst = 57 + 1.4 * log_mb + conns * (queue + 3 * (fk + 8)) / 1024 + tombs * 160 / 1048576
         n = substr(high, 1, length(high) - 1) + 0
         if (substr(high, length(high)) == "G") n *= 1024
         printf "  kept values allow about %d MiB at worst; MemoryHigh is %s\n", worst, high

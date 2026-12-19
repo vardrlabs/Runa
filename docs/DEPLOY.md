@@ -111,6 +111,7 @@ peak ≈ 25 MB baseline
      + 1.4 × RUNA_MAX_TOTAL_LOG_MB      (entry records + allocator slack)
      + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB + 3 × RUNA_MAX_FRAME)
      + ~32 MB rate-limiter tables, fully saturated
+     + 160 B × max(64 × RUNA_MAX_ROOMS, 65,536)   (records of ended rooms)
 ```
 
 Two things in the connection term are easy to miss. The queue is never less
@@ -129,8 +130,14 @@ is writing to it within three minutes is dropped without a close frame, so
 nobody holds those bytes
 for long without using the connection. While it is open, they count.
 
+The last term is the record the server keeps of every room it ends, for
+fifteen minutes, so a restart ticket cannot bring the room back. Live rooms
+and records together are capped at 64 for each room `RUNA_MAX_ROOMS` allows,
+and never fewer than 65,536; at the cap a new room is refused rather than a
+record forgotten early. At the shipped values that is about 10 MB.
+
 The shipped values, 400 MB of history and 200 concurrent connections, work
-out to about 1621 MB, under `MemoryHigh=1700M` and the `MemoryMax=2G` cap,
+out to about 1631 MB, under `MemoryHigh=1700M` and the `MemoryMax=2G` cap,
 with a little room for what the formula does not model.
 The server prints its own figure for whatever it was given at boot, as
 `worst_case_mib` in its resource ceiling line; check it against `MemoryHigh`

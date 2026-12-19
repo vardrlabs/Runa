@@ -22,6 +22,7 @@ SSH_KEY=${RUNA_SSH_KEY:-$HOME/.ssh/id_ed25519}
 
 # Sizing. Container memory and the RUNA_* ceilings must move together:
 #   peak ~= 25 MB + 1.4 x LOG_MB + CONNECTIONS x (QUEUE_KB + 3 x 1 MiB frame) + ~32 MB
+#           + 160 B x max(64 x ROOMS, 65536) records of ended rooms (~10 MB)
 # The queue is never less than two frames (2048 KB), whatever QUEUE_KB says.
 MEM=${RUNA_MEM:-2g}
 LOG_MB=${RUNA_LOG_MB:-400}
