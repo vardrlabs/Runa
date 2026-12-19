@@ -229,7 +229,30 @@ fn vote_budget() -> RateLimiter<()> {
 struct ConnLimits {
     frames: RateLimiter<()>,
     bytes: RateLimiter<()>,
+    frames_per_sec: f64,
+    bytes_per_sec: f64,
+    held: HoldCredit,
 }
+
+/// What the time a connection's reader spent held by the room's budget
+/// earns it (flood review F3). While a frame is held nothing behind it in
+/// the socket is read, so a page that kept typing at its usual pace arrives
+/// as one burst once the hold ends, and the frame limit used to close it
+/// with 4002 for a rate it never sent at. Each hold credits the limits with
+/// what they would have refilled while it lasted, up to `HOLD_CREDIT_MAX`
+/// of it, to be spent before the limits are, and only for as long as the
+/// hold lasted (a second at least): it pays for the backlog the hold built,
+/// not for a later burst. Frames that reach anyone else are still paced by
+/// the room's budget either way.
+#[derive(Default)]
+struct HoldCredit {
+    frames: f64,
+    bytes: f64,
+    until: Option<std::time::Instant>,
+}
+
+/// The most of a hold that earns credit.
+const HOLD_CREDIT_MAX: Duration = Duration::from_secs(10);
 
 impl ConnLimits {
     fn new(cfg: &crate::config::Config) -> Self {
@@ -240,11 +263,34 @@ impl ConnLimits {
                 Duration::from_secs(2),
                 1,
             ),
+            frames_per_sec: f64::from(cfg.frames_per_conn_per_sec),
+            bytes_per_sec: cfg.bytes_per_conn_per_sec as f64,
+            held: HoldCredit::default(),
         }
     }
 
-    fn allow(&self, len: usize) -> bool {
+    fn allow(&mut self, len: usize, now: std::time::Instant) -> bool {
+        if let Some(until) = self.held.until {
+            if now > until {
+                self.held = HoldCredit::default();
+            } else if self.held.frames >= 1.0 && self.held.bytes >= len as f64 {
+                self.held.frames -= 1.0;
+                self.held.bytes -= len as f64;
+                return true;
+            }
+        }
         self.frames.check(&()) && self.bytes.check_n(&(), len.max(1) as u32)
+    }
+
+    /// The reader was held for `held`, ending `now`.
+    fn credit_hold(&mut self, held: Duration, now: std::time::Instant) {
+        let held = held.min(HOLD_CREDIT_MAX);
+        let max = HOLD_CREDIT_MAX.as_secs_f64();
+        let h = held.as_secs_f64();
+        self.held.frames = (self.held.frames + h * self.frames_per_sec).min(max * self.frames_per_sec);
+        self.held.bytes = (self.held.bytes + h * self.bytes_per_sec).min(max * self.bytes_per_sec);
+        let until = now + held.max(Duration::from_secs(1));
+        self.held.until = Some(self.held.until.map_or(until, |u| u.max(until)));
     }
 }
 
@@ -275,6 +321,7 @@ fn budget_cost(data: &[u8]) -> usize {
 /// A frame this connection sent that the room's budget has not taken yet.
 struct Held {
     data: Bytes,
+    since: tokio::time::Instant,
     /// When to ask the budget again.
     retry: tokio::time::Instant,
 }
@@ -614,7 +661,7 @@ async fn run_connection(
         room.mark_state(RoomState::Active);
     }
 
-    let limits = ConnLimits::new(&cfg);
+    let mut limits = ConnLimits::new(&cfg);
     // A frame this connection sent that the room's budget cannot take yet.
     // While one is held this connection's socket is not read, so its own TCP
     // window pushes back on the sender and frames keep their order; what is
@@ -664,12 +711,12 @@ async fn run_connection(
                             conn_ok = Err(WireCode::FrameTooLarge);
                             break;
                         }
-                        if !limits.allow(data.len()) {
+                        if !limits.allow(data.len(), std::time::Instant::now()) {
                             conn_ok = Err(WireCode::RateLimited);
                             break;
                         }
                         let now = tokio::time::Instant::now();
-                        held = Some(Held { data, retry: now });
+                        held = Some(Held { data, since: now, retry: now });
                     }
                     Some(Ok(Message::Text(_))) => {
                         conn_ok = Err(WireCode::ProtocolError);
@@ -772,7 +819,12 @@ async fn run_connection(
                 continue;
             }
         }
-        let Held { data, .. } = h;
+        let Held { data, since, .. } = h;
+        // What queued up behind the hold in the socket may now arrive at
+        // once; the per-connection limits are credited for the time it lasted.
+        if now - since >= Duration::from_millis(10) {
+            limits.credit_hold(now - since, std::time::Instant::now());
+        }
         // Closed while the frame waited: it is dropped like any other frame
         // sent after the last error was queued.
         if final_error.get().is_some() {

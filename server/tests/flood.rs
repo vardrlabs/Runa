@@ -135,6 +135,35 @@ async fn connect_from(server: &str, room: &str, address: &str) -> Ws {
     tokio_tungstenite::connect_async(req).await.unwrap().0
 }
 
+/// A joined connection that sends `make()` as fast as its socket takes it
+/// until the returned task is aborted. Its socket is closed with a reset
+/// then, so whatever it had sent and the server had not read yet is thrown
+/// away and the flood stops at once.
+async fn abortive_flooder(server: &str, k: &Keys, key: u8, make: impl Fn() -> Message + Send + 'static) -> tokio::task::JoinHandle<()> {
+    let addr: SocketAddr = server.trim_start_matches("http://").parse().unwrap();
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    let stream = sock.connect(addr).await.unwrap();
+    stream.set_zero_linger().unwrap();
+    let url = format!("ws://{addr}/socket/{}", k.room);
+    let ws = tokio_tungstenite::client_async(url.into_client_request().unwrap(), tokio_tungstenite::MaybeTlsStream::Plain(stream))
+        .await
+        .unwrap()
+        .0;
+    let (ws, _) = join_on(ws, k, &[key; 32], json!({})).await;
+    let (mut tx, mut rx) = ws.split();
+    tokio::spawn(async move {
+        let drain = async move { while let Some(Ok(_)) = rx.next().await {} };
+        let send = async move {
+            loop {
+                if tx.send(make()).await.is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::join!(drain, send);
+    })
+}
+
 /// A connection whose own receive buffer is small, so what the server cannot
 /// write to it waits in the server's queue for it rather than in the kernel.
 /// It stands for a member on a slow downlink.
@@ -770,4 +799,49 @@ async fn join_churn_cannot_push_out_a_member_who_keeps_up_with_the_room() {
     eprintln!("{} joins in 6 s; V in the room: {in_room}", churned.load(Ordering::SeqCst));
     assert!(in_room, "the churn pushed V out of the room");
     assert!(!v_seen.closed.load(Ordering::SeqCst), "V was closed");
+}
+
+/// Flood review F3. While a frame is held, nothing behind it in the socket
+/// is read; a page that kept typing at an ordinary pace then arrived as one
+/// burst once the hold ended, and the per-connection frame limit closed it
+/// with 4002. The limit is now credited with the time the reader was held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frames_queued_behind_a_hold_do_not_trip_the_frame_limit() {
+    let cfg = runa_server::config::Config {
+        max_frame_bytes: 512 * KIB,
+        bytes_per_conn_per_sec: 512 * KIB as u64,
+        room_bytes_per_sec: 512 * KIB as u64,
+        ..config()
+    };
+    let (server, _) = spawn(cfg).await;
+    let k = create_room(&server).await;
+    let (v, _) = joined(&server, &k, &[1; 32], json!({ "acks": true })).await;
+    let (mut v_tx, v_seen) = watch(v);
+    let mut floods = Vec::new();
+    for i in 0..7 {
+        let room = k.room.clone();
+        floods.push(abortive_flooder(&server, &k, 10 + i, move || sized(&room, FT_AWARENESS, 4 * KIB, 0x41)).await);
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // Two large frames: the second waits several seconds for V's share.
+    // Behind them, 320 presence frames at 40 a second, under half the
+    // connection's limit.
+    v_tx.send(sized(&k.room, FT_DOC_UPDATE, 500 * KIB, 0x55)).await.unwrap();
+    v_tx.send(sized(&k.room, FT_DOC_UPDATE, 500 * KIB, 0x56)).await.unwrap();
+    for _ in 0..320 {
+        v_tx.send(sized(&k.room, FT_AWARENESS, 100, 0x57)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // The flood stops at once: the second frame passes as soon as the budget
+    // has refilled for it, and everything V sent behind it arrives together.
+    for h in floods {
+        h.abort();
+    }
+    until("V's acks", 30, || v_seen.all(FT_DOC_ACK).len() == 2 || v_seen.close().is_some()).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let acks = v_seen.all(FT_DOC_ACK);
+    eprintln!("V's acks after {:?}; V closed: {:?}", acks.iter().map(|a| a.0 - acks[0].0).collect::<Vec<_>>(), v_seen.close().map(|c| c.1));
+    assert!(v_seen.close().is_none(), "V was closed: {:?}", v_seen.close().map(|c| c.1));
+    assert_eq!(acks.len(), 2, "V's frames were never taken");
 }
