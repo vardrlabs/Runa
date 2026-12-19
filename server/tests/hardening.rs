@@ -626,3 +626,85 @@ async fn csp_lets_webassembly_compile_and_still_forbids_eval() {
     assert!(!sources.contains(&"'unsafe-inline'"), "inline script must stay forbidden: {script_src}");
     assert_eq!(sources.first(), Some(&"'self'"), "scripts only from this origin: {script_src}");
 }
+
+/// A document nested through serde_json's `RawValue` marker, as in
+/// RUSTSEC-2026-0650: read into a `serde_json::Value` it recurses until the
+/// stack runs out, and with `panic = "abort"` that ends the whole process.
+fn nested_payload(layers: usize) -> String {
+    let mut nested = "1".to_string();
+    for _ in 0..layers {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    nested
+}
+
+fn raw_frame(room_hex: &str, ft: u8, body: &[u8]) -> Message {
+    let mut f: Vec<u8> = vec![0x52, 0x55, 0x01, ft];
+    f.extend_from_slice(&hex::decode(room_hex).unwrap());
+    f.extend_from_slice(&[0u8; 4]);
+    f.extend_from_slice(&[1, 2, 3, 4]);
+    f.extend_from_slice(&[0u8; 4]);
+    f.extend_from_slice(body);
+    Message::Binary(f.into())
+}
+
+/// One frame of crafted JSON, well inside the frame limit, must not stop the
+/// server. Each JSON body a joined client sends is read here, and the room
+/// and the server still answer afterwards.
+#[tokio::test]
+async fn crafted_json_in_a_frame_does_not_stop_the_server() {
+    let server = spawn(cfg()).await;
+    let k = create(&server).await;
+    let mut ws = join(&server, &k).await;
+    let body = nested_payload(120);
+    assert!(body.len() + 32 < 1024 * 1024, "the payload fits in one frame");
+    for ft in [0x04u8, 0x22, 0x14] {
+        ws.send(raw_frame(&k.hex, ft, body.as_bytes())).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let version = reqwest::get(format!("{server}/version")).await.expect("the server still answers");
+    assert_eq!(version.status(), 200);
+    let _other = join(&server, &k).await;
+}
+
+/// A request body larger than any honest client sends is refused, not read.
+#[tokio::test]
+async fn an_oversized_request_body_is_refused() {
+    let server = spawn(cfg()).await;
+    let big = "x".repeat(runa_server::bifrost::router::MAX_API_BODY + 1);
+    let resp = reqwest::Client::new()
+        .post(format!("{server}/api/names/resolve"))
+        .header("content-type", "application/json")
+        .body(format!(r#"{{"name":"{big}"}}"#))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 413);
+}
+
+/// A client that sends part of a body and stops cannot hold the request, and
+/// the memory reserved for its body, past the deadline.
+#[tokio::test]
+async fn a_body_that_stops_arriving_is_cut_off_at_the_deadline() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut c = cfg();
+    c.http_request_timeout = Duration::from_millis(300);
+    let server = spawn(c).await;
+    let addr = server.trim_start_matches("http://").to_string();
+    let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    s.write_all(
+        b"POST /api/names/resolve HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"name\":",
+    )
+    .await
+    .unwrap();
+    let mut buf = vec![0u8; 1024];
+    let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
+        .await
+        .expect("the server answered before the test gave up")
+        .unwrap();
+    let head = String::from_utf8_lossy(&buf[..n]);
+    assert!(head.starts_with("HTTP/1.1 408"), "got {head:?}");
+}

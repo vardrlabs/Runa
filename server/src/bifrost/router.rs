@@ -8,12 +8,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use tower_http::services::ServeDir;
+use tower_http::timeout::TimeoutLayer;
 
 use crate::bifrost;
 use crate::bifrost::http::{
     create_named, create_unlisted, meta_unlisted, names_resolve, restore_room, version,
 };
 use crate::AppState;
+
+/// The largest request body: a 64 KiB restart ticket and its JSON around it.
+pub const MAX_API_BODY: usize = 80 * 1024;
 
 pub async fn ws_route(
     ws: WebSocketUpgrade,
@@ -211,20 +215,29 @@ pub fn build_router(state: AppState) -> Router {
     let static_service =
         ServeDir::new(&dist).fallback(get(spa_shell).with_state(index_state.clone()));
 
-    Router::new()
-        .route("/", get(index_page).with_state(index_state.clone()))
-        .route("/r/{room_id}", get(index_page).with_state(index_state.clone()))
-        .route("/n/{name}", get(index_page).with_state(index_state))
-        .route("/socket/{room_id}", get(ws_route))
+    // Every `/api` request, reading its body included, has a deadline, and
+    // no body may be larger than the largest one honest clients send: a
+    // restart ticket of at most 64 KiB inside its JSON. Before this, a client
+    // could hold a 1 MiB body one byte short of complete on any number of
+    // connections, and the server kept the memory for each.
+    let api = Router::new()
         .route("/api/meta/id/{room_id}", get(meta_unlisted))
         .route("/api/names/resolve", post(names_resolve))
         .route("/api/rooms/unlisted", post(create_unlisted))
         .route("/api/rooms/named", post(create_named))
         .route("/api/rooms/restore", post(restore_room))
+        .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, state.cfg.http_request_timeout));
+
+    Router::new()
+        .route("/", get(index_page).with_state(index_state.clone()))
+        .route("/r/{room_id}", get(index_page).with_state(index_state.clone()))
+        .route("/n/{name}", get(index_page).with_state(index_state))
+        .route("/socket/{room_id}", get(ws_route))
+        .merge(api)
         .route("/version", get(version))
         .fallback_service(static_service)
         .layer(middleware::from_fn(same_site_only))
         .layer(middleware::from_fn(security_headers))
-        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_API_BODY))
         .with_state(state)
 }

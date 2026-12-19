@@ -54,6 +54,29 @@ async fn floor_delay(floor: Duration) {
     tokio::time::sleep(floor).await;
 }
 
+/// The small JSON bodies a joined client sends. Each is read into its own
+/// type, never into a `serde_json::Value`: building a `Value` from what a
+/// client sends is the shape that a crafted document can use to exhaust the
+/// stack (RUSTSEC-2026-0650), and a field of the wrong type here is read as
+/// absent, as it was before.
+#[derive(Deserialize)]
+struct SyncReqBody {
+    #[serde(default)]
+    from_index: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct TtlExtendBody {
+    #[serde(default)]
+    add_secs: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct PurgeAckBody {
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
 #[derive(Deserialize, Default)]
 struct JoinBody {
     #[serde(default)]
@@ -696,9 +719,9 @@ async fn process_frame(
         }
 
         FT_DOC_SYNC_REQ => {
-            let from_index: u64 = serde_json::from_slice::<serde_json::Value>(&data[HEADER_LEN..])
+            let from_index: u64 = serde_json::from_slice::<SyncReqBody>(&data[HEADER_LEN..])
                 .ok()
-                .and_then(|v| v.get("from_index").and_then(|x| x.as_u64()))
+                .and_then(|b| b.from_index)
                 .unwrap_or(0);
             let chunk = {
                 let log = room.log.read().unwrap();
@@ -742,9 +765,9 @@ async fn process_frame(
         }
 
         FT_TTL_EXTEND => {
-            let add_secs = serde_json::from_slice::<serde_json::Value>(&data[HEADER_LEN..])
+            let add_secs = serde_json::from_slice::<TtlExtendBody>(&data[HEADER_LEN..])
                 .ok()
-                .and_then(|v| v.get("add_secs").and_then(|x| x.as_u64()));
+                .and_then(|b| b.add_secs);
             if let Some(add) = add_secs {
                 if !(1..=720 * 3600).contains(&add) {
                     return Err(None);
@@ -783,9 +806,9 @@ async fn process_frame(
         }
 
         FT_PURGE_ACK => {
-            let request_id = serde_json::from_slice::<serde_json::Value>(&data[HEADER_LEN..])
+            let request_id = serde_json::from_slice::<PurgeAckBody>(&data[HEADER_LEN..])
                 .ok()
-                .and_then(|v| v.get("request_id").and_then(|x| x.as_str()).map(str::to_string));
+                .and_then(|b| b.request_id);
             if let Some(request_id) = request_id {
                 if request_id.len() > crate::runar::room::MAX_PURGE_REQUEST_ID_LEN {
                     return Err(None);
