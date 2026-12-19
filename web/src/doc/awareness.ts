@@ -126,6 +126,22 @@ export class AwarenessHub {
   }
 }
 
+/// Pad a presence frame to exactly `minBytes`, or to the next multiple of
+/// `bucket` when it is already longer, for Steady mode. The padding is a
+/// string field `p` inside the JSON, because every release reads presence by
+/// parsing the JSON and picking out `k`, `l`, `c` and `d`: a field it does not
+/// know is ignored, where bytes after the closing brace would make the parse
+/// fail and the frame be dropped.
+export function padPresence(plaintext: Uint8Array, minBytes: number, bucket = 256): Uint8Array {
+  const j = JSON.parse(new TextDecoder().decode(plaintext)) as Record<string, unknown>;
+  j.p = "";
+  const base = new TextEncoder().encode(JSON.stringify(j)).length;
+  const target = base <= minBytes ? minBytes : Math.ceil(base / bucket) * bucket;
+  // The padding is ASCII, one byte per character.
+  j.p = " ".repeat(target - base);
+  return new TextEncoder().encode(JSON.stringify(j));
+}
+
 function toKey(senderId: Uint8Array): string {
   let s = "";
   for (const b of senderId) s += String.fromCharCode(b);

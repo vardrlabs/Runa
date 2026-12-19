@@ -5,6 +5,7 @@ import { FT } from "./transport/frame";
 import { RunaDoc, wrapWithLengthAndPad, mergeWrapped } from "./doc/ydoc";
 import { bindMonaco, type Binding } from "./doc/binding";
 import { AwarenessHub, handleFromPubkey } from "./doc/awareness";
+import { STEADY_INTERVAL_MS, STEADY_MIN_BYTES, SteadySlots } from "./doc/steady";
 import { generateIdentity, signPayload, type Identity } from "./crypto/identity";
 import { generateKx, kxStatement } from "./crypto/kx";
 import { EpochCoordinator, type KeyStatus } from "./epoch/coordinator";
@@ -413,7 +414,7 @@ export class Session {
   wipeContext: WipeContext = {};
   private snapshotTimer: ReturnType<typeof setInterval> | null = null;
   private cursorTimerRef: (() => void) | null = null;
-  private steadyTimer: ReturnType<typeof setInterval> | null = null;
+  private steady: SteadySlots | null = null;
   private ownHash = "";
   /// The log this client last joined, from JOIN_ACK.
   private logId: string | null = null;
@@ -1340,20 +1341,39 @@ export class Session {
     });
   }
 
-  setSteadyTraffic(on: boolean, intervalMs = 400): void {
-    if (this.steadyTimer) {
-      clearInterval(this.steadyTimer);
-      this.steadyTimer = null;
+  /// Steady mode (audit C1). Through 0.5.4 this only added a padded cover
+  /// frame every 400 ms, while edits still went out on the 80 ms coalescing
+  /// timer and every cursor move sent an unpadded presence frame, so typing
+  /// rhythm stayed readable between the cover frames. Now edits are held for
+  /// the tick, presence waits for a tick with no edit, and each tick sends
+  /// exactly one frame padded to the same size. Turning it off sends what
+  /// was held at once and goes back to the coalescing timer.
+  setSteadyTraffic(on: boolean, intervalMs = STEADY_INTERVAL_MS): void {
+    const waiting = this.steady?.stop() ?? null;
+    this.steady = null;
+    if (!on || this.destroyed) {
+      this.doc.release();
+      if (waiting && !this.destroyed) void this.socket.sendAwareness(waiting).catch(() => {});
+      return;
     }
-    if (!on) return;
-    this.steadyTimer = setInterval(() => {
-      // Cover traffic goes out as AWARENESS, not DOC_UPDATE. The server
-      // appends every DOC_UPDATE to the room log and cannot tell padded cover
-      // frames from padded real edits (that is the point of the padding), so
-      // sending it as an update quietly ate the room's log budget until real
-      // edits started being refused. AWARENESS is relayed and never stored.
-      void this.socket.sendAwareness(wrapWithLengthAndPad(new Uint8Array(0)));
-    }, intervalMs);
+    this.doc.hold(STEADY_MIN_BYTES);
+    this.steady = new SteadySlots({
+      editWaiting: () => this.doc.hasPending,
+      sendEdit: () => this.doc.flush(),
+      sendAwareness: (pt) => this.socket.sendAwareness(pt),
+    });
+    if (waiting) this.steady.offerPresence(waiting);
+    this.steady.start(intervalMs);
+  }
+
+  /// Every presence frame this tab sends comes through here: at once, or
+  /// with Steady on, at the next tick that has no edit to carry.
+  sendPresence(plaintext: Uint8Array): Promise<void> {
+    if (this.steady) {
+      this.steady.offerPresence(plaintext);
+      return Promise.resolve();
+    }
+    return this.socket.sendAwareness(plaintext);
   }
 
   /// When each roster entry was first seen by this client. Presence is
@@ -1531,7 +1551,7 @@ export class Session {
       void this.refreshOwnHash();
     });
     this.awareness = await AwarenessHub.create(
-      (pt) => this.socket.sendAwareness(pt),
+      (pt) => this.sendPresence(pt),
       this.identity.publicKeyRaw,
     );
     // Announce on arrival rather than waiting for the first heartbeat.
@@ -1728,7 +1748,8 @@ export class Session {
     this.destroyed = true;
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     if (this.snapshotTimer) clearInterval(this.snapshotTimer);
-    if (this.steadyTimer) clearInterval(this.steadyTimer);
+    this.steady?.stop();
+    this.steady = null;
     if (this.epochTimer) clearInterval(this.epochTimer);
     this.cancelSnapshotSoon();
     this.coordinator?.wipe();

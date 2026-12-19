@@ -316,3 +316,49 @@ describe("deltaToEdits handles multi-line deltas (review #20)", () => {
     doc.destroy();
   });
 });
+
+describe("RunaDoc held for Steady mode (audit C1)", () => {
+  it("pads to a minimum when asked, and to the bucket alone otherwise", () => {
+    expect(wrapWithLengthAndPad(new Uint8Array(10)).length).toBe(256);
+    expect(wrapWithLengthAndPad(new Uint8Array(10), 256, 512).length).toBe(512);
+    expect(wrapWithLengthAndPad(new Uint8Array(600), 256, 512).length).toBe(768);
+    const w = wrapWithLengthAndPad(new Uint8Array([1, 2, 3]), 256, 512);
+    expect([...unwrapLengthPrefix(w)]).toEqual([1, 2, 3]);
+  });
+
+  it("holds edits while held, with no timer and no size flush, and merges them into one padded update", async () => {
+    const { transport, sent } = makeTransport();
+    const doc = new RunaDoc({ transport, coalescingMs: 5, maxBufferBytes: 64 });
+    doc.hold(512);
+    for (let i = 0; i < 40; i++) doc.ydoc.transact(() => doc.text.insert(doc.text.length, "x"), "local");
+    await sleep(30);
+    expect(sent).toHaveLength(0);
+    expect(doc.hasPending).toBe(true);
+    await doc.flush();
+    expect(doc.hasPending).toBe(false);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].length).toBe(512);
+    const peer = new Y.Doc();
+    Y.applyUpdate(peer, unwrapLengthPrefix(sent[0]));
+    expect(peer.getText("content").toString()).toBe("x".repeat(40));
+    doc.destroy();
+  });
+
+  it("sends what it held at once on release, and coalesces as before afterwards", async () => {
+    const { transport, sent } = makeTransport();
+    const doc = new RunaDoc({ transport, coalescingMs: 5 });
+    doc.ydoc.transact(() => doc.text.insert(0, "a"), "local");
+    doc.hold(512); // inside the coalescing window: the edit stays buffered
+    await sleep(20);
+    expect(sent).toHaveLength(0);
+    doc.release();
+    await sleep(0);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].length).toBe(256);
+    doc.ydoc.transact(() => doc.text.insert(1, "b"), "local");
+    expect(sent).toHaveLength(1);
+    await sleep(20);
+    expect(sent).toHaveLength(2);
+    doc.destroy();
+  });
+});

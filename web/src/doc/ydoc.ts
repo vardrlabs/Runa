@@ -17,12 +17,15 @@ export interface RunaDocOptions {
 }
 
 /// Wire privacy wrapper: u32 BE plaintext length, then the update,
-/// then zero padding up to the next 256-byte bucket. Length-prefixing keeps
-/// padding unambiguous (a CRDT update may legitimately end in 0x00).
-export function wrapWithLengthAndPad(data: Uint8Array, bucket = 256): Uint8Array {
+/// then zero padding up to the next 256-byte bucket, and to at least
+/// `minBytes` when that is larger (Steady mode). Length-prefixing keeps
+/// padding unambiguous (a CRDT update may legitimately end in 0x00), and a
+/// receiver reads only as far as the prefix says, so extra padding is
+/// readable by every release.
+export function wrapWithLengthAndPad(data: Uint8Array, bucket = 256, minBytes = 0): Uint8Array {
   const rem = (data.length + 4) % bucket;
   const padLen = rem === 0 ? 0 : bucket - rem;
-  const out = new Uint8Array(4 + data.length + padLen);
+  const out = new Uint8Array(Math.max(minBytes, 4 + data.length + padLen));
   new DataView(out.buffer).setUint32(0, data.length, false);
   out.set(data, 4);
   return out;
@@ -62,6 +65,10 @@ export class RunaDoc {
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSnapshotAt = Date.now();
   private destroyed = false;
+  /// Steady mode: edits wait for the next tick instead of the coalescing
+  /// timer, and go out padded to at least `minPad` bytes.
+  private held = false;
+  private minPad = 0;
 
   constructor(private opts: RunaDocOptions) {
     this.text = this.ydoc.getText("content");
@@ -86,6 +93,9 @@ export class RunaDoc {
     this.buffer.push(update);
     this.bufferedBytes += update.length;
     this.updateCount += 1;
+    // Held edits leave only when the Steady tick calls flush(), however large
+    // they grow: a size-triggered flush would put a frame between ticks.
+    if (this.held) return;
     if (this.bufferedBytes >= (this.opts.maxBufferBytes ?? 16 * 1024)) {
       void this.flush();
       return;
@@ -98,6 +108,29 @@ export class RunaDoc {
     }
   }
 
+  /// Hold edits for Steady mode. Anything already buffered stays buffered
+  /// and goes out at the next tick.
+  hold(minBytes: number): void {
+    this.held = true;
+    this.minPad = minBytes;
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+  }
+
+  /// Back to the coalescing timer. What was held goes out now.
+  release(): void {
+    this.held = false;
+    this.minPad = 0;
+    if (this.buffer.length) void this.flush();
+  }
+
+  /// Whether an edit is waiting to be handed to the transport.
+  get hasPending(): boolean {
+    return !this.destroyed && this.buffer.length > 0;
+  }
+
   async flush(): Promise<void> {
     if (this.destroyed || !this.buffer.length) return;
     const pending = this.buffer;
@@ -108,7 +141,7 @@ export class RunaDoc {
       this.flushTimer = null;
     }
     const merged = pending.length === 1 ? pending[0] : Y.mergeUpdates(pending);
-    await this.opts.transport.sendUpdate(wrapWithLengthAndPad(merged));
+    await this.opts.transport.sendUpdate(wrapWithLengthAndPad(merged, 256, this.minPad));
   }
 
   applyRemote(wrapped: Uint8Array): void {

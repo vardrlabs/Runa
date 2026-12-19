@@ -518,3 +518,62 @@ describe("Session.create wiring: forgetting the keys from before a re-root (amen
     expect(keyring.has(0)).toBe(false);
   });
 });
+
+describe("Session.setSteadyTraffic (audit C1)", () => {
+  async function steadyRig() {
+    const { session, socket } = await joined();
+    const out: { at: number; kind: string; len: number; pt: Uint8Array }[] = [];
+    const s = socket as unknown as {
+      sendUpdate: (pt: Uint8Array) => Promise<void>;
+      sendAwareness: (pt: Uint8Array) => Promise<void>;
+    };
+    s.sendUpdate = async (pt) => void out.push({ at: Date.now(), kind: "update", len: pt.length, pt });
+    s.sendAwareness = async (pt) =>
+      void out.push({ at: Date.now(), kind: pt[0] === 0x7b ? "presence" : "cover", len: pt.length, pt });
+    const type = (ch: string) =>
+      session.doc.ydoc.transact(() => session.doc.text.insert(session.doc.text.length, ch), "local");
+    const cursor = (c: number) => session.sendPresence(new TextEncoder().encode(JSON.stringify({ h: "X-Y", k: 0, l: 1, c })));
+    return { session, out, type, cursor };
+  }
+
+  it("sends one same-size frame per tick: edits first, then the latest cursor, then cover", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const { session, out, type, cursor } = await steadyRig();
+    const t0 = Date.now();
+    session.setSteadyTraffic(true);
+    await vi.advanceTimersByTimeAsync(100);
+    type("a");
+    void cursor(2);
+    await vi.advanceTimersByTimeAsync(100);
+    type("b");
+    void cursor(3);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(out.map((f) => [f.at - t0, f.kind])).toEqual([
+      [400, "update"],
+      [800, "presence"],
+      [1200, "cover"],
+    ]);
+    expect(new Set(out.map((f) => f.len))).toEqual(new Set([512]));
+    expect((JSON.parse(new TextDecoder().decode(out[1].pt)) as { c: number }).c).toBe(3);
+    session.setSteadyTraffic(false);
+  });
+
+  it("goes back to sending at once when turned off, and stops with the session", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const { session, out, type, cursor } = await steadyRig();
+    session.setSteadyTraffic(true);
+    type("a");
+    void cursor(5);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(out).toHaveLength(0);
+    session.setSteadyTraffic(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(out.map((f) => f.kind).sort()).toEqual(["presence", "update"]);
+    void cursor(6);
+    expect(out).toHaveLength(3);
+    session.setSteadyTraffic(true);
+    session.destroySession();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(out).toHaveLength(3);
+  });
+});
