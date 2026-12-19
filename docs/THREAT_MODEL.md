@@ -123,10 +123,14 @@ untouched either way: the server never holds a key, so forging a vote reveals
 nothing.
 
 What it means is narrower and worth being precise about. "Everyone must agree"
-is enforced by cryptography against your fellow occupants: a peer in the room
-cannot shred alone, cannot forge your approval, and cannot claim a threshold
-lower than your own roster supports. Against whoever runs the server it is
-enforced by nothing, because they are the one telling you who the peers are.
+is enforced by cryptography against your fellow occupants: a shred needs the
+approval of every member present when it is asked for, a peer in the room
+cannot shred alone, and it cannot forge your approval. Someone who joins under
+several identities, or opens several tabs, counts as several members. Each of
+them has to agree and each of them can refuse, but nothing lets extra tabs
+outvote anyone, because a shred is never decided by counting heads. Against
+whoever runs the server it is enforced by nothing, because they are the one
+telling you who the peers are.
 
 If that distinction matters for your use, the mitigation is the same as for
 every other A3 risk: run the server yourself. Nothing in the protocol can fix

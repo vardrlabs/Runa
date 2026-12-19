@@ -49,7 +49,7 @@ Encrypted body = `counter` (8 B BE) `||` AES-256-GCM output `||` tag (16 B).
 | 0x07 | PEER_JOIN | S→C | JSON `{peer_id, pubkey_b64, joined_at_seq, kx_pubkey?, kx_sig?}`; amendment J |
 | 0x08 | PEER_LEAVE | S→C | JSON `{peer_id, reason}` |
 | 0x09 | **DOC_ACK** | S→C | JSON `{ok, index?, epoch?}`, to the sender of each DOC_UPDATE, only if its JOIN asked; `epoch` only on a refusal for a stale epoch. Amendments E, J |
-| 0x10 | SHRED_REQUEST / SHRED_VOTE / SHRED_CANCEL (0x11, 0x12) | both | encrypted canonical-CBOR payload + Ed25519 signature over CBOR. No count fields exist anywhere. |
+| 0x10 | SHRED_REQUEST / SHRED_VOTE / SHRED_CANCEL (0x11, 0x12) | both | encrypted canonical-CBOR payload + Ed25519 signature over CBOR. No count fields exist anywhere. UNANIMOUS only, deadline at most 120 000 ms (amendment A). |
 | 0x13 | PURGE | S→C | JSON `{reason}` tombstone signal |
 | 0x14 | **PURGE_ACK** | C→S | JSON `{request_id}`; amendment A, below |
 | 0x15 | **RESTART_NOTICE** | S→C | JSON `{in_secs, handover}`: the process stops in this many seconds; `handover` says whether rooms will carry over; amendments F, I |
@@ -163,6 +163,27 @@ The snapshot is the server's own, taken as the request passes through, so no
 peer can shrink it. A partial set of acks is dropped after 30 seconds: a real
 decision's acks all arrive within a round trip, and a stale set would otherwise
 hold its cohort over the next one.
+
+A shred is decided by UNANIMOUS only: every entry in the roster the request
+froze has to approve, and a single REJECT ends it. A client refuses a request
+naming any other policy (INITIATOR, MAJORITY and THRESHOLD, which older builds
+could send) and one whose `deadlineMs` is negative or above 120 000, and it never
+asks for more than that itself. Someone who joins under several identities, or
+opens several tabs, is several entries in that roster: each of them has to
+agree and each can refuse, but none of them can outvote anyone.
+
+A shred vote signs only the request id, the room, the epoch and the roster, so
+each client also binds requests and votes to where they came from. It takes a
+SHRED_REQUEST only from the connection of the peer it names as initiator, and a
+SHRED_VOTE only from the connection of the peer it names as voter (the sender
+the relay attached, which the frame's AEAD binds), and either only for its own
+room; a vote must carry the epoch of the request it answers. The sender binding
+is what stops a member from passing off another member's vote as their own. On
+top of it, a client refuses a request whose id is among the last 256 it has
+made or taken, which only stops it taking the same request twice within those
+256; the record starts empty when the page loads. A vote that has expired, been
+rejected or been approved stays that way: presence changes and late ballots do
+not reopen it.
 
 **B · SNAPSHOT (0x21) with plaintext index extension.** Late joiners need a
 compacted history, which requires the server to truncate at an index it

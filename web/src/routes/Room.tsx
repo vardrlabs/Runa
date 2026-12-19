@@ -24,9 +24,8 @@ import { renderMarkdown, isExternalHref } from "../render/pipeline";
 import { type TemperState } from "../ui/temper";
 import { QuorumDial, useAccent } from "../ui/dial";
 import { ShredModal } from "../ui/ShredModal";
-import { supermajorityFor } from "../shred/machine";
-import type { Policy } from "../shred/machine";
 import type { ShredRequest } from "../shred/machine";
+import { shredRefusalText } from "../shred/refusals";
 import { MissingKey } from "./MissingKey";
 import { exportPdf, type ExportDensity } from "../export/paged";
 import { exportMarkdown } from "../export/markdown";
@@ -99,7 +98,6 @@ function JoinableRoom(props: RoomProps) {
   const [shredOpen, setShredOpen] = useState(false);
   const [shredPrompt, setShredPrompt] = useState<ShredRequest | null>(null);
   const [shredLabel, setShredLabel] = useState("IDLE");
-  const [shredPolicy, setShredPolicy] = useState<Policy>("UNANIMOUS");
   const [fingerprint, setFingerprint] = useState<string>("");
   const [mode, setMode] = useState<"split" | "editor" | "preview">("split");
   const [ladder, setLadder] = useState<LadderPhase>({ kind: "normal", remainingMs: 0 });
@@ -371,13 +369,8 @@ function JoinableRoom(props: RoomProps) {
             // Say it out loud. A shred request that no peer will act on has to
             // be visible to somebody, or it looks exactly like a request that
             // was never sent.
-            announce(
-              reason === "roster-mismatch"
-                ? "Ignored a shred request: this room's occupant list disagrees with the sender's."
-                : reason === "cancel-not-from-initiator"
-                  ? "Ignored an attempt to cancel the shred vote by someone who did not start it."
-                  : `Ignored a shred request (${reason}).`,
-            );
+            const text = shredRefusalText(reason);
+            if (text) announce(text);
           },
           onHistoryPressure: (m) => setHistoryPressure(m),
           onKeyStatus: (m, alarming) => setKeyStatus(m ? { text: m, alarming } : null),
@@ -607,8 +600,8 @@ function JoinableRoom(props: RoomProps) {
 
   /// Opens the dialog. Deliberately does NOT propose anything: this used to
   /// fire the request immediately, which set the state to VOTING before the
-  /// modal had rendered, leaving the policy selector and the away-peer
-  /// warning, both of which only appear while IDLE, permanently invisible.
+  /// modal had rendered, leaving the away-peer warning, which only appears
+  /// while IDLE, permanently invisible.
   /// The dialog is a confirmation step, so it has to exist before the thing
   /// it confirms.
   const startShred = useCallback(() => {
@@ -618,16 +611,11 @@ function JoinableRoom(props: RoomProps) {
     setTemper("ARMED");
   }, []);
 
-  /// The actual proposal, once someone has seen who is away and which policy
-  /// applies and pressed Shred anyway.
-  const confirmShred = useCallback((policy: Policy) => {
+  /// The actual proposal, once someone has seen who is away and pressed
+  /// Shred anyway.
+  const confirmShred = useCallback(() => {
     setShredLabel("VOTING");
-    void sessionRef.current
-      ?.requestShred(
-        policy,
-        policy === "THRESHOLD" ? supermajorityFor(sessionRef.current?.peerCount ?? 0) : null,
-      )
-      .catch(() => {});
+    void sessionRef.current?.requestShred().catch(() => {});
   }, []);
 
   // Ctrl+\ still cycles, but over the modes that are actually distinguishable
@@ -1159,8 +1147,6 @@ function JoinableRoom(props: RoomProps) {
         open={shredOpen}
         awayNames={awayNames}
         peerCount={peerCount}
-        policy={shredPolicy}
-        onPolicyChange={(p) => setShredPolicy(p)}
         peers={
           tally
             ? Array.from({ length: tally.total }, (_, i) => ({

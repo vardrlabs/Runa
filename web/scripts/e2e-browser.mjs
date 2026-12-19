@@ -1808,42 +1808,15 @@ async function main() {
   }
 
   // The dialog is a confirmation step, not a progress display. Everything
-  // gated on the IDLE state, the consensus policy selector above all, has
-  // to be on screen when it opens. It previously was not: pressing Shred
-  // proposed immediately, so the state was already VOTING by first paint and
-  // the selector never rendered. The policy was silently always UNANIMOUS.
-  const policySelect = await alice.$('[role="alertdialog"] #shred-policy');
-  if (!policySelect) {
-    throw new Error(
-      "shred modal opened without the consensus policy selector: the dialog " +
-        "is proposing before it confirms",
-    );
+  // gated on the IDLE state has to be on screen when it opens: pressing Shred
+  // used to propose immediately, so the state was already VOTING by first
+  // paint. Shred asks everyone now, so what the dialog has to say before
+  // confirming is how many people that is, and it must offer no other bar.
+  if (await alice.$('[role="alertdialog"] select')) {
+    throw new Error("shred modal still offers a choice of consensus policy");
   }
-  const policyOptions = await alice.$$eval(
-    '[role="alertdialog"] #shred-policy option',
-    (els) => els.map((e) => e.value),
-  );
-  for (const p of ["UNANIMOUS", "MAJORITY", "THRESHOLD"]) {
-    if (!policyOptions.includes(p)) throw new Error(`policy ${p} not offered`);
-  }
-  // INITIATOR let one participant destroy work everyone else was doing.
-  if (policyOptions.includes("INITIATOR")) {
-    throw new Error("INITIATOR policy is still offered in the UI");
-  }
-
-  // The dropdown must survive the expiry countdown, which re-renders the room
-  // four times a second. It previously did not: the focus trap re-ran on
-  // every render and yanked focus back to Cancel, collapsing the select.
-  await alice.selectOption('[role="alertdialog"] #shred-policy', "MAJORITY");
-  await new Promise((r) => setTimeout(r, 1200));
-  const stillMajority = await alice.$eval(
-    '[role="alertdialog"] #shred-policy',
-    (el) => el.value,
-  );
-  if (stillMajority !== "MAJORITY") {
-    throw new Error(
-      `policy selection did not stick: expected MAJORITY, got ${stillMajority}`,
-    );
+  if (!/Every one of the \d+ people connected right now has to agree|You are the only one here/.test(modalText)) {
+    throw new Error("shred modal does not say who has to agree");
   }
 
   // The dialog is where a phone hurts most: two right-aligned buttons on one
@@ -2200,17 +2173,13 @@ async function main() {
   await bob.click('button:has-text("Shred")');
   await bob.waitForSelector('[role="alertdialog"]', { timeout: 5000 });
 
-  // The denominator has to describe the people who are here. A reconnect used
-  // to inflate it, so this asked three of four with two people in the room.
-  await bob.selectOption('[role="alertdialog"] #shred-policy', "THRESHOLD");
-  await bob.waitForTimeout(200);
+  // The count has to describe the people who are here. A reconnect used to
+  // inflate it, so this asked three of four with two people in the room.
   const policyCopy = await bob.textContent('[role="alertdialog"]');
   const denom = policyCopy.match(/of\s+(?:the\s+)?(\d+)/);
   if (!denom || Number(denom[1]) !== 2) {
     throw new Error(`[shred] consensus denominator is ${denom ? denom[1] : "unreadable"} with two people present`);
   }
-  await bob.selectOption('[role="alertdialog"] #shred-policy', "UNANIMOUS");
-  await bob.waitForTimeout(200);
   await bob.click('[role="alertdialog"] button:has-text("Shred")');
 
   // And the other side must actually be asked.
@@ -2220,7 +2189,17 @@ async function main() {
     throw new Error("[shred] the peer was never prompted: the request was dropped in silence");
   }
   await alice.click('[role="alertdialog"] button:has-text("Reject")');
-  await bob.waitForTimeout(500);
+
+  // And her answer must reach him and be counted. Bob's tab takes a vote only
+  // from the connection of the person who signed it, comparing the peer id the
+  // relay attached with the one in the vote, so if those two encodings ever
+  // disagreed every shred would quietly run out its clock instead of ending
+  // here.
+  try {
+    await bob.waitForSelector('[role="alertdialog"] >> text=Someone declined. The room stays.', { timeout: 15000 });
+  } catch {
+    throw new Error("[shred] alice's refusal never reached bob's tab: an honest vote was not counted");
+  }
 
   // Export offered PDF at one fixed size and nothing else: a long document
   // became sixty-odd pages with no way to change it, and there was no way to

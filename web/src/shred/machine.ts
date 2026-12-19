@@ -2,26 +2,30 @@ import * as cbor2 from "cbor2";
 import { signPayload, verifyPayload, type Identity, type SignatureAlg } from "../crypto/identity";
 import { rosterHash, type RosterEntry } from "./roster";
 
-/// INITIATOR was removed deliberately: it let one participant destroy work
-/// everyone else was still doing. THRESHOLD survives only because it now
-/// scales with the room — as a fixed "any 2 peers" it was the same hazard
-/// wearing the costume of consensus, and cheaper to reach, since one person
-/// with two devices is two peers.
-export type Policy = "UNANIMOUS" | "MAJORITY" | "THRESHOLD";
+/// Shred asks everyone. INITIATOR was removed because it let one participant
+/// destroy work everyone else was still doing. MAJORITY and THRESHOLD were
+/// removed because they counted connections: one person who opened more tabs
+/// than the rest of the room together could pass a shred they asked for
+/// themselves. Under UNANIMOUS an extra tab is one more member who has to
+/// agree, so it can refuse but never outvote anyone. Older or hostile peers
+/// can still put the other names on the wire; receivers refuse them.
+export type Policy = "UNANIMOUS";
 
-export const POLICIES: readonly Policy[] = ["UNANIMOUS", "MAJORITY", "THRESHOLD"];
+export const POLICIES: readonly Policy[] = ["UNANIMOUS"];
 
-/// Two-thirds, never fewer than two. Sits between MAJORITY and UNANIMOUS:
-/// stricter than half, but does not hand a veto to one absent person.
-export function supermajorityFor(peerCount: number): number {
-  return Math.max(2, Math.ceil((peerCount * 2) / 3));
-}
+/// The longest a shred vote may stay open, in milliseconds. A receiver refuses
+/// a request asking for longer, and this side never asks for it. A vote has to
+/// settle inside the window in which the server still remembers who was
+/// present when the request passed through it.
+export const SHRED_DEADLINE_MAX_MS = 120_000;
 
 export interface ShredRequest {
   type: "SHRED_REQUEST";
   requestId: string;
   roomIdB64: string;
   epoch: number;
+  /// Always UNANIMOUS, and `threshold` always null. Both stay in the signed
+  /// payload so requests keep the shape older builds sign and check.
   policy: Policy;
   threshold: number | null;
   rosterHash: string;
@@ -132,12 +136,22 @@ interface FrozenRequest extends ShredRequest {
   frozenRoster: RosterEntry[];
 }
 
+/// How many request ids a machine remembers. A vote signs only the request id,
+/// so an id taken twice would let the votes cast in the first request count in
+/// the second. Shred frames are relayed live and never replayed, and a request
+/// id is 16 random bytes, so an honest client never meets the same id twice.
+/// The bound keeps the record from growing without limit; the oldest go first.
+export const SEEN_REQUEST_LIMIT = 256;
+
 export class ShredMachine {
   state: MachineState = "IDLE";
   private frozen: FrozenRequest | null = null;
   private votes = new Map<string, "APPROVE" | "REJECT">();
   private unreachable = new Set<string>();
   private deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+  /// Every request id this session has made or taken, oldest first. Kept
+  /// across reset(), which is what ends one request before the next.
+  private seenRequestIds = new Set<string>();
 
   setMyPeerId(peerIdB64: string): void {
     this.myPeerIdB64 = peerIdB64;
@@ -163,13 +177,10 @@ export class ShredMachine {
     this.deadlineTimer = null;
   }
 
-  async createRequest(
-    roomIdB64: string,
-    epoch: number,
-    policy: Policy,
-    threshold: number | null,
-    deadlineMs: number,
-  ): Promise<ShredRequest> {
+  async createRequest(roomIdB64: string, epoch: number, deadlineMs: number): Promise<ShredRequest> {
+    if (!Number.isFinite(deadlineMs) || deadlineMs < 0 || deadlineMs > SHRED_DEADLINE_MAX_MS) {
+      throw new RangeError(`a shred vote stays open for at most ${SHRED_DEADLINE_MAX_MS} ms`);
+    }
     this.reset();
     const roster = this.rosterProvider();
     const hash = await rosterHash(roster);
@@ -178,8 +189,8 @@ export class ShredMachine {
       requestId: randomRequestId(),
       roomIdB64,
       epoch,
-      policy,
-      threshold,
+      policy: "UNANIMOUS",
+      threshold: null,
       rosterHash: hash,
       initiatorPeerIdB64: this.myPeerIdB64,
       initiatorPubKeyB64: toB64(this.identity.publicKeyRaw),
@@ -189,6 +200,7 @@ export class ShredMachine {
       sig: "",
     };
     request.sig = await signObject(this.identity, { ...request });
+    this.rememberRequestId(request.requestId);
     this.frozen = { ...request, frozenRoster: roster };
     this.state = "VOTING";
     this.votes.set(this.myPeerIdB64, "APPROVE");
@@ -199,6 +211,9 @@ export class ShredMachine {
 
   async castMyVote(requestId: string, choice: "APPROVE" | "REJECT"): Promise<ShredVote | null> {
     if (!this.frozen || this.frozen.requestId !== requestId) return null;
+    // A prompt answered after its vote has ended casts nothing. Counting it
+    // would let a late click complete a vote that had already failed closed.
+    if (!this.isOpen()) return null;
     const rosterEntry = this.frozen.frozenRoster.find((r) => toB64(r.peerId) === this.myPeerIdB64);
     if (!rosterEntry?.pubkey || !this.identity.keypair.privateKey) {
       return null;
@@ -225,44 +240,41 @@ export class ShredMachine {
   }
 
   async onRequestIncoming(request: ShredRequest): Promise<boolean> {
+    // Checked before anything else, so a replay cannot even end a settled
+    // vote. Only ids that passed every check below, or that this tab made,
+    // are recorded, so nobody can fill the record with ids they never signed.
+    if (typeof request.requestId === "string" && this.seenRequestIds.has(request.requestId)) {
+      this.hooks.onVoteRejectedByGuard("replayed-request");
+      return false;
+    }
     // A settled vote is not a vote in progress. Refusing every later request
     // until something calls reset() left the room unable to shred at all
-    // after one rejection or timeout.
-    if (this.state === "REJECTED" || this.state === "EXPIRED") {
-      this.reset();
-    }
-    if (this.state !== "IDLE") {
+    // after one rejection or timeout. It is cleared only once the new request
+    // has passed every check below, so a refused frame changes nothing.
+    const settled = this.state === "REJECTED" || this.state === "EXPIRED";
+    if (this.state !== "IDLE" && !settled) {
       this.hooks.onVoteRejectedByGuard("busy");
       return false;
     }
+    const frozenAtEntry = this.frozen;
     if (
       typeof request.requestId !== "string" ||
       !request.requestId ||
       request.requestId.length > 128 ||
-      !POLICIES.includes(request.policy) ||
       typeof request.deadlineMs !== "number" ||
       !Number.isFinite(request.deadlineMs) ||
       request.deadlineMs < 0 ||
-      request.deadlineMs > 3_600_000
+      request.deadlineMs > SHRED_DEADLINE_MAX_MS
     ) {
       this.hooks.onVoteRejectedByGuard("malformed-request");
       return false;
     }
     // Refuse a policy this build no longer offers. An older or hostile peer
-    // can still put INITIATOR on the wire; nobody has to honour it.
+    // can still put INITIATOR, MAJORITY or THRESHOLD on the wire; nobody has
+    // to honour it.
     if (!POLICIES.includes(request.policy)) {
       this.hooks.onVoteRejectedByGuard("policy-not-permitted");
       return false;
-    }
-    // The bar travels inside the signed request, so a hostile initiator could
-    // otherwise claim THRESHOLD(1) and shred alone. Each receiver checks the
-    // claim against its own roster rather than trusting the number.
-    if (request.policy === "THRESHOLD") {
-      const required = supermajorityFor(this.rosterProvider().length);
-      if (typeof request.threshold !== "number" || request.threshold < required) {
-        this.hooks.onVoteRejectedByGuard("threshold-below-supermajority");
-        return false;
-      }
     }
     const roster = this.rosterProvider();
     const localHash = await rosterHash(roster);
@@ -280,6 +292,19 @@ export class ShredMachine {
       this.hooks.onVoteRejectedByGuard("bad-signature");
       return false;
     }
+    // The checks above wait on hashing and on the signature check, and another
+    // request, or this tab's own, can open a vote in the meantime. Two valid
+    // requests arriving close together were both accepted, the second
+    // replacing the first under everyone's prompt. Whichever opened first
+    // keeps the vote. A cancel that cleared the settled vote meanwhile leaves
+    // nothing open, so it does not count as busy.
+    const stillFree = this.state === "IDLE" || this.state === "REJECTED" || this.state === "EXPIRED";
+    if (!stillFree || (this.frozen !== frozenAtEntry && this.frozen !== null)) {
+      this.hooks.onVoteRejectedByGuard("busy");
+      return false;
+    }
+    if (this.state !== "IDLE") this.reset();
+    this.rememberRequestId(request.requestId);
     this.frozen = { ...request, frozenRoster: roster };
     this.state = "VOTING";
     // The initiator's approval is implicit in signing the request.
@@ -297,6 +322,11 @@ export class ShredMachine {
     }
     if (this.state !== "VOTING" && this.state !== "STALLED") {
       this.hooks.onVoteRejectedByGuard(`state-${this.state}`);
+      return;
+    }
+    // An honest vote copies both from the request it answers (castMyVote).
+    if (vote.roomIdB64 !== this.frozen.roomIdB64 || vote.epoch !== this.frozen.epoch) {
+      this.hooks.onVoteRejectedByGuard("vote-not-for-request");
       return;
     }
     const voterKey = vote.voterPeerIdB64 as string;
@@ -330,12 +360,19 @@ export class ShredMachine {
     this.evaluate();
   }
 
+  /// Presence only matters to a vote in progress. The session calls these for
+  /// every peer every ten seconds whatever the state, and they used to
+  /// re-evaluate a vote that had expired, which put it back to VOTING with no
+  /// deadline: a held-back approval could then complete it at any later time,
+  /// and every new request was refused as busy.
   noteHeartbeat(peerIdB64: string): void {
+    if (!this.isOpen()) return;
     this.unreachable.delete(peerIdB64);
     this.evaluate();
   }
 
   markUnreachable(peerIdB64: string): void {
+    if (!this.isOpen()) return;
     if (this.frozen && this.frozen.frozenRoster.some((r) => toB64(r.peerId) === peerIdB64)) {
       this.unreachable.add(peerIdB64);
       this.evaluate();
@@ -371,22 +408,37 @@ export class ShredMachine {
       .filter((id) => !this.votes.has(id) && !this.unreachable.has(id));
   }
 
+  private isOpen(): boolean {
+    return this.state === "VOTING" || this.state === "STALLED";
+  }
+
+  private rememberRequestId(requestId: string): void {
+    this.seenRequestIds.delete(requestId);
+    this.seenRequestIds.add(requestId);
+    while (this.seenRequestIds.size > SEEN_REQUEST_LIMIT) {
+      const oldest = this.seenRequestIds.values().next().value;
+      if (oldest === undefined) break;
+      this.seenRequestIds.delete(oldest);
+    }
+  }
+
+  /// Settles only a vote that is still open. A settled vote stays settled:
+  /// nothing after its outcome, a deadline included, may move it again.
   private evaluate(): void {
-    if (!this.frozen) return;
+    if (!this.frozen || !this.isOpen()) return;
     const req = this.frozen;
     const { approvals, rejections, total } = this.tally();
-    const undecided = Math.max(0, total - approvals - rejections);
 
-    // Spec §5.6 rule 8: under UNANIMOUS a single REJECT makes the outcome
-    // impossible, so do not wait out the clock.
-    if (req.policy === "UNANIMOUS" && rejections > 0) {
+    // Spec §5.6 rule 8: a single REJECT makes the outcome impossible, so do
+    // not wait out the clock.
+    if (rejections > 0) {
       this.state = "REJECTED";
       this.clearDeadline();
       this.hooks.onRejected(req.requestId);
       return;
     }
 
-    // Everyone approved: satisfies every policy.
+    // Every entry in the frozen roster approved.
     if (total > 0 && approvals >= total) {
       this.state = "APPROVED";
       this.clearDeadline();
@@ -394,51 +446,13 @@ export class ShredMachine {
       return;
     }
 
-    switch (req.policy) {
-      case "UNANIMOUS": {
-        if (this.unreachable.size > 0) {
-          this.state = "STALLED";
-          this.hooks.onStalled(req.requestId, [...this.unreachable]);
-        } else {
-          this.state = "VOTING";
-          this.hooks.onStalled(req.requestId, []);
-        }
-        return;
-      }
-      case "MAJORITY": {
-        const bar = Math.floor(total / 2) + 1;
-        this.settleCounted(req, approvals, undecided, bar);
-        return;
-      }
-      case "THRESHOLD": {
-        // Never trust the number in the request over the local roster.
-        const bar = Math.max(
-          req.threshold ?? Number.MAX_SAFE_INTEGER,
-          supermajorityFor(total),
-        );
-        this.settleCounted(req, approvals, undecided, bar);
-        return;
-      }
-    }
-  }
-
-  /// Counted policies approve once the bar is met and fail once it can no
-  /// longer be reached, even if votes are still outstanding. Anything in
-  /// between stays open until the deadline, which fails closed.
-  private settleCounted(
-    req: FrozenRequest,
-    approvals: number,
-    undecided: number,
-    bar: number,
-  ): void {
-    if (approvals >= bar) {
-      this.state = "APPROVED";
-      this.clearDeadline();
-      this.hooks.onApproved(req.requestId);
-    } else if (approvals + undecided < bar) {
-      this.state = "REJECTED";
-      this.clearDeadline();
-      this.hooks.onRejected(req.requestId);
+    // Anything else stays open until the deadline, which fails closed.
+    if (this.unreachable.size > 0) {
+      this.state = "STALLED";
+      this.hooks.onStalled(req.requestId, [...this.unreachable]);
+    } else {
+      this.state = "VOTING";
+      this.hooks.onStalled(req.requestId, []);
     }
   }
 

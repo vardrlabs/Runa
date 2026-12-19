@@ -182,7 +182,7 @@ describe("the evict machine fails closed (amendment K)", () => {
     const room = await makeRoom(3);
     const [a, b, t] = room.people;
     expect(await machineFor(room, b).onRequest(await requestBy(room, a, t, { root: 1 }), a.id)).toBe("wrong-root");
-    expect(await machineFor(room, b).onRequest(await requestBy(room, a, t, { policy: "MAJORITY" }), a.id)).toBe("policy-not-permitted");
+    expect(await machineFor(room, b).onRequest(await requestBy(room, a, t, { policy: "MAJORITY" as never }), a.id)).toBe("policy-not-permitted");
     // Signed by t, delivered as if from a: a's key does not verify it.
     const signedByT = await requestBy(room, t, t);
     expect(await machineFor(room, b).onRequest(signedByT, a.id)).toBe("bad-signature");

@@ -74,6 +74,45 @@ section, so this file is not documentation of the release, it is part of it.
 
 ### Security
 
+- **One member could pass off another member's old shred approval as a new
+  one.** A shred vote signs the id of the request it answers, and the person
+  asking chooses that id. From 0.2.0-rc.2 through 0.5.4 nothing refused a
+  request that reused an old id, and nothing checked that a vote came from the
+  connection of the person who signed it. So a member who had seen someone
+  approve one request could later, with the same people in the room, send a new
+  request under the same id and pass that approval along from their own
+  connection. Every tab counted it, the tab of the person whose approval it was
+  included, and that person never clicked anything. In a room of three, one
+  approval taken from a request someone else had refused was enough to wipe
+  every tab. Each tab now takes a request only from the connection of the
+  person it names as asking, and a vote only from the connection of the person
+  it names as voting, both only for its own room, and a vote has to carry the
+  epoch of its request. A tab also remembers the last 256 request ids it has
+  made or taken and refuses one that comes back. Nobody's key or text was
+  exposed.
+- **A shred vote that had run out of time could come back.** Each tab checks
+  who is still present every ten seconds, and from 0.2.0-rc.2 through 0.5.4
+  that check put an expired vote back to waiting, with no deadline left. If
+  everyone but one person had approved, that person could send the last
+  approval at any later time, and every tab would wipe. Until the page was
+  reloaded, the revived vote also made the tab refuse every new shred request
+  as busy. A vote that has expired, been refused or been approved now stays
+  that way, a request that a tab refuses leaves its last vote as it was, and an
+  answer clicked after the deadline casts nothing.
+- **Shred asks everyone in the room, and nobody can choose a lower bar.** From
+  0.2.0-rc.2 through 0.5.4 the person asking could choose MAJORITY (more than
+  half) or THRESHOLD (two-thirds) instead, and both counted each connection as
+  one voter. Someone who opened more tabs than the rest of the room together,
+  under their own key or a fresh one on each, could pass a shred they had asked
+  for themselves before anyone else had time to answer. I took both out. A
+  shred now needs every person connected when it is asked for, and each open
+  tab counts as one of them, so an extra tab can refuse but can never outvote
+  anyone. Tabs on this version refuse a MAJORITY or THRESHOLD request from an
+  older one and say why, and the dialog no longer offers a choice.
+- **A shred vote stays open for at most two minutes.** A tab used to accept a
+  request asking to stay open for up to an hour. It now refuses one that asks
+  for more than two minutes and never asks for more itself; the page asks for
+  one minute.
 - **The limits on how fast one connection may send never limited.** Each
   connection is meant to be held to 100 frames and 1 MiB a second, with a burst
   of twice that, and closed with 4002 when it goes past. From 0.2.0 through
