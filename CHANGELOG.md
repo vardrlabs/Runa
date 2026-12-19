@@ -442,6 +442,15 @@ section, so this file is not documentation of the release, it is part of it.
   id. I went through every other log line as well: none of them carries
   anything a client chose, and none logs an address. This was in every release
   since 0.2.0-rc.2.
+- **Dependency install scripts no longer run in CI, the release build or the
+  Docker build.** Four packages in the web lockfile ship install scripts
+  (esbuild and fsevents for development, and core-js and es5-ext through the PDF
+  export library), and every `npm ci` ran them on jobs that hold signing and
+  publish credentials. None of them is needed, so `web/.npmrc` now turns them
+  off and the Docker build copies it in before it installs. The built bundle is
+  byte-identical with and without them. I also changed the release workflow so
+  each job gets only the permissions it uses, instead of write access to
+  everything.
 - **url 2.5.9, clear of an advisory published in November 2026.**
   RUSTSEC-2026-0592 is a stack overflow in `Url::origin()`: a `blob:` URL
   nested thousands of times makes it call itself until the process aborts.
