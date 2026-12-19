@@ -462,20 +462,18 @@ async fn a_member_who_reloads_after_a_shred_request_still_has_to_agree() {
     assert_eq!(next_purge(&mut a, Duration::from_secs(40)).await["reason"], "shred-consensus");
 }
 
-/// Audit V2 review r2: M makes the server drop a slow peer (A never reads,
-/// standing for a slow downlink) with traffic from M's own extra connections,
-/// sends a junk request while A is out, and acks from all of them once A has
+/// Audit V2 review r2: A drops out of the room (the review pushed A out with
+/// a presence flood from M's extra connections, which the room's inbound
+/// budget now prevents, so here A's connection simply ends), M sends a junk
+/// request while A is out, and acks from all of its connections once A has
 /// reconnected. A left in the 30 seconds before the request, so the record is
 /// void and the purge waits for A.
 #[tokio::test]
 async fn a_member_who_pushes_another_out_just_before_a_request_cannot_purge_alone() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
     let (server, _) = spawn(config(None)).await;
     let k = create_room(&server, json!({ "kind": "idle-peers", "secs": 3600 })).await;
     let (m, _) = joined(&server, &k, 1, json!({ "heartbeat": true })).await;
-    // Never read from.
-    let (_a, a_ack) = joined(&server, &k, 2, json!({})).await;
+    let (a, a_ack) = joined(&server, &k, 2, json!({})).await;
     let a_id = a_ack["peer_id"].as_str().unwrap().to_string();
     let (mut m_tx, mut m_rx) = m.split();
     let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -486,31 +484,23 @@ async fn a_member_who_pushes_another_out_just_before_a_request_cannot_purge_alon
             }
         }
     });
-    let stop = Arc::new(AtomicBool::new(false));
     let mut puppet_tx = Vec::new();
     for i in 0..8u8 {
         let (p, _) = joined(&server, &k, 10 + i, json!({})).await;
         let (mut tx, mut rx) = p.split();
         tokio::spawn(async move { while let Some(Ok(_)) = rx.next().await {} });
-        let room = k.room.clone();
-        let stop2 = stop.clone();
         let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<Message>();
         puppet_tx.push(ptx);
         tokio::spawn(async move {
-            let mut sent = 0u32;
-            loop {
-                tokio::select! {
-                    Some(msg) = prx.recv() => { let _ = tx.send(msg).await; }
-                    _ = tokio::time::sleep(Duration::from_millis(if sent < 3 { 1 } else { 600 })), if !stop2.load(Ordering::SeqCst) => {
-                        let mut f = header(&room, 0x06);
-                        f.extend_from_slice(&vec![0x41u8; 512 * 1024]);
-                        let _ = tx.send(Message::Binary(f.into())).await;
-                        sent += 1;
-                    }
-                }
+            while let Some(msg) = prx.recv().await {
+                let _ = tx.send(msg).await;
             }
         });
     }
+    // A's connection ends. M can no longer flood A out with presence (see
+    // tests/flood.rs), but a member can still lose its connection to a slow
+    // or broken link, or to the connection limits, at a moment M picks.
+    drop(a);
     let t0 = std::time::Instant::now();
     'outer: loop {
         assert!(t0.elapsed() < Duration::from_secs(60), "A never dropped");
@@ -527,7 +517,6 @@ async fn a_member_who_pushes_another_out_just_before_a_request_cannot_purge_alon
             }
         }
     }
-    stop.store(true, Ordering::SeqCst);
 
     let mut request = header(&k.room, 0x10);
     request.extend_from_slice(&[0x5A; 64]);
@@ -545,18 +534,18 @@ async fn a_member_who_pushes_another_out_just_before_a_request_cannot_purge_alon
     assert!(purged.is_err(), "the requester and its own connections alone must not purge the room");
 }
 
-/// Review r3 G2: no request at all. M pushes A out with a flood and acks from
-/// all of its own connections in the moment before A reconnects. With no
-/// record the cohort is everyone connected, which was only M's. A left
-/// without acking just before, so the purge waits, and A is let back in.
+/// Review r3 G2: no request at all. A drops out (by a flood in the review,
+/// which the room's inbound budget now prevents; here A's connection ends)
+/// and M acks from all of its own connections in the moment before A
+/// reconnects. With no record the cohort is everyone connected, which was
+/// only M's. A left without acking just before, so the purge waits, and A is
+/// let back in.
 #[tokio::test]
 async fn a_member_who_pushes_the_others_out_cannot_purge_without_a_request() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
     let (server, _) = spawn(config(None)).await;
     let k = create_room(&server, json!({ "kind": "idle-peers", "secs": 3600 })).await;
     let (m, _) = joined(&server, &k, 1, json!({ "heartbeat": true })).await;
-    let (_a, a_ack) = joined(&server, &k, 2, json!({})).await;
+    let (a, a_ack) = joined(&server, &k, 2, json!({})).await;
     let a_id = a_ack["peer_id"].as_str().unwrap().to_string();
     let (mut m_tx, mut m_rx) = m.split();
     let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -567,31 +556,23 @@ async fn a_member_who_pushes_the_others_out_cannot_purge_without_a_request() {
             }
         }
     });
-    let stop = Arc::new(AtomicBool::new(false));
     let mut puppet_tx = Vec::new();
     for i in 0..8u8 {
         let (p, _) = joined(&server, &k, 10 + i, json!({})).await;
         let (mut tx, mut rx) = p.split();
         tokio::spawn(async move { while let Some(Ok(_)) = rx.next().await {} });
-        let room = k.room.clone();
-        let stop2 = stop.clone();
         let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<Message>();
         puppet_tx.push(ptx);
         tokio::spawn(async move {
-            let mut sent = 0u32;
-            loop {
-                tokio::select! {
-                    Some(msg) = prx.recv() => { let _ = tx.send(msg).await; }
-                    _ = tokio::time::sleep(Duration::from_millis(if sent < 3 { 1 } else { 600 })), if !stop2.load(Ordering::SeqCst) => {
-                        let mut f = header(&room, 0x06);
-                        f.extend_from_slice(&vec![0x41u8; 512 * 1024]);
-                        let _ = tx.send(Message::Binary(f.into())).await;
-                        sent += 1;
-                    }
-                }
+            while let Some(msg) = prx.recv().await {
+                let _ = tx.send(msg).await;
             }
         });
     }
+    // A's connection ends. M can no longer flood A out with presence (see
+    // tests/flood.rs), but a member can still lose its connection to a slow
+    // or broken link, or to the connection limits, at a moment M picks.
+    drop(a);
     let t0 = std::time::Instant::now();
     'outer: loop {
         assert!(t0.elapsed() < Duration::from_secs(60), "A never dropped");
@@ -608,7 +589,6 @@ async fn a_member_who_pushes_the_others_out_cannot_purge_without_a_request() {
             }
         }
     }
-    stop.store(true, Ordering::SeqCst);
     for p in &puppet_tx {
         let _ = p.send(json_frame(&k.room, 0x14, json!({ "request_id": "consensus" })));
     }

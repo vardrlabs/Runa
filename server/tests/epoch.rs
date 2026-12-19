@@ -506,6 +506,7 @@ async fn a_backlogged_peer_is_closed_and_announced_as_gone() {
     cfg.max_queued_bytes_per_conn = 256 * 1024;
     cfg.frames_per_conn_per_sec = 100_000;
     cfg.bytes_per_conn_per_sec = 1 << 30;
+    cfg.room_bytes_per_sec = 1 << 30;
     let s = spawn(cfg).await;
     let k = create(&s).await;
     let (mut a, _) = join_with(&s, &k, json!({})).await;
@@ -525,11 +526,13 @@ async fn a_backlogged_peer_is_closed_and_announced_as_gone() {
         }
     });
 
+    // Edits, which the peer must have. Presence would be skipped for it
+    // instead (ADR 0017), and nobody is dropped for presence.
     let hex = k.hex.clone();
     let flood = tokio::spawn(async move {
         let payload = vec![0xAAu8; 32 * 1024];
         for _ in 0..4000 {
-            if a.send(frame(&hex, 0x06, 0, &payload)).await.is_err() {
+            if a.send(frame(&hex, 0x03, 0, &payload)).await.is_err() {
                 break;
             }
             // Paced at about 5 ms a frame: far faster than the slow reader

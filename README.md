@@ -696,12 +696,13 @@ the shared half again.
 | `RUNA_MAX_FRAME` | `1048576` | Bytes in one WebSocket message |
 | `RUNA_FRAME_RATE` | `100` | Frames one connection may send in a second, with a burst of twice that. A connection that goes past it is closed with 4002. Never below 25, which is what the page needs for cursor movement and typing |
 | `RUNA_BYTE_RATE` | `1048576` | Bytes one connection may send in a second, with a burst of twice that. Raised to at least half of `RUNA_MAX_FRAME`, so that one full frame always fits in the burst, and never below 4096 |
+| `RUNA_ROOM_BYTE_RATE` | `1048576` | Bytes all of one room's connections may send in a second between them, so extra connections add nothing to what reaches the others. The burst is twice that, but no more than half of `RUNA_MAX_QUEUE_KB` and never less than one frame. A frame over the room's budget waits on its connection rather than closing it. Never below `RUNA_BYTE_RATE`. See PROTOCOL.md, "Flow limits" |
 | `RUNA_MAX_CONFIG_BLOB` | `4096` | Bytes of encrypted room config held for the room's life |
 | `RUNA_MAX_CONNECTIONS` | `1024` | Concurrent sockets, process-wide. The per-IP limit bounds one address; this bounds the sum |
 | `RUNA_MAX_CONNS_PER_IP` | `64` | Concurrent sockets one address may hold, at most a quarter of `RUNA_MAX_CONNECTIONS`. Offices and mobile carriers put many people behind one address |
 | `RUNA_SHUTDOWN_GRACE_SECS` | `60` | On SIGTERM, how long every open room is shown a countdown before the process stops. `0` stops at once |
 | `RUNA_RESTART_KEY` | unset | 64 hex characters. Lets open rooms carry over a restart: the stopping process hands each member a ticket signed with it, and the next process, holding the same key, takes the room back from their copies. Unset, a restart ends every room. A secret; both deploy scripts generate it once into a root-only file and never rotate it |
-| `RUNA_MAX_QUEUE_KB` | `4096` | Bytes one connection may have queued but not yet written to its socket. Floored at twice `RUNA_MAX_FRAME`, so raising the frame cap raises this too, and a setting under 2048 at the default frame is really 2048 |
+| `RUNA_MAX_QUEUE_KB` | `4096` | Bytes one connection may have queued but not yet written to its socket, counting 64 bytes per frame on top of its length. Floored at twice `RUNA_MAX_FRAME`, so raising the frame cap raises this too, and a setting under 2048 at the default frame is really 2048. Presence and log replay may use half of it; the other half is kept for edits and the frames a member must not miss |
 | `RUNA_ROOMS_PER_HR` | `20` | Unlisted rooms one address may create per hour |
 | `RUNA_NAMED_PER_HR` | `5` | Named rooms one address may create per hour |
 | `RUNA_IDLE_CEILING` | `43200` | Seconds an unattended `ttl: none` room survives |

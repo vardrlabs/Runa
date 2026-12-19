@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 
 use crate::bifrost::frame::{Header, FT_DOC_UPDATE, FT_SNAPSHOT};
 use crate::error::WireCode;
+use crate::heimdall::roombudget::RoomBudget;
 use crate::runar::evict::{decide, PeerView, Refusal, Target};
 use crate::runar::log::{AppendError, LogBudget, RoomLog};
 use crate::runar::names;
@@ -98,7 +99,33 @@ pub struct ConnectedPeer {
     pub tx: PeerTx,
 }
 
+/// What a peer's queue charges for one frame on top of its bytes: the slot
+/// it occupies and its share of the allocation. Charging it means the byte
+/// bound also bounds the number of frames, so a flood of tiny frames cannot
+/// fill a queue's slots while its bytes look empty, and the channel's slot
+/// count (`slots_for`) never binds first.
+pub const QUEUED_FRAME_OVERHEAD: usize = 64;
+
+/// The most one relayed frame can cost a peer's queue beyond its own length:
+/// the per-frame charge plus the sender envelope and the log index a peer may
+/// have asked for (amendments C and H). The room's inbound budget charges
+/// this much per frame, so what a room may send is what its peers' queues are
+/// charged.
+pub const RELAY_OVERHEAD: usize = QUEUED_FRAME_OVERHEAD + 16 + 8;
+
+/// Slots for a channel feeding a queue of `max_bytes`: enough that the byte
+/// bound is always reached first.
+pub fn slots_for(max_bytes: usize) -> usize {
+    max_bytes / QUEUED_FRAME_OVERHEAD + 1
+}
+
 /// A peer's outbound queue, bounded in **bytes** rather than frames.
+///
+/// Half of it is kept for frames a peer must not miss. Presence and log
+/// replay (`try_send_lossy`, `lossy_free_bytes`) may only use the other half, so a
+/// queue full of either still takes the edits, snapshots, removal and key
+/// frames behind them; the room's inbound budget sends about that half at
+/// once at most (`Config::room_burst_bytes`).
 ///
 /// A plain 512-slot channel of `Bytes` sounds bounded and is not: each slot
 /// may hold a whole `max_frame_bytes` frame, so one peer that stops reading
@@ -155,7 +182,7 @@ impl PeerTx {
     /// Non-blocking. `Err` means the peer is not keeping up and should be
     /// dropped, the same contract the raw channel's `try_send` had.
     pub fn try_send(&self, frame: Bytes) -> Result<(), PeerBacklogged> {
-        let n = frame.len();
+        let n = frame.len() + QUEUED_FRAME_OVERHEAD;
         if self.queued.fetch_add(n, Ordering::SeqCst) + n > self.max_bytes {
             self.queued.fetch_sub(n, Ordering::SeqCst);
             return Err(PeerBacklogged);
@@ -167,9 +194,33 @@ impl PeerTx {
         Ok(())
     }
 
-    /// Waits for room, so a log replay exerts real backpressure instead of
-    /// dropping history on the floor. Gives up once the reader has clearly
-    /// stopped draining.
+    /// Queue a frame the peer can do without, in the half of the queue that
+    /// is not kept for frames it must have. `false` means it was not queued,
+    /// and the peer is not dropped for it. An empty queue takes any frame
+    /// that fits, so a frame larger than that half is not refused for good.
+    pub fn try_send_lossy(&self, frame: Bytes) -> bool {
+        let n = frame.len() + QUEUED_FRAME_OVERHEAD;
+        let limit = self.max_bytes - self.max_bytes / 2;
+        let max = self.max_bytes;
+        let took = self
+            .queued
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                (cur + n <= limit || (cur == 0 && n <= max)).then_some(cur + n)
+            })
+            .is_ok();
+        if !took {
+            return false;
+        }
+        if self.tx.try_send(frame).is_err() {
+            self.queued.fetch_sub(n, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// A frame the peer must have (a restart ticket): waits for room in the
+    /// whole queue instead of dropping it on the floor. Gives up once the
+    /// reader has clearly stopped draining.
     pub async fn send_backpressured(&self, frame: Bytes) -> Result<(), PeerBacklogged> {
         for _ in 0..600 {
             match self.try_send(frame.clone()) {
@@ -181,9 +232,17 @@ impl PeerTx {
         Err(PeerBacklogged)
     }
 
-    /// Bytes this queue would still accept.
-    pub fn free_bytes(&self) -> usize {
-        self.max_bytes.saturating_sub(self.queued.load(Ordering::SeqCst))
+    /// Bytes `try_send_lossy` would still take, charge included: what is
+    /// left of the lossy half, or the whole queue while it is empty. A log
+    /// replay reads only this much of the log at a time
+    /// (`bifrost::replay`), so it holds nothing while it waits and never
+    /// takes the half kept for frames a peer must have.
+    pub fn lossy_free_bytes(&self) -> usize {
+        let queued = self.queued.load(Ordering::SeqCst);
+        if queued == 0 {
+            return self.max_bytes;
+        }
+        (self.max_bytes - self.max_bytes / 2).saturating_sub(queued)
     }
 
     /// The connection's writer has gone.
@@ -208,7 +267,9 @@ pub struct QueueMeter {
 }
 
 impl QueueMeter {
+    /// Give back what a frame of `n` bytes was charged, overhead included.
     pub fn release(&self, n: usize) {
+        let n = n + QUEUED_FRAME_OVERHEAD;
         self.queued
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
                 Some(cur.saturating_sub(n))
@@ -527,6 +588,10 @@ pub struct Room {
     /// Set once a newer ticket has replaced this room in the registry. Its
     /// connections are closed as a restart, and nobody can join it again.
     replaced: std::sync::atomic::AtomicBool,
+    /// What all of the room's connections may send between them (see
+    /// `heimdall::roombudget`). Made by the first connection, from the
+    /// process's config. Its lock is a leaf, never taken with another.
+    inbound: std::sync::OnceLock<RoomBudget>,
 }
 
 /// When a SHRED_REQUEST was relayed, and the connections it reached
@@ -843,7 +908,21 @@ impl Room {
             vote_checks: AtomicU64::new(0),
             restored_from: AtomicU64::new(0),
             replaced: std::sync::atomic::AtomicBool::new(false),
+            inbound: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The room's shared inbound budget, sized from `cfg` the first time.
+    pub fn inbound(&self, cfg: &crate::config::Config) -> &RoomBudget {
+        self.inbound.get_or_init(|| {
+            RoomBudget::new(cfg.room_bytes_per_sec, cfg.room_burst_bytes(), Instant::now())
+        })
+    }
+
+    /// How many times a frame sent to this room has had to wait for its
+    /// inbound budget. Zero for a room no connection has sent anything to.
+    pub fn inbound_waits(&self) -> u64 {
+        self.inbound.get().map_or(0, RoomBudget::waits)
     }
 
     /// The `issued` of the ticket this room was restored from, 0 if none.
@@ -1431,6 +1510,26 @@ impl Room {
                 true
             }
         }
+    }
+
+    /// Relay a presence frame (AWARENESS) from a live member, losing it for
+    /// any peer whose queue cannot take it in its lossy half
+    /// (`PeerTx::try_send_lossy`). Nobody is dropped for presence: the page
+    /// sends its own again every ten seconds, Steady mode's cover is
+    /// presence that receivers discard, and a peer that misses presence for
+    /// thirty seconds only marks the sender unreachable, which stalls a vote
+    /// rather than passing one. Dropping a peer here is what let one member
+    /// push others out of the room with a presence flood.
+    pub fn relay_presence(&self, frame: &Bytes, sender: [u8; 16]) -> bool {
+        let peers = self.peers.lock().unwrap();
+        if live(&peers, &sender).is_none() {
+            return false;
+        }
+        let outbound = envelop(frame, sender);
+        for p in peers.iter().filter(|p| p.peer_id != sender) {
+            p.tx.try_send_lossy(outbound.clone());
+        }
+        true
     }
 
     /// Relay a SHRED_REQUEST and note who could have seen it, in one critical
@@ -3114,19 +3213,114 @@ mod queue_tests {
     async fn the_outbound_queue_is_bounded_in_bytes_not_frames() {
         let (tx, rx) = mpsc::channel(512);
         let peer = PeerTx::new(tx, 4096);
-        // Four 1 KiB frames fit; the fifth does not, even though the channel
-        // has 508 free slots.
+        // Four frames of 1 KiB with their overhead fit; the fifth does not,
+        // even though the channel has 508 free slots.
+        let frame = || Bytes::from(vec![0u8; 1024 - QUEUED_FRAME_OVERHEAD]);
         for _ in 0..4 {
-            assert!(peer.try_send(Bytes::from(vec![0u8; 1024])).is_ok());
+            assert!(peer.try_send(frame()).is_ok());
         }
-        assert!(peer.try_send(Bytes::from(vec![0u8; 1024])).is_err());
+        assert!(peer.try_send(frame()).is_err());
         assert_eq!(peer.queued_bytes(), 4096);
 
-        // Draining returns quota.
+        // Draining returns quota, overhead included.
         let meter = peer.meter();
-        meter.release(2048);
-        assert!(peer.try_send(Bytes::from(vec![0u8; 1024])).is_ok());
+        meter.release(1024 - QUEUED_FRAME_OVERHEAD);
+        assert!(peer.try_send(frame()).is_ok());
         drop(rx);
+    }
+
+    #[tokio::test]
+    async fn tiny_frames_fill_the_bytes_before_the_slots() {
+        // A fixed 512 slots let a flood of tiny frames fill a peer's channel
+        // while its byte count looked empty. Charged a slot's overhead each,
+        // the bytes run out first, and the channel always has a slot.
+        let max = 64 * 1024;
+        let (tx, _rx) = mpsc::channel(slots_for(max));
+        let peer = PeerTx::new(tx, max);
+        let mut sent = 0;
+        while peer.try_send(Bytes::from_static(b"x")).is_ok() {
+            sent += 1;
+        }
+        assert_eq!(sent, max / (1 + QUEUED_FRAME_OVERHEAD));
+        assert!(sent < slots_for(max));
+    }
+
+    #[tokio::test]
+    async fn presence_never_takes_the_half_of_the_queue_kept_for_live_frames() {
+        let (tx, mut rx) = mpsc::channel(slots_for(4096));
+        let peer = PeerTx::new(tx, 4096);
+        let presence = || Bytes::from(vec![6u8; 512 - QUEUED_FRAME_OVERHEAD]);
+        let mut taken = 0;
+        while peer.try_send_lossy(presence()) {
+            taken += 1;
+        }
+        assert_eq!(taken, 4, "half of 4096 in frames of 512");
+        assert_eq!(peer.queued_bytes(), 2048);
+        // The other half still takes frames the peer must have.
+        for _ in 0..4 {
+            assert!(peer.try_send(Bytes::from(vec![3u8; 512 - QUEUED_FRAME_OVERHEAD])).is_ok());
+        }
+        assert!(!peer.try_send_lossy(presence()), "and presence still waits its turn");
+        // An empty queue takes a lossy frame larger than its half.
+        while let Ok(f) = rx.try_recv() {
+            peer.meter().release(f.len());
+        }
+        assert_eq!(peer.queued_bytes(), 0);
+        assert!(peer.try_send_lossy(Bytes::from(vec![0u8; 3000])));
+    }
+
+    #[tokio::test]
+    async fn a_replay_reads_only_what_the_lossy_half_has_room_for() {
+        let (tx, _rx) = mpsc::channel(slots_for(4096));
+        let peer = PeerTx::new(tx, 4096);
+        assert_eq!(peer.lossy_free_bytes(), 4096, "an empty queue takes any frame that fits");
+        let entry = || Bytes::from(vec![3u8; 1024 - QUEUED_FRAME_OVERHEAD]);
+        assert!(peer.try_send_lossy(entry()));
+        assert_eq!(peer.lossy_free_bytes(), 1024);
+        assert!(peer.try_send_lossy(entry()));
+        assert_eq!(peer.lossy_free_bytes(), 0);
+        assert!(!peer.try_send_lossy(entry()), "a replay waits once its half is used");
+        // A live edit meanwhile fits in the other half.
+        assert!(peer.try_send(Bytes::from(vec![9u8; 2048 - QUEUED_FRAME_OVERHEAD])).is_ok());
+        assert_eq!(peer.lossy_free_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_backlogged_peer_misses_presence_but_keeps_every_edit() {
+        // B stops reading. A presence flood used to fill B's queue and get B
+        // dropped from the room; now B misses presence and stays, and an edit
+        // sent after the flood still reaches it.
+        let room = Room::new(
+            [7u8; 16], RoomClass::Unlisted, unix_now(), Ttl::default(), false, None,
+            65536, 3, 1, test_salt(), None, 1 << 20, 5, 32,
+        );
+        let (tx_a, _rx_a) = mpsc::channel(slots_for(1 << 20));
+        let a = room.add_peer(None, None, PeerTx::new(tx_a, 1 << 20)).unwrap().peer_id;
+        let (tx_b, mut rx_b) = mpsc::channel(slots_for(64 * 1024));
+        let b = room.add_peer(None, None, PeerTx::new(tx_b, 64 * 1024)).unwrap().peer_id;
+        let mut presence = Header::new(crate::bifrost::frame::FT_AWARENESS, [7u8; 16], 0, [0; 4], 0).encode();
+        presence.extend_from_slice(&[0x41; 4096]);
+        let presence = Bytes::from(presence);
+        for _ in 0..100 {
+            assert!(room.relay_presence(&presence, a));
+        }
+        assert!(room.roster().iter().any(|p| p.peer_id == b), "B was dropped for presence");
+        let mut edit = Header::new(FT_DOC_UPDATE, [7u8; 16], 0, [0; 4], 0).encode();
+        edit.extend_from_slice(&[0x42; 4096]);
+        assert!(matches!(room.append_update(&Bytes::from(edit), a, 0), Some(Ok(_))));
+        assert!(room.roster().iter().any(|p| p.peer_id == b));
+
+        let mut got_presence = 0;
+        let mut got_edit = false;
+        while let Ok(f) = rx_b.try_recv() {
+            match f[3] {
+                crate::bifrost::frame::FT_AWARENESS => got_presence += 1,
+                FT_DOC_UPDATE => got_edit = true,
+                _ => {}
+            }
+        }
+        assert!(got_presence > 0 && got_presence < 100, "B got {got_presence} of 100 presence frames");
+        assert!(got_edit, "the edit reached B");
     }
 
     #[tokio::test]

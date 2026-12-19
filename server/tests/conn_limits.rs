@@ -314,6 +314,9 @@ async fn a_member_that_stops_reading_its_socket_is_closed() {
         socket_idle_limit: Duration::from_secs(1),
         frames_per_conn_per_sec: 1000,
         bytes_per_conn_per_sec: 64 << 20,
+        // The room's budget at the writer's own rate, which `settle` would
+        // set, so the writer is held back by the reader alone.
+        room_bytes_per_sec: 64 << 20,
         ..small_limits()
     })
     .await;
@@ -336,4 +339,46 @@ async fn a_member_that_stops_reading_its_socket_is_closed() {
     }
     assert_eq!(state.live_connections(), 0, "a member that stopped reading is still connected");
     drop(reader);
+}
+
+/// A frame the room's inbound budget holds back waits in its connection's
+/// reader, which stops reading that socket until the room can take it. The
+/// connection has sent a whole message, so the idle deadline must not close
+/// it for that wait, however long, and must still close it once it goes
+/// quiet afterwards.
+#[tokio::test]
+async fn a_frame_held_by_the_rooms_budget_is_not_idleness() {
+    let server = spawn(runa_server::config::Config {
+        socket_idle_limit: Duration::from_secs(1),
+        frames_per_conn_per_sec: 1000,
+        bytes_per_conn_per_sec: 64 << 20,
+        room_bytes_per_sec: 128 * 1024,
+        ..small_limits()
+    })
+    .await;
+    let (mut ws, room) = joined_peer(&server).await;
+    let presence = |len: usize| {
+        let mut f = header(&room, 0x06);
+        f.resize(len, 0x41);
+        Message::Binary(f.into())
+    };
+    // The first frame spends the room's whole burst, one frame's worth; the
+    // second then waits about three seconds for the budget to refill at
+    // 128 KiB a second, three times the idle limit, and the PING behind it
+    // is not read until it has.
+    ws.send(presence(1024 * 1024)).await.unwrap();
+    ws.send(presence(384 * 1024)).await.unwrap();
+    ws.send(ping(&room, 0)).await.unwrap();
+    let t0 = tokio::time::Instant::now();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
+            Err(_) => panic!("no PONG within 10 s"),
+            Ok(Some(Ok(Message::Binary(b)))) if b[3] == FT_PONG => break,
+            Ok(Some(Ok(Message::Close(c)))) => panic!("closed after {:?} while its frame was held: {c:?}", t0.elapsed()),
+            Ok(None) | Ok(Some(Err(_))) => panic!("dropped after {:?} while its frame was held", t0.elapsed()),
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+    assert!(t0.elapsed() > Duration::from_secs(2), "held for only {:?}, too close to the idle limit", t0.elapsed());
+    assert_eq!(closed_within(&mut ws, 4).await, Some(Some(IDLE)), "quiet after its hold, and not closed as idle");
 }

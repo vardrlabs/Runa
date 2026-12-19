@@ -24,6 +24,7 @@ use crate::runar::room::{PeerKx, TtlKind};
 use crate::error::WireCode;
 use crate::gjallarhorn;
 use crate::heimdall::ratelimit::RateLimiter;
+use crate::heimdall::roombudget::Share;
 use crate::runar::log::LogEntry;
 use crate::runar::room::{
     JoinError, PurgeAckStatus, ReRoot, Room, RoomState,
@@ -32,10 +33,6 @@ use crate::surtr;
 use crate::AppState;
 
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
-/// Slot count only. The real bound on a peer's outbound queue is
-/// `max_queued_bytes_per_conn`, enforced by `PeerTx`: 512 slots of
-/// `max_frame_bytes` each would be 128 MiB that nothing accounts for.
-const OUTBOUND_CAPACITY: usize = 512;
 
 fn json_frame(room_id: [u8; 16], frame_type: u8, body: &impl Serialize) -> Bytes {
     let header = Header::new(frame_type, room_id, 0, [0; 4], 0);
@@ -449,7 +446,14 @@ async fn run_connection(
         _ => None,
     };
 
-    let (tx, mut rx) = mpsc::channel::<Bytes>(OUTBOUND_CAPACITY);
+    // The real bound on a peer's outbound queue is
+    // `max_queued_bytes_per_conn`, enforced by `PeerTx`, which charges every
+    // frame a slot's worth of overhead. Slots are sized so they never run out
+    // first: with a fixed 512, one member's extra connections could fill them
+    // with tiny frames while the byte count looked empty, and the peer was
+    // dropped. The channel allocates slots as they are used.
+    let (tx, mut rx) =
+        mpsc::channel::<Bytes>(crate::runar::room::slots_for(cfg.max_queued_bytes_per_conn));
     let peer_tx = crate::runar::room::PeerTx::new(tx, cfg.max_queued_bytes_per_conn)
         .with_indexes(join.indexed);
     let queue_meter = peer_tx.meter();
@@ -579,6 +583,13 @@ async fn run_connection(
     }
 
     let limits = ConnLimits::new(&cfg);
+    let budget = room.inbound(&cfg);
+    let mut share = Share::new(std::time::Instant::now());
+    // A frame this connection sent that the room's budget cannot take yet,
+    // and when to ask again. While one is held this connection's socket is
+    // not read, so its own TCP window pushes back on the sender and frames
+    // keep their order; what is queued for it is still written out.
+    let mut held: Option<(Bytes, tokio::time::Instant)> = None;
     let mut conn_ok: ConnResult = Ok(());
     // One sync replay in flight per connection. Each DOC_SYNC_REQ can pull the
     // whole room log, so letting them queue turns one small frame into an
@@ -608,7 +619,7 @@ async fn run_connection(
             // checked, so a connection whose presence frames waited unread
             // behind a slow write is not closed as idle when both are ready.
             biased;
-            inbound = stream.next() => {
+            inbound = stream.next(), if held.is_none() => {
                 match inbound {
                     Some(Ok(Message::Binary(data))) => {
                         idle.as_mut().reset(tokio::time::Instant::now() + cfg.socket_idle_limit);
@@ -627,38 +638,7 @@ async fn run_connection(
                             conn_ok = Err(WireCode::RateLimited);
                             break;
                         }
-                        match process_frame(&state, &room, peer_id, &data, &sync_slot, &vote_budget, caps, &mut direct).await {
-                            Ok(()) => {}
-                            Err(Some(code)) => { conn_ok = Err(code); break; }
-                            Err(None) => {}
-                        }
-                        // Written straight to this socket, in order, rather
-                        // than through the peer's outbound queue. That queue
-                        // refuses a frame when it is full and the peer is
-                        // dropped, and during a large log replay it is full:
-                        // a client typing through its own sync would be
-                        // dropped, reconnect, replay, and be dropped again.
-                        // Awaiting the write also paces this reader to its
-                        // own socket, which is the backpressure it should
-                        // have.
-                        let mut direct_write_failed = false;
-                        for frame in direct.drain(..) {
-                            match timeout(write_limit, sink.send(Message::Binary(frame))).await {
-                                Ok(Ok(())) => {}
-                                Ok(Err(_)) => {
-                                    direct_write_failed = true;
-                                    break;
-                                }
-                                Err(_) => {
-                                    write_stalled = true;
-                                    direct_write_failed = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if direct_write_failed {
-                            break;
-                        }
+                        held = Some((data, tokio::time::Instant::now()));
                     }
                     Some(Ok(Message::Text(_))) => {
                         conn_ok = Err(WireCode::ProtocolError);
@@ -676,10 +656,16 @@ async fn run_connection(
                     Some(Err(_)) | None => break,
                 }
             }
-            () = &mut idle => {
+            // Not while a frame is held: this connection has sent a whole
+            // message and its socket is not being read, so nothing it could
+            // hold grows, and the room's budget always takes the frame in the
+            // end (one frame never costs more than the burst). The deadline
+            // starts again once the room takes it, below.
+            () = &mut idle, if held.is_none() => {
                 conn_ok = Err(WireCode::Idle);
                 break;
             }
+            _ = tokio::time::sleep_until(held.as_ref().map_or_else(tokio::time::Instant::now, |h| h.1)), if held.is_some() => {}
             outbound = rx.recv() => {
                 match outbound {
                     Some(bytes) => {
@@ -735,6 +721,57 @@ async fn run_connection(
                 }
             }
         }
+
+        let Some((data, _)) = held.take() else {
+            continue;
+        };
+        // The room's inbound budget, shared by all of its connections, for
+        // every frame that reaches anyone else (ADR 0017). A frame it cannot
+        // take yet is held, never refused: see `heimdall::roombudget`.
+        if reaches_others(&data) {
+            let cost = data.len() + crate::runar::room::RELAY_OVERHEAD;
+            if let Err(wait) = budget.take(&mut share, cost, room.peer_count(), std::time::Instant::now()) {
+                held = Some((data, tokio::time::Instant::now() + wait));
+                continue;
+            }
+        }
+        // Closed while the frame waited: it is dropped like any other frame
+        // sent after the last error was queued.
+        if final_error.get().is_some() {
+            continue;
+        }
+        // The room has taken the frame, which is progress however long it
+        // was held: a hold must not leave the deadline nearly spent.
+        idle.as_mut().reset(tokio::time::Instant::now() + cfg.socket_idle_limit);
+        match process_frame(&state, &room, peer_id, &data, &sync_slot, &vote_budget, caps, &mut direct).await {
+            Ok(()) => {}
+            Err(Some(code)) => { conn_ok = Err(code); break; }
+            Err(None) => {}
+        }
+        // Written straight to this socket, in order, rather than through the
+        // peer's outbound queue. That queue refuses a frame when it is full
+        // and the peer is dropped, and during a large log replay it is full:
+        // a client typing through its own sync would be dropped, reconnect,
+        // replay, and be dropped again. Awaiting the write also paces this
+        // reader to its own socket, which is the backpressure it should have.
+        let mut direct_write_failed = false;
+        for frame in direct.drain(..) {
+            match timeout(write_limit, sink.send(Message::Binary(frame))).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    direct_write_failed = true;
+                    break;
+                }
+                Err(_) => {
+                    write_stalled = true;
+                    direct_write_failed = true;
+                    break;
+                }
+            }
+        }
+        if direct_write_failed {
+            break;
+        }
     }
 
     // A client that is not reading would not take the close frame either.
@@ -760,6 +797,16 @@ async fn run_connection(
         room.mark_state(RoomState::Draining);
     }
     conn_ok
+}
+
+/// Whether a frame is relayed or answered to anyone but its sender, and so
+/// counts against the room's inbound budget. PING, DOC_SYNC_REQ and
+/// PURGE_ACK are answered to the sender alone (a purge's PURGE goes out
+/// once, to everyone, whoever acked last) and stay under the connection's own
+/// limit only, so a liveness check is never held behind someone else's
+/// flood. Anything unreadable is counted.
+fn reaches_others(data: &[u8]) -> bool {
+    !matches!(data.get(3), Some(&(FT_PING | FT_DOC_SYNC_REQ | FT_PURGE_ACK)))
 }
 
 /// Frames whose bodies are ciphertext under an epoch's content key. Only these
@@ -870,7 +917,9 @@ async fn process_frame(
         }
 
         FT_AWARENESS => {
-            room.broadcast(&frame_bytes, Some(sender)).await;
+            // Lossy: skipped for a peer whose queue is busy, never a reason
+            // to drop it (ADR 0017).
+            room.relay_presence(&frame_bytes, sender);
             Ok(())
         }
 
@@ -1173,10 +1222,6 @@ fn send_direct(room: &Room, target: [u8; 16], payload: Bytes) {
     }
 }
 
-/// The most a relayed frame grows by: the sender, and the log index for a
-/// connection that asked for indexes.
-const ENVELOPE_BYTES: usize = 24;
-
 /// How long a replay may make no progress, at 20 ms a try, before it decides
 /// the reader has stopped draining and gives up.
 const REPLAY_PATIENCE: u32 = 600;
@@ -1185,14 +1230,18 @@ const REPLAY_PATIENCE: u32 = 600;
 /// log a step at a time and only as much as the connection's queue has room
 /// for (`RoomLog::replay_step`). While it waits it holds nothing, so an entry
 /// a snapshot drops from the log is freed at once instead of staying alive
-/// here outside the budget.
+/// here outside the budget. It uses only the half of the queue presence may
+/// use too (`PeerTx::try_send_lossy`), so an edit or a removal frame relayed
+/// while it runs never finds the queue full. Each entry is counted with the
+/// most a relayed frame grows by: the queue's per-frame charge, the sender,
+/// and the log index for a connection that asked for indexes.
 async fn replay(room: &Room, sender: [u8; 16], tx: &crate::runar::room::PeerTx, from_index: u64, end: u64) {
     use crate::runar::log::ReplayStep;
     let mut next = from_index;
     let mut first = true;
     let mut stalled = 0u32;
     loop {
-        let step = room.log.read().unwrap().replay_step(next, end, first, tx.free_bytes(), ENVELOPE_BYTES, 64);
+        let step = room.log.read().unwrap().replay_step(next, end, first, tx.lossy_free_bytes(), crate::runar::room::RELAY_OVERHEAD, 64);
         // Read before this check, so nothing in `step` was written after a
         // commit that removed the sender: if the commit had happened first,
         // the sender would not be live here. The log guard is already
@@ -1205,7 +1254,7 @@ async fn replay(room: &Room, sender: [u8; 16], tx: &crate::runar::room::PeerTx, 
             ReplayStep::Done => return,
             ReplayStep::Wait => false,
             ReplayStep::Snapshot { entry, resume_at } => {
-                let sent = tx.try_send(envelop_entry(&entry, None)).is_ok();
+                let sent = tx.try_send_lossy(envelop_entry(&entry, None));
                 if sent {
                     next = resume_at;
                     first = false;
@@ -1217,7 +1266,7 @@ async fn replay(room: &Room, sender: [u8; 16], tx: &crate::runar::room::PeerTx, 
                 for (i, entry) in entries.iter().enumerate() {
                     let at = first_index + i as u64;
                     let index = (tx.indexed && entry.frame_type == FT_DOC_UPDATE).then_some(at);
-                    if tx.try_send(envelop_entry(entry, index)).is_err() {
+                    if !tx.try_send_lossy(envelop_entry(entry, index)) {
                         break;
                     }
                     next = at + 1;
@@ -1722,6 +1771,22 @@ mod replay_tests {
         let indexes: Vec<u64> = got.iter().filter_map(|(_, i)| *i).collect();
         assert_eq!(indexes, (0..40).collect::<Vec<_>>());
         assert!(!got.iter().any(|(ft, _)| *ft == FT_SNAPSHOT));
+    }
+
+    #[tokio::test]
+    async fn a_replay_leaves_the_live_half_of_the_queue_free() {
+        // The replay reads from the log only as much as its queue has room
+        // for (S3), and only in the half presence may use too (ADR 0017), so
+        // an edit relayed while it waits for the reader still fits. Filling
+        // the whole queue got the reader dropped by the first live edit.
+        let r = room();
+        let (writer, _kept) = written(&r, 16);
+        let reader = replaying(&r, 4 * (ENTRY + crate::runar::room::RELAY_OVERHEAD)).await;
+        for i in 0..2u8 {
+            let live = frame(FT_DOC_UPDATE, &vec![0xE0 | i; ENTRY]);
+            r.append_update(&live, writer, 0).unwrap().unwrap();
+            assert!(r.sender_for(&reader.id).is_some(), "live edit {i} found the queue full and the reader was dropped");
+        }
     }
 
     #[tokio::test]
