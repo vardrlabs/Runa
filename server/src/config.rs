@@ -11,6 +11,32 @@ pub const DEFAULT_MAX_ROOMS: usize = 512;
 /// which is not a budget anyone can plan a host around.
 pub const DEFAULT_TOTAL_LOG_BYTES: u64 = 512 * 1024 * 1024;
 
+/// How long a write to an HTTP connection may make no progress. A reader
+/// that is still reading moves the write along every time its window opens,
+/// so this never cuts a slow download: the 3.3 MB editor bundle over a Tor
+/// circuit at 20 KB/s takes nearly three minutes and is never idle for more
+/// than a second or two. Thirty seconds without one byte leaving is longer
+/// than a mobile handover, a congested Tor circuit or a TCP retransmission
+/// backoff stalls an honest client, and nginx's equivalent is the same order
+/// (60 s). A client that has stopped reading costs a descriptor and its
+/// buffers for this long, then nothing.
+pub const DEFAULT_HTTP_WRITE_STALL: Duration = Duration::from_secs(30);
+
+/// HTTP connections each listener serves at once. A page load is one HTML
+/// page and a few dozen assets over at most six connections per browser,
+/// and behind Caddy almost every answer leaves for Caddy's side of the
+/// loopback in a millisecond, so honest use sits far below this. Each held
+/// connection is counted at `HTTP_CONN_BYTES` in the memory ceiling.
+pub const DEFAULT_MAX_HTTP_CONNECTIONS: usize = 128;
+
+/// HTTP connections one client may hold on one listener. A browser opens at
+/// most six to one host; this leaves room for several people behind one
+/// address and for a burst of asset requests forwarded by a proxy over
+/// HTTP/2, while one client alone can take no more than a quarter of the
+/// listener. On the onion listener one client is one Tor circuit, so filling
+/// the listener means building circuits, which Tor's proof of work prices.
+pub const DEFAULT_MAX_HTTP_CONNS_PER_IP: usize = 32;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind_addr: String,
@@ -40,6 +66,25 @@ pub struct Config {
     /// Without it a client could hold a half-sent request head, and the
     /// buffer behind it, for as long as it liked.
     pub http_header_timeout: Duration,
+    /// How long a write to an HTTP connection may wait with no byte going
+    /// out before the connection is dropped. It bounds a client that sends a
+    /// request and never reads the answer, which no other limit does: the
+    /// header timeout is not running while an answer is being written. A
+    /// slow reader that is still reading is never cut, however long the
+    /// download takes.
+    pub http_write_stall: Duration,
+    /// Concurrent HTTP connections each listener serves, counted from accept
+    /// until the connection closes or becomes a websocket. Past it a new
+    /// connection is closed at once. Each listener has its own, so a flood on
+    /// the onion listener cannot shut the clearnet one, and the other way
+    /// round.
+    pub max_http_connections: usize,
+    /// Concurrent HTTP connections one client may hold on a listener: one
+    /// address on a listener the client reaches directly, one Tor circuit on
+    /// the onion listener. Behind a trusted proxy the clearnet listener only
+    /// sees the proxy, so there it counts the requests one forwarded address
+    /// has in flight instead.
+    pub max_http_conns_per_ip: usize,
     pub auth_attempts_per_room_per_min: u32,
     pub auth_attempts_per_ip_per_min: u32,
     /// Concurrent websocket connections one address may hold. Offices, schools
@@ -126,6 +171,9 @@ impl Default for Config {
             auth_floor: Duration::from_millis(250),
             http_request_timeout: Duration::from_secs(10),
             http_header_timeout: Duration::from_secs(10),
+            http_write_stall: DEFAULT_HTTP_WRITE_STALL,
+            max_http_connections: DEFAULT_MAX_HTTP_CONNECTIONS,
+            max_http_conns_per_ip: DEFAULT_MAX_HTTP_CONNS_PER_IP,
             auth_attempts_per_room_per_min: 5,
             auth_attempts_per_ip_per_min: 30,
             max_conns_per_ip: 64,
@@ -199,6 +247,17 @@ impl Config {
             c.max_queued_bytes_per_conn = kb.saturating_mul(1024);
         }
         c.max_connections = env::<usize>("RUNA_MAX_CONNECTIONS", c.max_connections).max(1);
+        if let Some(secs) =
+            std::env::var("RUNA_HTTP_WRITE_STALL_SECS").ok().and_then(|v| v.parse::<u64>().ok())
+        {
+            c.http_write_stall = Duration::from_secs(secs);
+        }
+        c.max_http_connections = env("RUNA_MAX_HTTP_CONNECTIONS", c.max_http_connections);
+        // As for websockets: one client may take at most a quarter of the
+        // listener unless told otherwise.
+        let http_per_ip_default =
+            c.max_http_conns_per_ip.min((c.max_http_connections / 4).max(1));
+        c.max_http_conns_per_ip = env("RUNA_MAX_HTTP_CONNS_PER_IP", http_per_ip_default);
         // One address may take at most a quarter of the connection ceiling, so
         // no single office, carrier or attacker can fill it alone.
         let per_ip_default = c.max_conns_per_ip.min((c.max_connections / 4).max(1));
@@ -247,6 +306,12 @@ impl Config {
         // writer keeping to its own limit would be held back by the room.
         c.room_bytes_per_sec =
             c.room_bytes_per_sec.clamp(c.bytes_per_conn_per_sec, u64::from(u32::MAX) / 2);
+        // Under five seconds a congested but honest client would be cut off;
+        // past ten minutes the limit no longer bounds anything.
+        c.http_write_stall = c.http_write_stall.clamp(Duration::from_secs(5), Duration::from_secs(600));
+        // A listener needs a few connections for even one page load to work.
+        c.max_http_connections = c.max_http_connections.max(8);
+        c.max_http_conns_per_ip = c.max_http_conns_per_ip.clamp(1, c.max_http_connections);
     }
 
     /// The most all of one room's connections may send at once: twice the
@@ -286,7 +351,10 @@ impl Config {
     /// outside the queue while it waits, and retained history is the log
     /// budget, plus the 56-byte record and allocation of every entry. The
     /// registry also remembers every room it ended for fifteen minutes, up to
-    /// `tombstone_cap` of them with the live rooms.
+    /// `tombstone_cap` of them with the live rooms. Each listener may also
+    /// hold `max_http_connections` HTTP connections, at `HTTP_CONN_BYTES`
+    /// each, until they finish, become websockets or stop taking their
+    /// answer for `http_write_stall`.
     pub fn worst_case_bytes(&self) -> u64 {
         const MIB: u64 = 1024 * 1024;
         let per_conn = self.max_queued_bytes_per_conn as u64 + 3 * self.transport_message_cap() as u64;
@@ -295,9 +363,22 @@ impl Config {
             + self.max_total_log_bytes / 10 * 14
             + self.max_connections as u64 * per_conn
             + tombstones
+            + self.http_listeners() * self.max_http_connections as u64 * HTTP_CONN_BYTES
+    }
+
+    /// The clearnet listener, and the onion listener if there is one.
+    pub fn http_listeners(&self) -> u64 {
+        1 + u64::from(self.onion_bind.is_some())
     }
 }
 
+/// What one HTTP connection can make the process hold while its answer is
+/// being written: hyper's buffers, a static file's 64 KiB read buffer, the
+/// task and its timers. 1,000 held downloads of the editor bundle measured
+/// about 175 KB each on macOS, the most of any kind of held connection
+/// (pipelined small answers measured about 50 KB). Like the websocket term,
+/// this leaves out the kernel's socket buffers.
+pub const HTTP_CONN_BYTES: u64 = 192 * 1024;
 /// See `Config::transport_message_cap`.
 const TRANSPORT_SLACK: usize = 8 * 1024;
 /// The process before anyone connects.
@@ -369,6 +450,10 @@ mod tests {
             max_rooms: get("RUNA_MAX_ROOMS") as usize,
             max_connections: get("RUNA_MAX_CONNECTIONS") as usize,
             max_queued_bytes_per_conn: get("RUNA_MAX_QUEUE_KB") as usize * 1024,
+            max_http_connections: get("RUNA_MAX_HTTP_CONNECTIONS") as usize,
+            // The reference deployment runs the onion listener too
+            // (`RUNA_ONION=1`), and each listener has its own HTTP budget.
+            onion_bind: Some("127.0.0.1:3080".into()),
             ..super::Config::default()
         };
         let asked = c.max_queued_bytes_per_conn;
@@ -410,6 +495,7 @@ mod tests {
             max_rooms: get("RUNA_MAX_ROOMS") as usize,
             max_connections: get("RUNA_MAX_CONNECTIONS") as usize,
             max_queued_bytes_per_conn: get("RUNA_MAX_QUEUE_KB") as usize * 1024,
+            max_http_connections: get("RUNA_MAX_HTTP_CONNECTIONS") as usize,
             ..super::Config::default()
         };
         let asked = c.max_queued_bytes_per_conn;
@@ -446,6 +532,38 @@ mod tests {
         high.settle();
         assert_eq!(high.room_bytes_per_sec, 64 * MIB);
         assert_eq!(high.room_burst_bytes(), 2 * MIB, "a faster room still bursts no more than half a queue");
+    }
+
+    #[test]
+    fn the_http_limits_are_kept_in_a_range_that_bounds_something() {
+        use std::time::Duration;
+        let mut c = super::Config {
+            http_write_stall: Duration::from_secs(1),
+            max_http_connections: 0,
+            max_http_conns_per_ip: 1000,
+            ..super::Config::default()
+        };
+        c.settle();
+        assert_eq!(c.http_write_stall, Duration::from_secs(5), "an honest client gets a few seconds of stall");
+        assert_eq!(c.max_http_connections, 8, "a listener can always serve a page load");
+        assert_eq!(c.max_http_conns_per_ip, 8, "one client never gets more than the listener");
+        let mut long = super::Config { http_write_stall: Duration::from_secs(86_400), ..super::Config::default() };
+        long.settle();
+        assert_eq!(long.http_write_stall, Duration::from_secs(600));
+        let mut usual = super::Config::default();
+        usual.settle();
+        assert_eq!(
+            (usual.http_write_stall, usual.max_http_connections, usual.max_http_conns_per_ip),
+            (Duration::from_secs(30), 128, 32),
+            "the defaults are left alone"
+        );
+        // Each listener counts in the memory ceiling.
+        let onion = super::Config { onion_bind: Some("127.0.0.1:3080".into()), ..usual.clone() };
+        assert_eq!(
+            onion.worst_case_bytes() - usual.worst_case_bytes(),
+            128 * super::HTTP_CONN_BYTES,
+            "the onion listener adds its own HTTP budget"
+        );
     }
 
     #[test]

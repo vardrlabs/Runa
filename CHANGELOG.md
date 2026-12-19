@@ -58,6 +58,12 @@ section, so this file is not documentation of the release, it is part of it.
 
 ### Fixed
 
+- **A local connection that said nothing no longer holds up Tor visitors.**
+  The onion listener read each connection's PROXY line before it accepted the
+  next one, so one connection from the box that sent nothing delayed every
+  onion visitor behind it by two seconds. It now reads the line in each
+  connection's own task. Only a process on the server itself could do this:
+  the listener takes connections from loopback only.
 - **The deploy never actually let unattended-upgrades patch Caddy.** 0.5.4
   checked where Caddy comes from with `apt-cache policy caddy | grep -q`, and
   the deploy runs under `pipefail`. `grep -q` stops at the first match,
@@ -89,6 +95,28 @@ section, so this file is not documentation of the release, it is part of it.
 
 ### Security
 
+- **A client that never read its answer could keep its connection open for
+  good.** Once a request's headers were in, nothing limited how long the
+  answer could take to go out, so a client that asked for something and then
+  stopped reading held the connection, and for a static file a second file
+  descriptor, until the process exited. Enough of them used up the descriptors
+  both listeners share, and then nobody could load the page, join a room or
+  bring a room back after a restart until the client let go. Rooms already
+  open kept working. Every release had this, and through the onion listener
+  Tor connects straight to RÚNA, so Caddy was no buffer there. Now a write
+  that makes no progress for 30 seconds drops the connection
+  (`RUNA_HTTP_WRITE_STALL_SECS`); a slow reader who is still reading is never
+  cut, however long the download takes. Each listener also serves at most 128
+  HTTP connections at once (`RUNA_MAX_HTTP_CONNECTIONS`), and one client at
+  most 32 of them (`RUNA_MAX_HTTP_CONNS_PER_IP`), so a flood on one listener
+  leaves the other serving and stays far below the descriptor limit. On the
+  onion listener a client is a Tor circuit, and the deploy now has tor tear
+  down a circuit that opens more than 64 streams at once. Behind Caddy, where
+  every connection comes from Caddy, a client is its forwarded address and
+  gets a `429` past its share of requests in flight. The memory ceiling in
+  `deploy/runa.env`, `docs/DEPLOY.md` and the server's `worst_case_mib` now
+  counts these connections. The shipped values work out to about 1679 MB with
+  the onion service on, still under `MemoryHigh=1700M`.
 - **One member with extra connections could knock other members off a room.**
   The server drops a member whose outgoing queue is full, because a member
   who misses an edit or a removal would silently fall out of step. Each
@@ -231,7 +259,8 @@ section, so this file is not documentation of the release, it is part of it.
 - **Requests to the API are held to a size and a deadline.** A request body
   can now be at most 80 KiB, which still fits the largest restart ticket, and
   once its headers are in, every `/api` request has ten seconds for its body to
-  arrive and its answer to go out. Until now a body could be up to 1 MiB and
+  arrive and its answer to be ready. Sending the answer is covered by the write
+  limit below. Until now a body could be up to 1 MiB and
   take as long as it liked. This shipped first in 0.5.5.
 - **A connection can no longer hold memory by never finishing its request.**
   The HTTP server hyper needs a timer to enforce its header timeout, and the

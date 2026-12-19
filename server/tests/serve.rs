@@ -342,3 +342,258 @@ async fn a_stop_is_not_held_open_by_an_unfinished_request() {
         .unwrap();
     assert!(TcpStream::connect(addr).await.is_err(), "no new connections after the stop");
 }
+
+// ---- answers nobody reads, and how many connections one client holds ----
+
+const WRITE_STALL: Duration = Duration::from_millis(600);
+
+/// A web root holding one large file, under this build's own target folder.
+/// The file is larger than any socket buffer, so a client that does not read
+/// it leaves the server's write waiting.
+fn big_dist() -> (String, usize) {
+    const LEN: usize = 8 * 1024 * 1024;
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("serve-dist");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("big.bin");
+    if std::fs::metadata(&file).map(|m| m.len() as usize).ok() != Some(LEN) {
+        // Tests run at once: each writes its own copy and renames it in.
+        let tmp = dir.join(format!("big.bin.{}", hex::encode(random::<8>())));
+        std::fs::write(&tmp, vec![b'x'; LEN]).unwrap();
+        std::fs::rename(&tmp, &file).unwrap();
+    }
+    (dir.to_string_lossy().into_owned(), LEN)
+}
+
+fn stall_cfg() -> runa_server::config::Config {
+    runa_server::config::Config { dist_dir: big_dist().0, http_write_stall: WRITE_STALL, ..cfg() }
+}
+
+/// Opens a connection that asks for the large file and never reads.
+async fn unread_download(addr: SocketAddr, preface: &str, extra_headers: &str) -> TcpStream {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(format!("{preface}GET /big.bin HTTP/1.1\r\nHost: localhost\r\n{extra_headers}\r\n").as_bytes())
+        .await
+        .unwrap();
+    s
+}
+
+#[tokio::test]
+async fn a_download_nobody_reads_is_closed_at_the_write_deadline() {
+    let (_, len) = big_dist();
+    let addr = spawn(AppState::new(stall_cfg())).await;
+    let mut s = unread_download(addr, "", "").await;
+    // Not one byte read for several deadlines, then read what is left.
+    tokio::time::sleep(WRITE_STALL * 4).await;
+    let (got, closed) = read_until_closed(&mut s, Duration::from_secs(5)).await;
+    assert!(closed, "a connection whose answer is never read must be closed");
+    assert!(got.len() < len, "the server gave up on the answer; it did not finish it ({} bytes)", got.len());
+}
+
+#[tokio::test]
+async fn pipelined_answers_nobody_reads_are_closed_at_the_write_deadline() {
+    let addr = spawn(AppState::new(runa_server::config::Config { http_write_stall: WRITE_STALL, ..cfg() })).await;
+    // A small receive buffer, as an attacker would pick, and far more
+    // answers than the socket buffers hold. Written from a task of its own:
+    // once the server stops reading, this write waits too.
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_recv_buffer_size(4096).unwrap();
+    let s = sock.connect(addr).await.unwrap();
+    let (mut rd, mut wr) = s.into_split();
+    const REQUESTS: usize = 20_000;
+    let writer = tokio::spawn(async move {
+        let one = b"GET /version HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let all: Vec<u8> = one.iter().copied().cycle().take(one.len() * REQUESTS).collect();
+        wr.write_all(&all).await
+    });
+    tokio::time::sleep(WRITE_STALL * 4).await;
+    let mut got = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let closed = loop {
+        match tokio::time::timeout(Duration::from_secs(5), rd.read(&mut buf)).await {
+            Err(_) => break false,
+            Ok(Ok(0)) | Ok(Err(_)) => break true,
+            Ok(Ok(n)) => got.extend_from_slice(&buf[..n]),
+        }
+    };
+    let answered = got.windows(12).filter(|w| w == b"HTTP/1.1 200").count();
+    assert!(closed, "the connection was not closed");
+    assert!(answered < REQUESTS / 2, "{answered} of {REQUESTS} answered: the server never gave up");
+    writer.abort();
+}
+
+#[tokio::test]
+async fn a_slow_reader_that_keeps_reading_gets_the_whole_file() {
+    let (_, len) = big_dist();
+    let addr = spawn(AppState::new(stall_cfg())).await;
+    let mut s = unread_download(addr, "", "Connection: close\r\n").await;
+    // Well under the server's pace, for far longer than the deadline in all,
+    // but never pausing as long as the deadline.
+    let started = Instant::now();
+    let mut got = 0usize;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await.unwrap() {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) => panic!("cut off after {got} bytes: {e}"),
+        }
+        tokio::time::sleep(WRITE_STALL / 6).await;
+    }
+    assert!(got > len, "the whole file and its head arrived ({got} bytes)");
+    assert!(started.elapsed() > WRITE_STALL * 2, "the download took longer than the deadline in all");
+}
+
+#[tokio::test]
+async fn a_websocket_outlives_the_write_deadline() {
+    let addr = spawn(AppState::new(runa_server::config::Config { http_write_stall: WRITE_STALL, ..cfg() })).await;
+    let k = create(addr).await;
+    let url = format!("ws://{addr}/socket/{}", k.hex);
+    let (mut ws, _) = tokio_tungstenite::connect_async(url.into_client_request().unwrap()).await.unwrap();
+    ws.send(join_frame(&k)).await.unwrap();
+    assert!(next_ft(&mut ws, 0x02).await.is_some(), "joined");
+    tokio::time::sleep(WRITE_STALL * 3).await;
+    ws.send(Message::Ping(vec![1u8].into())).await.unwrap();
+    let pong = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Pong(_))) => return true,
+                Some(Ok(_)) => continue,
+                _ => return false,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(pong, "the upgraded connection is the websocket layer's to close, not the HTTP deadline's");
+}
+
+/// True when the server closes `s` straight away without answering.
+async fn refused_at_once(s: &mut TcpStream) -> bool {
+    let (got, closed) = read_until_closed(s, Duration::from_millis(300)).await;
+    closed && got.is_empty()
+}
+
+#[tokio::test]
+async fn a_listener_closes_new_connections_past_its_cap() {
+    let c = runa_server::config::Config {
+        http_header_timeout: Duration::from_secs(30),
+        max_http_connections: 4,
+        max_http_conns_per_ip: 4,
+        ..cfg()
+    };
+    let addr = spawn(AppState::new(c)).await;
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(TcpStream::connect(addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut extra = TcpStream::connect(addr).await.unwrap();
+    assert!(refused_at_once(&mut extra).await, "a fifth connection is closed at once");
+    for s in &mut held {
+        assert!(!refused_at_once(s).await, "the four already open are left alone");
+    }
+    // One closes, and its place is free again.
+    drop(held.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET /version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+    let (got, _) = read_until_closed(&mut s, Duration::from_secs(5)).await;
+    assert!(got.starts_with(b"HTTP/1.1 200"), "{:?}", String::from_utf8_lossy(&got));
+}
+
+#[tokio::test]
+async fn one_address_cannot_take_more_than_its_share_of_a_listener() {
+    let c = runa_server::config::Config {
+        http_header_timeout: Duration::from_secs(30),
+        max_http_connections: 16,
+        max_http_conns_per_ip: 2,
+        ..cfg()
+    };
+    let addr = spawn(AppState::new(c)).await;
+    let a = TcpStream::connect(addr).await.unwrap();
+    let b = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut third = TcpStream::connect(addr).await.unwrap();
+    assert!(refused_at_once(&mut third).await, "a third connection from one address is closed at once");
+    drop((a, b));
+}
+
+#[tokio::test]
+async fn one_tor_circuit_cannot_take_more_than_its_share_of_the_onion_listener() {
+    let c = runa_server::config::Config {
+        http_header_timeout: Duration::from_secs(30),
+        max_http_connections: 16,
+        max_http_conns_per_ip: 2,
+        ..cfg()
+    };
+    let addr = spawn_onion(AppState::new(c)).await;
+    let mut held = Vec::new();
+    for port in [4001, 4002] {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("PROXY TCP6 fc00:dead:beef:4dad::d1 ::1 {port} 80\r\n").as_bytes()).await.unwrap();
+        held.push(s);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut third = TcpStream::connect(addr).await.unwrap();
+    third.write_all(b"PROXY TCP6 fc00:dead:beef:4dad::d1 ::1 4003 80\r\n").await.unwrap();
+    assert!(refused_at_once(&mut third).await, "a third stream on one circuit is closed at once");
+    let res = via_tor(
+        addr,
+        "fc00:dead:beef:4dad::d2",
+        "GET /version HTTP/1.1\r\nHost: x.onion\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(res.starts_with("HTTP/1.1 200"), "another circuit is served: {res}");
+    drop(held);
+}
+
+#[tokio::test]
+async fn behind_a_proxy_one_forwarded_client_cannot_hold_more_than_its_share() {
+    // A write limit long enough that the two held answers are still held
+    // when the third request comes, however slow the machine.
+    let c = runa_server::config::Config {
+        trusted_proxy: true,
+        max_http_conns_per_ip: 2,
+        http_write_stall: Duration::from_secs(30),
+        ..stall_cfg()
+    };
+    let addr = spawn(AppState::new(c)).await;
+    // The proxy is one peer: every connection comes from it. Two answers held
+    // unread for one forwarded client.
+    let a = unread_download(addr, "", "X-Forwarded-For: 203.0.113.7\r\n").await;
+    let b = unread_download(addr, "", "X-Forwarded-For: 203.0.113.7\r\n").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let req = |xff: &str| {
+        format!("GET /version HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: {xff}\r\nConnection: close\r\n\r\n")
+    };
+    let mut third = TcpStream::connect(addr).await.unwrap();
+    third.write_all(req("203.0.113.7").as_bytes()).await.unwrap();
+    let (got, _) = read_until_closed(&mut third, Duration::from_secs(5)).await;
+    assert!(got.starts_with(b"HTTP/1.1 429"), "{:?}", String::from_utf8_lossy(&got));
+    let mut other = TcpStream::connect(addr).await.unwrap();
+    other.write_all(req("203.0.113.8").as_bytes()).await.unwrap();
+    let (got, _) = read_until_closed(&mut other, Duration::from_secs(5)).await;
+    assert!(got.starts_with(b"HTTP/1.1 200"), "another client is served: {:?}", String::from_utf8_lossy(&got));
+    drop((a, b));
+}
+
+#[tokio::test]
+async fn an_honest_tor_connection_is_not_delayed_behind_silent_ones() {
+    let addr = spawn_onion(AppState::new(cfg())).await;
+    // Local connections that never send their PROXY line.
+    let mut silent = Vec::new();
+    for _ in 0..3 {
+        silent.push(TcpStream::connect(addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = Instant::now();
+    let res = via_tor(
+        addr,
+        "fc00:dead:beef:4dad::e1",
+        "GET /version HTTP/1.1\r\nHost: x.onion\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(res.starts_with("HTTP/1.1 200"), "{res}");
+    assert!(started.elapsed() < Duration::from_secs(1), "answered after {:?}", started.elapsed());
+    drop(silent);
+}

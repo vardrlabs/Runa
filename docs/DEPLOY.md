@@ -112,6 +112,7 @@ peak ≈ 25 MB baseline
      + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB + 3 × RUNA_MAX_FRAME)
      + ~32 MB rate-limiter tables, fully saturated
      + 160 B × max(64 × RUNA_MAX_ROOMS, 65,536)   (records of ended rooms)
+     + 192 KB × RUNA_MAX_HTTP_CONNECTIONS × listeners   (HTTP connections)
 ```
 
 Two things in the connection term are easy to miss. The queue is never less
@@ -136,9 +137,18 @@ and records together are capped at 64 for each room `RUNA_MAX_ROOMS` allows,
 and never fewer than 65,536; at the cap a new room is refused rather than a
 record forgotten early. At the shipped values that is about 10 MB.
 
-The shipped values, 400 MB of history and 200 concurrent connections, work
-out to about 1631 MB, under `MemoryHigh=1700M` and the `MemoryMax=2G` cap,
-with a little room for what the formula does not model.
+The HTTP term is for connections that have not become websockets: page
+loads, `/api` requests, and a client that asked for something and is slow to
+take it, or never takes it. Each listener serves at most
+`RUNA_MAX_HTTP_CONNECTIONS` of them, so `listeners` is 2 with the onion
+service on and 1 without. The 192 KB is the most a held connection measured
+(a static download nobody reads: hyper's buffers and the file's 64 KiB read
+buffer). Like the websocket term, it leaves out the kernel's socket buffers.
+
+The shipped values, 400 MB of history, 200 concurrent websockets and 128 HTTP
+connections on each of two listeners, work out to about 1679 MB, under
+`MemoryHigh=1700M` and the `MemoryMax=2G` cap, with a little room for what
+the formula does not model.
 The server prints its own figure for whatever it was given at boot, as
 `worst_case_mib` in its resource ceiling line; check it against `MemoryHigh`
 after any change. `MemoryHigh` makes the kernel reclaim and throttle before
@@ -178,8 +188,8 @@ Two variables must stay unset in production:
 ## HTTP limits
 
 RÚNA holds every HTTP connection to these limits itself, on the clearnet
-listener and the onion listener alike. They are fixed in the binary, not set
-in `runa.env`:
+listener and the onion listener alike. The first six are fixed in the binary;
+the last three can be set in `runa.env`:
 
 | Limit | Value | What happens past it |
 |---|---|---|
@@ -187,28 +197,51 @@ in `runa.env`:
 | Time a kept-alive connection may sit idle between requests | 10 s | the connection is closed |
 | Size of a request's headers | 16 KiB | `431`, and the connection is closed |
 | Size of a request body | 80 KiB | `413` |
-| Time for an `/api` request's body to arrive and its answer to go out, once its headers are in | 10 s | `408` |
+| Time for an `/api` request's body to arrive and its answer to be ready, once its headers are in | 10 s | `408` |
 | Time open HTTP connections get to finish when the service stops | 10 s | the process exits anyway |
+| Time a write may wait with nothing going out (`RUNA_HTTP_WRITE_STALL_SECS`) | 30 s | the connection is dropped |
+| HTTP connections each listener serves at once (`RUNA_MAX_HTTP_CONNECTIONS`) | 128 | a new connection is closed at once |
+| HTTP connections one client may hold on a listener (`RUNA_MAX_HTTP_CONNS_PER_IP`) | 32 | a new connection is closed at once, or behind a proxy the request is answered `429` |
+
+The write limit counts time without progress, not the length of a download:
+a slow reader that keeps reading takes as long as it needs, and only a client
+that has stopped reading is dropped. Thirty seconds is longer than a mobile
+handover or a congested Tor circuit stalls an honest one.
+
+Each listener has its own connection budget, so a flood on the onion listener
+leaves the clearnet listener serving, and the other way round, and between
+them they stay far below `LimitNOFILE=16384` in `runa.service` (a static
+download uses two descriptors, the socket and the file). A client is its
+address on a listener that sees clients directly, and its Tor circuit on the
+onion listener, so one circuit can take a quarter of the onion listener and
+no more. Behind Caddy with `RUNA_TRUSTED_PROXY=1`, every connection comes
+from Caddy, so there the client is the forwarded address, counted by its
+requests in flight rather than its connections. `RUNA_MAX_HTTP_CONNS_PER_IP`
+defaults to a quarter of `RUNA_MAX_HTTP_CONNECTIONS` when that is below 128.
 
 A websocket leaves these limits once it is upgraded; the per-connection frame
-and byte limits take over from there.
+and byte limits, the websocket caps and the websocket layer's own write limit
+take over from there.
 
 The stop limit comes after the restart countdown and the handover. The
-handover gives the members still connected their room's tickets one at a
-time, with up to 2 s for each member whose connection is backed up, then
+handover gives every member still connected their room's ticket at once,
+waiting at most 2 s in all for members whose connections are backed up, then
 waits up to 3 s for those connections to close. So the longest stop is
-`RUNA_SHUTDOWN_GRACE_SECS`, plus up to 2 s for each backed-up member, plus
-3 s, plus the 10 s drain, and that has to stay below `TimeoutStopSec` in
-`runa.service` (90 s as shipped). With the shipped 60 s grace, that leaves
-room for about eight members whose connections are backed up. A pending
-change sends the tickets together under one 2 s bound.
+`RUNA_SHUTDOWN_GRACE_SECS` + 2 s + 3 s + the 10 s drain, which is 75 s with
+the shipped 60 s grace, and that has to stay below `TimeoutStopSec` in
+`runa.service` (90 s as shipped). However many members are backed up, it
+adds nothing.
 
 Through 0.5.5 none of the first three existed: a connection that sent part of
 its headers and stopped was held forever, with up to about 400 KB of buffer
 behind it, and 1,000 of them held 425 MB in a local test. With the limits,
-1,000 such connections held about 27 MB and were all closed 10 s later. The
-number of HTTP connections is still not capped, though, so the memory they
-can hold for those 10 s grows with how fast one source can open them.
+1,000 such connections held about 27 MB and were all closed 10 s later.
+Through 0.5.5 the last three did not exist either, and neither did they in
+the first version with the others: a client that sent a request and never
+read the answer held the connection, and for a static file a second
+descriptor, until the process exited, and enough of them used up the
+descriptor table both listeners share, so nobody could connect. The memory a
+partly sent body holds for its 10 s is now bounded by the connection caps.
 
 On the clearnet side Caddy sits in front and meets every connection first,
 so it has limits of its own. `deploy/Caddyfile.runa` carries two, and both
@@ -302,6 +335,12 @@ What the option does, and nothing else:
 - `HiddenServicePoWDefensesEnabled 1` makes opening circuits in bulk costly,
   since each circuit is a fresh allowance. If the box's tor build lacks it,
   the deploy says so and carries on without it.
+- `HiddenServiceMaxStreams 64` with `HiddenServiceMaxStreamsCloseCircuit 1`
+  makes tor tear down a circuit that opens more than 64 streams at once.
+  RÚNA already closes a circuit's HTTP connections past 32
+  (`RUNA_MAX_HTTP_CONNS_PER_IP`); the rest of the 64 leaves room for the
+  same visitor's websockets, one per open room. A Tor Browser opens at most
+  six HTTP connections to one site, so an honest visitor is far below both.
 - `RUNA_ONION_URL` makes the clearnet pages send `Onion-Location`, so Tor
   Browser offers the onion address on its own.
 

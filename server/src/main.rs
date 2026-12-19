@@ -50,6 +50,8 @@ async fn main() -> Result<()> {
         max_peers_per_room = cfg.max_peers_per_room,
         max_connections = cfg.max_connections,
         max_queue_kib_per_conn = cfg.max_queued_bytes_per_conn / 1024,
+        max_http_connections_per_listener = cfg.max_http_connections,
+        http_listeners = cfg.http_listeners(),
         worst_case_mib = cfg.worst_case_bytes() / (1024 * 1024),
         "resource ceiling: retained ciphertext will not exceed max_total_log_mib \
          across all rooms, and clients cannot make the process hold more than \
