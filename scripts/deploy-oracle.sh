@@ -288,6 +288,10 @@ $SSH "MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
     echo "added RUNA_TRUSTED_PROXY=1 to /etc/runa/runa.env; it was missing"
   fi
 
+  # A failed accept is logged under axum, which the old default filter hid.
+  # Only the untouched default is changed; a filter tuned by hand is kept.
+  sudo sed -i 's/^RUST_LOG=runa_server=info$/RUST_LOG=runa_server=info,axum=error/' /etc/runa/runa.env
+
   # The key that lets open rooms outlive a restart. Generated once and never
   # replaced: the process being stopped signs its tickets with the key it
   # started with, and the one starting must read them with the same.
@@ -359,9 +363,59 @@ $SSH "RUNA_HOST=$HOST bash -euo pipefail -s" <<'REMOTE'
     case "$live" in *"$RUNA_HOST"*) return 0 ;; *) return 1 ;; esac
   }
 
+  # The shipped vhost names runa.example.com; this box serves RUNA_HOST.
+  # The host has to be the first thing on its line for the block to match.
+  sed "s/^runa\.example\.com[[:space:]]*{/${RUNA_HOST} {/" /tmp/Caddyfile.runa > /tmp/Caddyfile.runa.host
+
+  # Prints the RUNA_HOST block of a Caddyfile, from its opening line to its
+  # closing brace, and nothing else. The same walk rollback-oracle.sh uses.
+  vhost_block() {
+    awk -v host="$RUNA_HOST" '
+      $0 ~ "^" host "[[:space:]]*\\{" { inb=1; depth=0 }
+      inb { print; depth += gsub(/\{/,"{") - gsub(/\}/,"}"); if (depth<=0) { inb=0 } }
+    ' "$1"
+  }
+
   if sudo grep -q "^${RUNA_HOST}[[:space:]]*{" "$CADDYFILE"; then
+    vhost_block /tmp/Caddyfile.runa.host > /tmp/Caddyfile.runa.block
+    sudo cat "$CADDYFILE" > /tmp/Caddyfile.current
+    vhost_block /tmp/Caddyfile.current > /tmp/Caddyfile.current.block
+    if ! cmp -s /tmp/Caddyfile.current.block /tmp/Caddyfile.runa.block; then
+      # The shipped vhost changed (in December 2026 it gained a body cap
+      # and a shorter upstream keepalive). Replace this block and nothing
+      # else, with the same backup, validate and restore as an append, and
+      # show what changed in case the block on the box had been edited.
+      echo "  the RUNA vhost differs from the shipped copy:"
+      diff -u /tmp/Caddyfile.current.block /tmp/Caddyfile.runa.block | sed 's/^/    /' || true
+      BACKUP="${CADDYFILE}.bak.$(date +%s)"
+      sudo cp "$CADDYFILE" "$BACKUP"
+      sudo awk -v host="$RUNA_HOST" -v repl=/tmp/Caddyfile.runa.block '
+        $0 ~ "^" host "[[:space:]]*\\{" && !done { skip=1; depth=0; while ((getline l < repl) > 0) print l; done=1 }
+        skip { depth += gsub(/\{/,"{") - gsub(/\}/,"}"); if (depth<=0) { skip=0 }; next }
+        { print }
+      ' "$BACKUP" | sudo tee "$CADDYFILE" >/dev/null
+      if ! sudo caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null 2>&1; then
+        echo "  updated vhost failed validation; restoring $BACKUP and leaving Caddy untouched" >&2
+        sudo cp "$BACKUP" "$CADDYFILE"
+        exit 1
+      fi
+      sudo systemctl reload caddy
+      sleep 2
+      echo "  vhost updated to the shipped copy, validated, Caddy reloaded (backup at $BACKUP)"
+      # A reload can no-op silently (see vhost_is_live), and the old vhost
+      # would still pass that check, so look for the body cap itself.
+      live=$(curl -sf --max-time 3 http://127.0.0.1:2019/config/ 2>/dev/null || true)
+      case "$live" in
+        *'"handler":"request_body"'*) echo "  the running config has the updated vhost" ;;
+        *)
+          echo "  the reload did not take; restarting Caddy"
+          sudo systemctl restart caddy
+          sleep 3
+          ;;
+      esac
+    fi
     if vhost_is_live; then
-      echo "  vhost present and live; leaving it alone"
+      echo "  vhost present and live"
       exit 0
     fi
     echo "  vhost is in the file but NOT in the running config — restarting Caddy"
@@ -379,7 +433,7 @@ $SSH "RUNA_HOST=$HOST bash -euo pipefail -s" <<'REMOTE'
   BACKUP="${CADDYFILE}.bak.$(date +%s)"
   sudo cp "$CADDYFILE" "$BACKUP"
   printf '\n' | sudo tee -a "$CADDYFILE" >/dev/null
-  sudo tee -a "$CADDYFILE" < /tmp/Caddyfile.runa >/dev/null
+  sudo tee -a "$CADDYFILE" < /tmp/Caddyfile.runa.host >/dev/null
 
   if ! sudo caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null 2>&1; then
     echo "Caddyfile failed validation — restoring $BACKUP and leaving Caddy untouched" >&2

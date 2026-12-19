@@ -122,7 +122,7 @@ $SSH "MEM=$MEM LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS MAX_PEERS=$MAX_PEERS \
     -e RUNA_MAX_PEERS="$MAX_PEERS" \
     -e RUNA_MAX_CONNECTIONS="$MAX_CONNS" \
     -e RUNA_MAX_QUEUE_KB="$QUEUE_KB" \
-    -e RUST_LOG=runa_server=info \
+    -e RUST_LOG=runa_server=info,axum=error \
     --env-file "$HOME/.runa/restart.env" \
     runa:latest
   # Prove it stayed up. --read-only and --cap-drop=ALL are each capable of

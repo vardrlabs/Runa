@@ -6,6 +6,11 @@ use runa_server::bifrost::onion;
 use runa_server::bifrost::serve::{self, HttpLimits};
 use runa_server::{build_router, memguard, AppState};
 
+/// The server's own events at info, and axum's only at error. The one error
+/// axum logs is a failed accept, such as running out of file descriptors,
+/// and it carries the I/O error alone, never a client's address or request.
+const DEFAULT_LOG_FILTER: &str = "runa_server=info,axum=error";
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Harden first — before any allocation that could hold key material —
@@ -14,7 +19,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "runa_server=info".into()),
+                .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into()),
         )
         .init();
     hardening.log();

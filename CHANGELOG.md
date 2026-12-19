@@ -152,15 +152,21 @@ section, so this file is not documentation of the release, it is part of it.
   of buffer behind it, and a kept-alive connection that went quiet stayed open
   just as long. In a local test 1,000 such connections held 425 MB, and about
   5,000 from one source would have passed the 2 GB the deploy allows the
-  service. On the clearnet side Caddy meets those connections first, but the
-  onion listener has Tor connect straight to RÚNA, and the onion service is on
-  in production. RÚNA now runs its own accept loop on both listeners: a
-  request's headers have ten seconds to arrive and can be at most 16 KiB, and a
-  kept-alive connection closes after ten idle seconds. With that, 1,000 such
+  service. On the clearnet side Caddy meets those connections first, but where
+  the onion service is turned on, Tor connects straight to RÚNA. RÚNA now runs
+  its own accept loop on both listeners: a request's headers have ten seconds
+  to arrive and can be at most 16 KiB, and a kept-alive connection closes after
+  ten idle seconds. With that, 1,000 such
   connections held about 27 MB and were all closed ten seconds later. When the
   service stops, open HTTP connections get ten seconds to finish, after the
-  restart countdown and handover, which are unchanged. `docs/DEPLOY.md` lists
-  the limits and suggests matching ones for Caddy.
+  restart countdown and handover, which are unchanged. The Caddy vhost the
+  deploy installs now caps request bodies at 96 KB and lets go of an idle
+  connection to RÚNA after 5 seconds, before RÚNA closes it, since a POST sent
+  on a connection RÚNA is closing would fail with a 502. The deploy used to
+  leave an existing vhost alone, so it now replaces the RÚNA block when the
+  shipped copy has changed, and only that block. A failed accept, such as
+  running out of file descriptors, now reaches the log. `docs/DEPLOY.md`
+  lists the limits.
 - **The limits on how fast one connection may send never limited.** Each
   connection is meant to be held to 100 frames and 1 MiB a second, with a burst
   of twice that, and closed with 4002 when it goes past. From 0.2.0 through

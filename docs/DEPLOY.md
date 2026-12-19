@@ -90,12 +90,13 @@ that a hard error rather than a surprise in production.
 | 4 | `git archive` the commit; tar the bundle; `scp` both |
 | 5 | Build on the box with `--locked`, niced, stamping commit + digest into the binary |
 | 6 | Install binary, swap assets atomically, install unit, restart |
-| 7 | Append the Caddy vhost behind backup → validate → rollback-on-failure; if Caddy comes from its official apt repository, add that origin to unattended-upgrades (`/etc/apt/apt.conf.d/52runa-caddy`) |
+| 7 | Append the Caddy vhost, or replace it if the shipped copy has changed, behind backup → validate → rollback-on-failure; if Caddy comes from its official apt repository, add that origin to unattended-upgrades (`/etc/apt/apt.conf.d/52runa-caddy`) |
 | 8 | Verify: loopback bind, HTTPS 200, `/version` matches, no client IPs in logs, other sites still healthy |
 
 Step 7 never edits another site's configuration. It backs the file up,
-appends, validates, and restores the backup if validation fails — a broken
-Caddyfile would take TLS down for every site on the box.
+appends the RÚNA vhost (or replaces that one block), validates, and restores
+the backup if validation fails, because a broken Caddyfile would take TLS
+down for every site on the box.
 
 ## Sizing
 
@@ -142,10 +143,17 @@ in `runa.env`:
 | Time open HTTP connections get to finish when the service stops | 10 s | the process exits anyway |
 
 A websocket leaves these limits once it is upgraded; the per-connection frame
-and byte limits take over from there. The stop limit comes after the restart
-countdown and the handover, so `RUNA_SHUTDOWN_GRACE_SECS` plus about 15 s has
-to stay below `TimeoutStopSec` in `runa.service` (60 + 15 against 90 as
-shipped).
+and byte limits take over from there.
+
+The stop limit comes after the restart countdown and the handover. The
+handover gives each member still connected their room's ticket, with up to
+2 s for a member whose connection is backed up, then waits up to 3 s for
+those connections to close. So the longest stop is
+`RUNA_SHUTDOWN_GRACE_SECS`, plus the time the tickets take, plus 3 s, plus
+the 10 s drain, and that has to stay below `TimeoutStopSec` in
+`runa.service` (90 s as shipped). When the tickets go out one after another,
+each backed-up member adds up to 2 s. When they go out together under one
+2 s bound, the shipped values come to 60 + 2 + 3 + 10 = 75 s.
 
 Through 0.5.5 none of the first three existed: a connection that sent part of
 its headers and stopped was held forever, with up to about 400 KB of buffer
@@ -155,17 +163,37 @@ number of HTTP connections is still not capped, though, so the memory they
 can hold for those 10 s grows with how fast one source can open them.
 
 On the clearnet side Caddy sits in front and meets every connection first,
-so it is worth giving it limits of its own. A body cap a little above
-RÚNA's goes in the RÚNA vhost and touches no other site:
+so it has limits of its own. `deploy/Caddyfile.runa` carries two, and both
+stay inside the RÚNA vhost:
+
+- `request_body { max_size 96KB }`, a body cap a little above RÚNA's, so
+  Caddy refuses a larger body without passing it on;
+- `transport http { keepalive 5s }` on the `reverse_proxy`. RÚNA closes a
+  kept-alive connection after 10 idle seconds, and Caddy keeps idle upstream
+  connections for 2 minutes unless told otherwise. A POST that Caddy sends on
+  a connection RÚNA is closing is not retried, and the visitor gets a 502, so
+  Caddy has to let go first.
+
+`deploy-oracle.sh` appends the vhost on the first deploy. On later deploys it
+compares the vhost on the box with the shipped copy and, if they differ,
+prints the difference and replaces that block and nothing else, with the same
+backup, validation and restore as the append. If you look after Caddy
+yourself, add these lines inside the RÚNA site block you already have,
+keeping its `log` and `tls` lines as they are:
 
 ```caddy
-runa.example.com {
 	request_body {
 		max_size 96KB
 	}
-	reverse_proxy 127.0.0.1:3000
-}
+	reverse_proxy 127.0.0.1:3000 {
+		transport http {
+			keepalive 5s
+		}
+	}
 ```
+
+The `reverse_proxy` lines replace the plain `reverse_proxy 127.0.0.1:3000`
+line.
 
 Caddy's read timeouts are global options (`servers { timeouts { ... } }`)
 and apply to every site on the box, so the deploy does not set them. Caddy
