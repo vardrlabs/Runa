@@ -133,14 +133,19 @@ whoever runs the server it is enforced by nothing, because they are the one
 telling you who the peers are.
 
 The server's half of that is the purge cohort (PROTOCOL.md, amendment A). It
-waits for an ack from every connection present when the latest shred request
-passed, and from any connection that has since reconnected under one of their
-signing keys. It does not wait for someone who arrived later under a new key,
-because they never saw the vote. One edge follows, and the server cannot close
-it because it cannot read the request: a member alone in the room when it
-sends a request can purge the room alone for the next three minutes, even if
-others join in that time. After three minutes the request no longer counts,
-and everyone connected has to ack.
+waits for an ack from every connection the latest shred request reached, and
+it does not wait for someone who arrived after it, because they never saw the
+vote. If any of those connections has gone, whether by a reload, a network
+blip or someone leaving, it waits for everyone connected instead, so a member
+who reloads cannot be left out of a vote. The server cannot read a request, so
+two edges remain. A member alone in the room when it sends a request can purge
+the room alone for the next three minutes, even if others join in that time;
+after three minutes the request no longer counts. And anyone with the link can
+keep a room open that everyone else voted to shred, by sending a request of
+their own during the vote, as a member present at the vote can by approving
+and never acknowledging. The others' pages wipe and the server's copy stays.
+That copy is readable only with the link the person already holds, but it
+outlives the promise that the room is gone.
 
 If that distinction matters for your use, the mitigation is the same as for
 every other A3 risk: run the server yourself. Nothing in the protocol can fix

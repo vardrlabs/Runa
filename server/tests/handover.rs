@@ -416,12 +416,12 @@ async fn a_shred_request_passing_through_decides_who_the_purge_waits_for() {
     );
 }
 
-/// Audit V2: a member who saw the request and then reconnected got a new join
-/// sequence and left the cohort, so the requester's ack alone purged the room.
-/// The reconnect holds a signing key that was present at the request, so the
-/// purge waits for it.
+/// Audit V2: a member who saw the request and then reloaded came back with a
+/// new join sequence and a new signing key and was left out of the cohort, so
+/// the requester's ack alone purged the room. A connection recorded at the
+/// request having gone voids the record, so the purge waits for everyone.
 #[tokio::test]
-async fn a_member_who_reconnects_after_a_shred_request_still_has_to_agree() {
+async fn a_member_who_reloads_after_a_shred_request_still_has_to_agree() {
     let (server, _) = spawn(config(None)).await;
     let k = create_room(&server, json!({ "kind": "idle-peers", "secs": 3600 })).await;
     let (mut a, _) = joined(&server, &k, 1, json!({})).await;
@@ -434,7 +434,7 @@ async fn a_member_who_reconnects_after_a_shred_request_still_has_to_agree() {
 
     drop(b);
     let _ = next_of(&mut a, 0x08).await;
-    let (mut b_again, _) = joined(&server, &k, 2, json!({})).await;
+    let (mut b_again, _) = joined(&server, &k, 3, json!({})).await;
 
     a.send(json_frame(&k.room, 0x14, json!({ "request_id": "consensus" }))).await.unwrap();
     let alone = tokio::time::timeout(Duration::from_millis(600), next_of(&mut b_again, 0x13)).await;
