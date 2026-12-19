@@ -288,6 +288,23 @@ section, so this file is not documentation of the release, it is part of it.
   joining, and presenting a ticket gives up after eight seconds instead of
   leaving the page on "connecting". This was in every release with restart
   tickets, from 0.5.0.
+- **The server's memory of destroyed rooms is bounded now.** The server
+  remembers each room it destroys, at first so its id was never reused and,
+  since 0.5.0, so a restart ticket for it is refused. It kept those records for
+  a day and only began trimming them, by scanning all of them on every
+  removal, once it held a few thousand. Below a day nothing
+  was ever dropped, so the only limit was how fast rooms could be made and
+  destroyed. Someone with a large IPv6 range, which is free to get, could stay
+  inside the per-address limits and pile up millions of records over a day,
+  close to the reference deployment's memory limit, and every removal past the
+  threshold got slower. A record only has to outlive the tickets it refuses,
+  which last ten minutes, so the server now keeps each for fifteen minutes and
+  drops them in order, at constant cost. Live rooms and records together are
+  capped, and when the cap is reached the server refuses new rooms for a while
+  instead of forgetting a record early, which would let a held ticket bring
+  back a destroyed room. Room ids are random 128-bit values, so nothing else
+  depends on the records. I found this in review and have not reproduced the
+  memory growth. This was in every release since 0.2.0-rc.2.
 
 ## 0.5.4
 

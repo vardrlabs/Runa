@@ -398,6 +398,12 @@ members had shredded.
   `issued` is the stopping process's clock in whole seconds, and a ticket
   issued up to 60 s in the future is accepted, so a clock that steps backwards
   between stops can rank an earlier stop's tickets as newer.
+- A process keeps a tombstone for 15 minutes, longer than any ticket it could
+  refuse can still be presented (ten minutes from `issued`, which may be up to
+  a minute ahead), and then drops it. Live rooms and tombstones together are
+  capped (64 per allowed room, at least 65,536); at the cap the process
+  refuses new rooms and restores with 503 rather than drop a tombstone early,
+  which would let a held ticket undo a shred.
 - A tombstone lives only in the process that ended the room. If that process
   stops within ten minutes of the stop before it, the next process accepts
   the earlier stop's tickets for a room that was shredded in between, and the

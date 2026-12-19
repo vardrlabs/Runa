@@ -1572,8 +1572,15 @@ pub enum RestoreError {
     AtCapacity,
 }
 
-/// A room this process ended, kept so its id is never handed out again and
-/// no ticket brings it back.
+/// How long a tombstone is kept. It exists to refuse restart tickets, and
+/// none it could refuse outlives it: a ticket lasts ten minutes from its
+/// `issued`, which may be up to a minute ahead of this process's clock, and
+/// the room it describes was restored here, and ended, after that. Ids are
+/// 128-bit and random, so refusing a reissued one is not what it is for.
+pub const TOMBSTONE_LIFETIME: Duration = Duration::from_secs(15 * 60);
+
+/// A room this process ended, kept so no ticket brings it back while one
+/// could still be presented.
 struct Tombstone {
     at: std::time::Instant,
     /// The ended room's `restored_from`. A ticket issued after it describes a
@@ -1586,6 +1593,12 @@ pub struct RoomRegistry {
     rooms: DashMap<[u8; 16], std::sync::Arc<Room>>,
     names: DashMap<String, [u8; 16]>,
     retired: DashMap<[u8; 16], Tombstone>,
+    /// Every tombstone in the order it was written, so they expire from the
+    /// front in O(1) each. They used to be trimmed only past 24
+    /// hours, by a scan of the whole table on every removal once it held
+    /// `max_retired`, so nothing bounded the table but the rate rooms could be
+    /// made and shredded. Never held with any other lock.
+    retired_order: Mutex<std::collections::VecDeque<([u8; 16], std::time::Instant)>>,
     max_rooms: usize,
     max_retired: usize,
     log_budget: std::sync::Arc<LogBudget>,
@@ -1614,12 +1627,22 @@ impl RoomRegistry {
             rooms: DashMap::new(),
             names: DashMap::new(),
             retired: DashMap::new(),
+            retired_order: Mutex::new(std::collections::VecDeque::new()),
             log_budget: std::sync::Arc::new(LogBudget::new(total_log_bytes)),
             max_rooms: max_rooms.max(1),
-            // Retired ids exist only to stop id reuse; bound the tombstones
-            // so they cannot become their own memory leak.
-            max_retired: max_rooms.saturating_mul(8).max(1024),
+            // A hard cap on live rooms and tombstones together. Reaching it
+            // refuses new rooms rather than dropping a tombstone early, which
+            // would let a held ticket undo a shred. A tombstone is well under
+            // a hundred bytes, so the default cap costs a few megabytes.
+            max_retired: max_rooms.saturating_mul(64).max(65_536),
         }
+    }
+
+    /// A registry whose cap on live rooms and tombstones together is `cap`,
+    /// for tests that fill it.
+    #[cfg(test)]
+    pub(crate) fn with_tombstone_cap(max_rooms: usize, cap: usize) -> Self {
+        RoomRegistry { max_retired: cap, ..RoomRegistry::with_capacity(max_rooms) }
     }
 
     pub fn max_rooms(&self) -> usize {
@@ -1675,7 +1698,7 @@ impl RoomRegistry {
         auth_max: u32,
         max_peers: usize,
     ) -> Result<std::sync::Arc<Room>, CreateError> {
-        if self.rooms.len() >= self.max_rooms {
+        if self.at_capacity() {
             return Err(CreateError::AtCapacity);
         }
         let mut id = random_room_id();
@@ -1728,7 +1751,7 @@ impl RoomRegistry {
     ) -> Result<(std::sync::Arc<Room>, String), CreateError> {
         let normalized = names::normalize(name);
         names::validate(&normalized).map_err(CreateError::NameInvalid)?;
-        if self.rooms.len() >= self.max_rooms {
+        if self.at_capacity() {
             return Err(CreateError::AtCapacity);
         }
         // The id is drawn first so the name can be claimed for it in one
@@ -1859,7 +1882,7 @@ impl RoomRegistry {
                 // Checked before any entry is held: DashMap's len() takes
                 // every shard's lock, and would deadlock against an entry we
                 // held.
-                if self.rooms.len() >= self.max_rooms {
+                if self.at_capacity() {
                     return Err(RestoreError::AtCapacity);
                 }
             }
@@ -1945,8 +1968,7 @@ impl RoomRegistry {
         drain_grace: Duration,
         idle_ceiling: Duration,
     ) -> Vec<(std::sync::Arc<Room>, &'static str)> {
-        let cutoff = std::time::Instant::now() - Duration::from_secs(7 * 24 * 3600);
-        self.retired.retain(|_, t| t.at > cutoff);
+        self.expire_tombstones(std::time::Instant::now());
         let mut out = Vec::new();
         for entry in self.rooms.iter() {
             let room = entry.value();
@@ -2008,10 +2030,8 @@ impl RoomRegistry {
         room: &std::sync::Arc<Room>,
     ) -> Option<(std::sync::Arc<Room>, Option<String>)> {
         let id = &room.id;
-        if self.retired.len() >= self.max_retired {
-            let cutoff = std::time::Instant::now() - Duration::from_secs(24 * 3600);
-            self.retired.retain(|_, t| t.at > cutoff);
-        }
+        let at = std::time::Instant::now();
+        self.expire_tombstones(at);
         // Decided under the room's entry: only if the registry holds this
         // very room is anything changed. The tombstone is written and the
         // name freed before the room leaves, so a restore never finds the id
@@ -2025,10 +2045,7 @@ impl RoomRegistry {
         // guard held, and `sweep_candidates` takes them in turn).
         let removed = match self.rooms.entry(*id) {
             dashmap::mapref::entry::Entry::Occupied(e) if std::sync::Arc::ptr_eq(e.get(), room) => {
-                self.retired.insert(
-                    *id,
-                    Tombstone { at: std::time::Instant::now(), restored_from: room.restored_from() },
-                );
+                self.retired.insert(*id, Tombstone { at, restored_from: room.restored_from() });
                 // Only while the name still leads to this room. Removing it
                 // whatever it led to unmapped a live room that held the name
                 // after a race of two creates, and freed its name for anyone
@@ -2040,11 +2057,51 @@ impl RoomRegistry {
             }
             _ => return None,
         };
+        // Queued after the entry is dropped, so the queue's lock is never
+        // held with another. Until then the tombstone is simply not yet due.
+        self.retired_order.lock().unwrap().push_back((*id, at));
         let name = match &removed.class {
             RoomClass::Named(n) => Some(n.clone()),
             RoomClass::Unlisted => None,
         };
         Some((removed, name))
+    }
+
+    /// Whether a new room would take the registry past one of its caps: live
+    /// rooms, or live rooms and tombstones together, so that every live room
+    /// has room for the tombstone it leaves. Expires what is due first. Call
+    /// with no entry of either map held.
+    fn at_capacity(&self) -> bool {
+        self.expire_tombstones(std::time::Instant::now());
+        let live = self.rooms.len();
+        live >= self.max_rooms || live + self.retired.len() >= self.max_retired
+    }
+
+    /// Drop every tombstone older than `TOMBSTONE_LIFETIME` at `now`, from
+    /// the front of the queue. A queued tombstone that has since been
+    /// replaced (the id ended again) or removed (a newer ticket brought the
+    /// room back) is matched by its time and left alone.
+    pub fn expire_tombstones(&self, now: std::time::Instant) {
+        let due: Vec<([u8; 16], std::time::Instant)> = {
+            let mut order = self.retired_order.lock().unwrap();
+            let mut due = Vec::new();
+            while let Some(&(id, at)) = order.front() {
+                if now.saturating_duration_since(at) < TOMBSTONE_LIFETIME {
+                    break;
+                }
+                order.pop_front();
+                due.push((id, at));
+            }
+            due
+        };
+        for (id, at) in due {
+            self.retired.remove_if(&id, |_, t| t.at == at);
+        }
+    }
+
+    /// Tombstones held now, expired or not.
+    pub fn tombstone_count(&self) -> usize {
+        self.retired.len()
     }
 
     pub fn room_count(&self) -> usize {
@@ -2495,7 +2552,7 @@ mod scheduler_tests {
 
         crate::surtr::purge(&registry, &room.id, "ttl-expired").await;
         assert!(registry.get(&room.id).is_none(), "room must be removed from the registry");
-        assert!(registry.retired_contains(&room.id), "id must never be reissued");
+        assert!(registry.retired_contains(&room.id), "the ended room must leave a tombstone");
     }
 }
 
@@ -3557,6 +3614,79 @@ mod newest_ticket_tests {
             }
         }
         assert_eq!(revived, 0, "a room removed while its own ticket was presented came back {revived} times");
+    }
+
+    /// A tombstone refuses its ticket for as long as a ticket could still be
+    /// presented, and is gone after. They used to stay for a day and were
+    /// only trimmed by a scan once the table was full, so nothing but the
+    /// rate of room churn bounded them.
+    #[test]
+    fn a_tombstone_lasts_as_long_as_a_ticket_can_and_then_expires() {
+        let reg = RoomRegistry::new();
+        let id = [0x51u8; 16];
+        let RestoreOutcome::Restored(room) = restore(&reg, id, [1u8; 32], 1_000) else { panic!("restored") };
+        let ended = std::time::Instant::now();
+        assert!(reg.remove_exact(&room).is_some());
+        assert_eq!(reg.tombstone_count(), 1);
+
+        reg.expire_tombstones(ended + Duration::from_secs(11 * 60));
+        assert!(reg.retired_contains(&id), "expired while a ticket for it could still be presented");
+        assert!(matches!(
+            reg.restore(
+                id, None, unix_now(), Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, 0, false, [1u8; 32],
+                65536, 3, 1, test_salt(), None, 1 << 20, 5, 8, 0, 0, 1_000,
+            ),
+            Err(RestoreError::Retired)
+        ));
+
+        reg.expire_tombstones(ended + TOMBSTONE_LIFETIME + Duration::from_secs(1));
+        assert!(!reg.retired_contains(&id));
+        assert_eq!(reg.tombstone_count(), 0);
+    }
+
+    /// A tombstone that was replaced, or removed by a newer ticket, is not
+    /// taken out by the queue entry of the one before it.
+    #[test]
+    fn an_expiring_queue_entry_leaves_a_later_tombstone_for_the_same_id_alone() {
+        let reg = RoomRegistry::new();
+        let id = [0x52u8; 16];
+        let RestoreOutcome::Restored(first) = restore(&reg, id, [1u8; 32], 1_000) else { panic!() };
+        let t0 = std::time::Instant::now();
+        reg.remove_exact(&first).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let RestoreOutcome::Restored(second) = restore(&reg, id, [2u8; 32], 2_000) else { panic!() };
+        reg.remove_exact(&second).unwrap();
+        // Only the first tombstone is due.
+        reg.expire_tombstones(t0 + TOMBSTONE_LIFETIME + Duration::from_millis(2));
+        assert!(reg.retired_contains(&id), "the later tombstone went with the earlier one's queue entry");
+    }
+
+    /// Live rooms and tombstones together are capped, and a full table
+    /// refuses new rooms rather than dropping a tombstone early, which would
+    /// let a held ticket undo a shred. Expired tombstones make room again.
+    #[test]
+    fn a_full_tombstone_table_refuses_new_rooms_until_tombstones_expire() {
+        let reg = RoomRegistry::with_tombstone_cap(8, 4);
+        let make = |reg: &RoomRegistry| {
+            reg.create_unlisted(
+                Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, false, [1u8; 32], 65536, 3, 1, test_salt(), None,
+                1 << 20, 5, 8,
+            )
+        };
+        let a = make(&reg).unwrap();
+        let b = make(&reg).unwrap();
+        let ended = std::time::Instant::now();
+        reg.remove_exact(&a).unwrap();
+        reg.remove_exact(&b).unwrap();
+        let c = make(&reg).unwrap();
+        let _d = make(&reg).unwrap();
+        assert!(matches!(make(&reg), Err(CreateError::AtCapacity)), "two rooms and two tombstones fill a cap of 4");
+        // Ending a live room always keeps its tombstone, even at the cap.
+        reg.remove_exact(&c).unwrap();
+        assert_eq!(reg.tombstone_count(), 3);
+        assert!(matches!(make(&reg), Err(CreateError::AtCapacity)));
+        reg.expire_tombstones(ended + TOMBSTONE_LIFETIME + Duration::from_secs(1));
+        assert!(make(&reg).is_ok(), "expired tombstones did not make room");
     }
 
     /// What was meant for a replaced room stays with it (audit S6): its
