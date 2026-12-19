@@ -20,23 +20,29 @@
 //! frame stays in the connection's reader, which stops reading that socket
 //! until the room can take it, so the sender's own TCP window pushes back.
 //!
-//! Which frame goes next is decided by start-time fair queueing. When a
-//! frame first asks, its place in line (its start) is where its
-//! connection's previous frame ended, or the room's clock if that is later,
-//! and the connection's next frame will start its cost times the number of
-//! connections its client address has in the room further on. Frames are
-//! served in order of their starts, and the room's clock is the start of
-//! the latest one served. Bytes are therefore shared out evenly between
-//! client addresses with frames waiting, and evenly between one address's
-//! connections: thirty-one connections from one address get one address's
-//! share between them. A frame passes once the bucket holds enough for it and
-//! for every waiting frame ahead of it, so nobody can spend tokens a frame
-//! ahead of it has claimed. A connection that has sent little lately starts
-//! at the clock, so its frame, however large, waits for about one frame from
-//! each connection ahead of it and for the bucket to hold its own size; one
-//! that keeps sending gets its share and no more. Flood review F1: under the
-//! old rule (a connection over its share left a quarter of the bucket to the
-//! others) a frame larger than that quarter waited for as long as anyone
+//! Which frame goes next is decided by weighted fair queueing on two
+//! levels: client addresses take turns, and within an address its
+//! connections take turns. Each frame gets a finishing tag: where its
+//! address's (or connection's) previous frame finished, or the virtual time
+//! if that is later, plus its cost. The virtual time is how far a fluid,
+//! perfectly fair server would have got: it moves on by each frame's cost
+//! divided by the number of addresses (or, within an address, connections)
+//! that had something waiting. Frames go in order of their finishing tags.
+//! A frame passes once the bucket holds enough for it and for every frame
+//! ahead of it, so nobody can spend tokens a frame ahead of it has claimed.
+//!
+//! So bytes are shared evenly between the addresses that keep something
+//! waiting, and evenly between one address's connections: thirty-one
+//! connections from one address get one address's share between them. A
+//! small frame from someone who has sent little lately finishes early and
+//! goes next, whatever size the flood's frames are (flood review 2, R1: start
+//! tags with ties by join order left a newcomer's typed edit behind a whole
+//! round of 1 MiB flood frames, about 30 s). A large frame waits about as long
+//! as a perfectly fair share would take to carry it: its size times the
+//! addresses waiting, over the rate. `Config::settle` keeps that under the
+//! page's two-minute allowance (flood review 2, R3). Flood review F1: under
+//! the old rule (a connection over its share left a quarter of the bucket to
+//! the others) a frame larger than that quarter waited for as long as anyone
 //! kept flooding.
 //!
 //! The address is the client pseudonym the rate limiters use (an IPv6 client
@@ -72,22 +78,35 @@ const PRESENT_FOR: Duration = Duration::from_millis(500);
 
 struct Waiting {
     flow: u64,
-    start: u128,
+    address: String,
+    /// Its finishing tag among its own address's frames.
+    finish: f64,
+    /// The order frames first asked in, for ties.
+    seq: u64,
     cost: f64,
     asked: Instant,
+}
+
+/// One client address's place in its room's line.
+struct Address {
+    /// Connections from it in the room.
+    connections: usize,
+    /// Where its latest frame finished, in the room's line.
+    finish: f64,
+    /// The virtual time among its own connections.
+    clock: f64,
 }
 
 struct State {
     tokens: f64,
     last: Instant,
-    /// The room's clock: the start of the latest frame let through, never
-    /// past a frame still waiting.
-    clock: u128,
+    /// The room's virtual time.
+    clock: f64,
     /// At most one frame per connection.
     waiting: Vec<Waiting>,
-    /// Connections in the room per client address.
-    addresses: HashMap<String, usize>,
+    addresses: HashMap<String, Address>,
     next_flow: u64,
+    next_seq: u64,
 }
 
 pub struct RoomBudget {
@@ -105,20 +124,63 @@ pub struct Flow<'a> {
     budget: &'a RoomBudget,
     id: u64,
     address: String,
-    /// Where this connection's next frame starts at the earliest.
-    finish: u128,
+    /// Where this connection's latest frame finished, among its address's.
+    finish: f64,
 }
 
 impl Drop for Flow<'_> {
     fn drop(&mut self) {
         let mut s = self.budget.state.lock().unwrap();
         s.waiting.retain(|w| w.flow != self.id);
-        if let Some(n) = s.addresses.get_mut(&self.address) {
-            *n -= 1;
-            if *n == 0 {
+        if let Some(a) = s.addresses.get_mut(&self.address) {
+            a.connections -= 1;
+            if a.connections == 0 {
                 s.addresses.remove(&self.address);
             }
         }
+    }
+}
+
+/// A frame in the room's line: its finishing tag there, its cost and when it
+/// first asked (for ties, the smaller and then the earlier goes first), its
+/// flow, its address's start there, and how many frames its address has in
+/// line.
+struct InLine {
+    finish: f64,
+    cost: f64,
+    seq: u64,
+    flow: u64,
+    start: f64,
+    local: usize,
+}
+
+impl State {
+    /// The room's line as it stands: every frame that is waiting and still
+    /// asked for, plus `extra` (a frame asking for the first time). An
+    /// address's frames go in the order of their tags among its own, and
+    /// take the room's tags one after the other from where the address's
+    /// last frame finished, or the room's virtual time if that is later.
+    fn line(&self, now: Instant, extra: Option<&Waiting>) -> Vec<InLine> {
+        let mut present: Vec<&Waiting> =
+            self.waiting.iter().filter(|w| now.duration_since(w.asked) <= PRESENT_FOR).chain(extra).collect();
+        present.sort_by(|a, b| {
+            a.address.cmp(&b.address).then(a.finish.total_cmp(&b.finish)).then(a.cost.total_cmp(&b.cost)).then(a.seq.cmp(&b.seq))
+        });
+        let mut line = Vec::with_capacity(present.len());
+        let mut i = 0;
+        while i < present.len() {
+            let address = &present[i].address;
+            let n = present[i..].iter().take_while(|w| &w.address == address).count();
+            let mut finish = self.addresses.get(address).map_or(0.0, |a| a.finish);
+            for w in &present[i..i + n] {
+                let start = finish.max(self.clock);
+                finish = start + w.cost;
+                line.push(InLine { finish, cost: w.cost, seq: w.seq, flow: w.flow, start, local: n });
+            }
+            i += n;
+        }
+        line.sort_by(|a, b| a.finish.total_cmp(&b.finish).then(a.cost.total_cmp(&b.cost)).then(a.seq.cmp(&b.seq)));
+        line
     }
 }
 
@@ -131,10 +193,11 @@ impl RoomBudget {
             state: Mutex::new(State {
                 tokens: capacity,
                 last: now,
-                clock: 0,
+                clock: 0.0,
                 waiting: Vec::new(),
                 addresses: HashMap::new(),
                 next_flow: 0,
+                next_seq: 0,
             }),
             rate: rate.max(1) as f64,
             capacity,
@@ -147,8 +210,8 @@ impl RoomBudget {
         let mut s = self.state.lock().unwrap();
         s.next_flow += 1;
         let id = s.next_flow;
-        *s.addresses.entry(address.to_string()).or_insert(0) += 1;
-        Flow { budget: self, id, address: address.to_string(), finish: 0 }
+        s.addresses.entry(address.to_string()).or_insert(Address { connections: 0, finish: 0.0, clock: 0.0 }).connections += 1;
+        Flow { budget: self, id, address: address.to_string(), finish: 0.0 }
     }
 
     /// Spend `cost` for one frame from `flow`. `Err` carries how long to hold
@@ -164,37 +227,46 @@ impl RoomBudget {
         s.last = now;
 
         let at = s.waiting.iter().position(|w| w.flow == flow.id);
-        let (start, cost) = match at {
+        let fresh = match at {
             Some(i) => {
                 s.waiting[i].asked = now;
-                (s.waiting[i].start, s.waiting[i].cost)
+                None
             }
             None => {
-                let cost = (cost as u128).min(self.capacity as u128);
-                let weight = s.addresses.get(&flow.address).copied().unwrap_or(1).max(1) as u128;
-                let start = flow.finish.max(s.clock);
-                flow.finish = start + cost * weight;
-                (start, cost as f64)
+                let cost = (cost as f64).min(self.capacity);
+                let local = s.addresses.get(&flow.address).map_or(0.0, |a| a.clock);
+                flow.finish = flow.finish.max(local) + cost;
+                s.next_seq += 1;
+                Some(Waiting { flow: flow.id, address: flow.address.clone(), finish: flow.finish, seq: s.next_seq, cost, asked: now })
             }
         };
         let id = flow.id;
-        let ahead: f64 = s
-            .waiting
-            .iter()
-            .filter(|w| w.flow != id && (w.start, w.flow) < (start, id) && now.duration_since(w.asked) <= PRESENT_FOR)
-            .map(|w| w.cost)
-            .sum();
+        let line = s.line(now, fresh.as_ref());
+        let mine = line.iter().position(|f| f.flow == id).expect("the asking frame is in line");
+        let ahead: f64 = line[..mine].iter().map(|f| f.cost).sum();
+        let InLine { cost, start, local, .. } = line[mine];
         if s.tokens >= ahead + cost {
             s.tokens -= cost;
-            if let Some(i) = at {
-                s.waiting.swap_remove(i);
+            let me = match at {
+                Some(i) => s.waiting.swap_remove(i),
+                None => fresh.expect("a frame not waiting is fresh"),
+            };
+            // The virtual times move on as a fluid fair server's would: by
+            // this frame's cost over the addresses with something in line,
+            // and, within the address, over its connections in line.
+            let mut addresses: Vec<&str> = s.waiting.iter().map(|w| w.address.as_str()).chain([me.address.as_str()]).collect();
+            addresses.sort_unstable();
+            addresses.dedup();
+            let n = addresses.len().max(1) as f64;
+            s.clock += cost / n;
+            if let Some(a) = s.addresses.get_mut(&me.address) {
+                a.finish = start + cost;
+                a.clock += cost / local.max(1) as f64;
             }
-            let first_waiting = s.waiting.iter().map(|w| w.start).min().unwrap_or(u128::MAX);
-            s.clock = s.clock.max(start.min(first_waiting));
             return Ok(());
         }
-        if at.is_none() {
-            s.waiting.push(Waiting { flow: id, start, cost, asked: now });
+        if let Some(w) = fresh {
+            s.waiting.push(w);
             self.waits.fetch_add(1, Ordering::Relaxed);
         }
         let short = ahead + cost - s.tokens;
@@ -240,7 +312,7 @@ mod tests {
     }
 
     /// Runs flows that each offer frames of their own size again and again
-    /// from their own start, asking every millisecond, and returns how long
+    /// from their own start, asking every two milliseconds, and returns how long
     /// each one's first frame took to pass.
     fn first_waits(b: &RoomBudget, flows: &mut [(Flow<'_>, usize, Duration)], t0: Instant, until: Duration) -> Vec<Option<Duration>> {
         let mut out = vec![None; flows.len()];
@@ -251,7 +323,7 @@ mod tests {
                     out[i] = Some(t - *start);
                 }
             }
-            t += Duration::from_millis(1);
+            t += Duration::from_millis(2);
         }
         out
     }
@@ -284,8 +356,8 @@ mod tests {
 
     /// Flood review F1. With thirty-one connections offering small frames
     /// all the time, one large frame from the same address used to wait for
-    /// as long as they kept at it. In turn, it waits about one frame from
-    /// each of them and the time its own size takes to refill.
+    /// as long as they kept at it. In turn, it waits about its size times the
+    /// connections waiting, over the rate.
     #[test]
     fn a_large_frame_waits_its_turn_not_the_whole_flood() {
         let t0 = Instant::now();
@@ -295,7 +367,7 @@ mod tests {
         flows.push((b.flow("same"), 64 * 1024 + 88, Duration::from_secs(2)));
         let waits = first_waits(&b, &mut flows, t0, Duration::from_secs(10));
         let big = waits[31].expect("the large frame never passed");
-        assert!(big < Duration::from_millis(400), "64 KiB waited {big:?}");
+        assert!(big < Duration::from_millis(2600), "64 KiB waited {big:?}");
     }
 
     /// One address's connections share one address's part of the room.
@@ -311,41 +383,59 @@ mod tests {
             let mut member = b.flow(address);
             let (mut theirs, mut ours) = (0usize, 0usize);
             let mut t = Duration::ZERO;
-            while t < Duration::from_secs(20) {
+            while t < Duration::from_secs(10) {
+                // Counted after the first two seconds, once the opening burst
+                // has gone.
+                let counted = t >= Duration::from_secs(2);
                 for f in flood.iter_mut() {
-                    if b.take(f, 4096 + 88, t0 + t).is_ok() {
+                    if b.take(f, 4096 + 88, t0 + t).is_ok() && counted {
                         theirs += 4096 + 88;
                     }
                 }
-                if b.take(&mut member, 64 * 1024 + 88, t0 + t).is_ok() {
+                if b.take(&mut member, 64 * 1024 + 88, t0 + t).is_ok() && counted {
                     ours += 64 * 1024 + 88;
                 }
-                t += Duration::from_millis(1);
+                t += Duration::from_millis(2);
             }
             let part = ours as f64 / (ours + theirs) as f64;
             assert!((low..high).contains(&part), "from {address:?}, one connection got {part:.3} of the room");
         }
     }
 
-    /// A connection that has sent little lately goes in the next turn, so
-    /// its frame, however large, waits for about one frame from each
-    /// connection ahead of it and for the bucket to fill, not for its share.
+    /// A small frame from a connection that has sent little lately finishes
+    /// early and goes next; a whole frame from another address than the
+    /// flood waits about two seconds, its address's half of the room.
     #[test]
-    fn a_connection_that_has_sent_little_goes_next() {
+    fn a_small_frame_goes_next_and_a_whole_frame_gets_its_addresss_half() {
         let t0 = Instant::now();
         let b = RoomBudget::new(MIB as u64, (MIB + 88) as u64, t0);
         let mut flows: Vec<(Flow<'_>, usize, Duration)> = (0..31).map(|_| (b.flow("same"), 4096 + 88, Duration::ZERO)).collect();
         flows.push((b.flow("same"), 300 + 88, Duration::from_secs(2)));
-        let waits = first_waits(&b, &mut flows, t0, Duration::from_secs(4));
+        flows.push((b.flow("other"), MIB, Duration::from_secs(2)));
+        let waits = first_waits(&b, &mut flows, t0, Duration::from_secs(6));
         let small = waits[31].expect("the small frame never passed");
         assert!(small < Duration::from_millis(150), "300 B waited {small:?}");
-        drop(flows);
-        let mut flows: Vec<(Flow<'_>, usize, Duration)> = (0..31).map(|_| (b.flow("same"), 4096 + 88, Duration::ZERO)).collect();
-        flows.push((b.flow("same"), MIB, Duration::from_secs(2)));
-        let t1 = t0 + Duration::from_secs(10);
-        let waits = first_waits(&b, &mut flows, t1, Duration::from_secs(6));
-        let big = waits[31].expect("the whole frame never passed");
-        assert!(big < Duration::from_millis(1300), "1 MiB waited {big:?}");
+        let big = waits[32].expect("the whole frame never passed");
+        assert!(big < Duration::from_millis(3000), "1 MiB waited {big:?}");
+    }
+
+    /// Flood review 2 R1. Start-tag ties used to go by flow id, so a member
+    /// who joined after the flood's connections waited for one frame from
+    /// every one of them on every round: about 30 s for a 300 B edit against
+    /// 1 MiB flood frames. A newcomer now goes before the flood's next round,
+    /// whether the flood comes from one address or from thirty-one.
+    #[test]
+    fn a_member_who_joins_mid_flood_does_not_wait_for_the_floods_round() {
+        for many in [false, true] {
+            let t0 = Instant::now();
+            let b = RoomBudget::new(MIB as u64, (MIB + 88) as u64, t0);
+            let names: Vec<String> = (0..31).map(|i| if many { format!("flood-{i}") } else { "flood".into() }).collect();
+            let mut flows: Vec<(Flow<'_>, usize, Duration)> = names.iter().map(|a| (b.flow(a), MIB, Duration::ZERO)).collect();
+            flows.push((b.flow("member"), 388, Duration::from_secs(5)));
+            let waits = first_waits(&b, &mut flows, t0, Duration::from_secs(7));
+            let small = waits[31].expect("the edit never passed");
+            assert!(small < Duration::from_millis(100), "a newcomer's 300 B edit waited {small:?} (flood from {} address(es))", if many { 31 } else { 1 });
+        }
     }
 
     /// Nobody can spend what a frame ahead of it has claimed: a frame
@@ -355,16 +445,15 @@ mod tests {
         let t0 = Instant::now();
         let b = RoomBudget::new(MIB as u64, MIB as u64, t0);
         let mut first = b.flow("a");
-        // Eight connections from the other address: its frames weigh eight
-        // times as much in line.
         let mut behind = b.flow("b");
-        let _rest: Vec<Flow<'_>> = (0..7).map(|_| b.flow("b")).collect();
         assert!(b.take(&mut behind, MIB - 1000, t0).is_ok(), "nearly the whole burst");
         assert!(b.take(&mut first, MIB / 2, t0).is_err(), "first in line, waiting for the bucket");
-        let t = t0 + Duration::from_millis(200);
-        assert!(b.take(&mut behind, 100 * 1000, t).is_err(), "the frame behind it spent its claim");
-        assert!(b.take(&mut first, MIB / 2, t0 + Duration::from_millis(510)).is_ok());
-        assert!(b.take(&mut behind, 100 * 1000, t0 + Duration::from_millis(610)).is_ok());
+        assert!(b.take(&mut first, MIB / 2, t0 + Duration::from_millis(450)).is_err());
+        // Enough for the frame behind on its own, not for both.
+        let t = t0 + Duration::from_millis(600);
+        assert!(b.take(&mut behind, 600 * 1000, t).is_err(), "the frame behind it spent its claim");
+        assert!(b.take(&mut first, MIB / 2, t0 + Duration::from_millis(610)).is_ok());
+        assert!(b.take(&mut behind, 600 * 1000, t0 + Duration::from_millis(1300)).is_ok());
     }
 
     /// A waiting frame whose connection stops asking (busy writing to a slow

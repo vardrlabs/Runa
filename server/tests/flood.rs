@@ -756,6 +756,50 @@ async fn thirty_one_connections_from_one_address_get_one_addresss_share() {
     assert!(v_seen.close().is_none(), "V was closed");
 }
 
+/// Flood review 2, R1. Waiting frames with the same place in line used to go
+/// by join order, so a member who joined after the flood's connections waited
+/// for one frame from every one of them on every round: with 1 MiB flood
+/// frames from 31 /64s, about 25 s to join and 30 s for each typed edit. Now
+/// addresses take turns first, and a tie goes to whoever has just started
+/// sending, then to the smaller frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_who_joins_mid_flood_does_not_wait_for_the_floods_round() {
+    let (server, _) = spawn(runa_server::config::Config { trusted_proxy: true, ..deployed() }).await;
+    let k = create_room(&server).await;
+    let mut ps = Vec::new();
+    for i in 0..31 {
+        let address = format!("2001:db8:{}::1", i + 1);
+        ps.extend(puppets_from(&server, &k, 1, Arc::new(AtomicUsize::new(0)), Some(&address)).await);
+    }
+    let room = k.room.clone();
+    let floods = flood(&mut ps, move || sized(&room, FT_AWARENESS, MIB - 64, 0x41), usize::MAX);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let t = std::time::Instant::now();
+    let ws = connect_from(&server, &k.room, "198.51.100.7").await;
+    let (v, _) = tokio::time::timeout(Duration::from_secs(9), join_on(ws, &k, &[1; 32], json!({ "acks": true })))
+        .await
+        .expect("V's join waited for the flood's round");
+    let joined_in = t.elapsed();
+    let (mut v_tx, v_seen) = watch(v);
+    let mut waits = Vec::new();
+    for i in 0..3 {
+        let t = std::time::Instant::now();
+        v_tx.send(sized(&k.room, FT_DOC_UPDATE, 300, 0x56)).await.unwrap();
+        until("V's ack", 12, || v_seen.all(FT_DOC_ACK).len() > i).await;
+        waits.push(t.elapsed());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    for h in floods {
+        h.abort();
+    }
+    eprintln!("V joined in {joined_in:?}; its edits waited {waits:?}");
+    assert!(joined_in < Duration::from_secs(3), "V's join waited {joined_in:?}");
+    for w in &waits {
+        assert!(*w < Duration::from_secs(3), "an edit waited {w:?}");
+    }
+}
+
 /// Flood review F1, the page's side. While the room's budget holds a
 /// connection's frame for more than a second, the server tells it so with a
 /// HELD frame, and again every few seconds, so the page does not give up a
