@@ -509,6 +509,31 @@ describe("a connection whose frame the room is holding", () => {
     await waitFor(() => FakeWebSocket.all.length === 2, 1000);
   });
 
+  // Flood review 2, R2 (the reviewer's case). A PONG used to restart the
+  // two-minute allowance, so a server that answered every PING but never
+  // stored the edit kept the page on that connection for good.
+  it("gives up on an edit that is never stored, however many PINGs are answered", async () => {
+    const { socket } = await makeSocket({ ackTimeoutMs: 150, heldMaxPauseMs: 300, heartbeatMs: 100 });
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck({ heartbeat: true }));
+    await socket.sendUpdate(text("never acked"));
+    await waitFor(() => docFrames(ws).length === 1);
+    const stopHeld = keepDelivering(ws, held, 50);
+    let pongs = 0;
+    const t = setInterval(() => {
+      const pings = ws.sent.filter((f) => f[3] === FT.PING).length;
+      while (pongs < pings) {
+        ws.deliver(buildJsonFrame(FT.PONG, ROOM, 0, { roster: [] }));
+        pongs++;
+      }
+    }, 10);
+    await sleep(3000);
+    clearInterval(t);
+    stopHeld();
+    expect(ws.onmessage === null ? "abandoned" : `still connected after 3 s, ${pongs} PONGs`).toBe("abandoned");
+  });
+
   it("ignores a frame type it does not know", async () => {
     const errors: number[] = [];
     await makeSocket({ events: { onError: (c) => errors.push(c) } });

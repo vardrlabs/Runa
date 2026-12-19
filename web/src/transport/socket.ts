@@ -188,9 +188,10 @@ const HEARTBEAT_MS = 15_000;
 /// HELD frame after a second and every few seconds after that, and the
 /// deadlines above then count from the latest one: a connection that is only
 /// waiting its turn behind someone else's flood is not given up for dead.
-/// They count from no later than this long after the first HELD of a run,
-/// so a server that kept sending HELD and never took anything cannot keep a
-/// page waiting on it for good. Two minutes is the longest vote.
+/// Each pending thing (the oldest unacknowledged frame, an unanswered PING)
+/// counts from no later than this long after it was sent, so a server that
+/// kept sending HELD and never took anything cannot keep a page waiting on
+/// it for good, whatever else it answers. Two minutes is the longest vote.
 const HELD_MAX_PAUSE_MS = 120_000;
 
 /// Split updates this client has finished assembling, remembered so that a
@@ -355,11 +356,9 @@ export class RunaSocket {
   /// the connection is alive, so a PING is only given up on once nothing at
   /// all has arrived for the timeout.
   private lastFrameAt = 0;
-  /// The latest HELD on this connection, and the first since the last ack
-  /// or PONG (see HELD_MAX_PAUSE_MS). An ack ends a run but not the credit
-  /// of the latest HELD: the next frame in flight may be held too, and its
+  /// The latest HELD on this connection (see HELD_MAX_PAUSE_MS). An ack
+  /// does not clear it: the next frame in flight may be held too, and its
   /// next HELD can be up to three seconds away.
-  private heldSince: number | null = null;
   private lastHeldAt: number | null = null;
   /// The ticket the last process handed over as it stopped, until a join
   /// succeeds. Kept past that, a room shredded after coming back could be
@@ -861,14 +860,11 @@ export class RunaSocket {
       return;
     }
     if (header.frameType === FT.DOC_ACK) {
-      this.endHeld();
       this.handleAck(parsed.body);
       return;
     }
     if (header.frameType === FT.HELD) {
-      const now = performance.now();
-      this.heldSince ??= now;
-      this.lastHeldAt = now;
+      this.lastHeldAt = performance.now();
       return;
     }
     if (header.frameType === FT.RESTART_NOTICE) {
@@ -900,7 +896,6 @@ export class RunaSocket {
     }
     if (header.frameType === FT.PONG) {
       this.pingSentAt = null;
-      this.endHeld();
       try {
         const { roster } = JSON.parse(textDecoder.decode(parsed.body)) as { roster: unknown };
         if (Array.isArray(roster)) this.events.onRoster?.(roster as WireRoster);
@@ -1406,17 +1401,13 @@ export class RunaSocket {
     }
   }
 
-  /// The reader moved: a new run of HELD starts with the next one.
-  private endHeld(): void {
-    this.heldSince = null;
-  }
-
-  /// The latest HELD the deadlines may count from, if any: the latest one,
-  /// but never later than HELD_MAX_PAUSE_MS after the first of its run.
-  private heldCredit(): number {
-    if (this.lastHeldAt === null) return -Infinity;
-    if (this.heldSince === null) return this.lastHeldAt;
-    return Math.min(this.lastHeldAt, this.heldSince + (this.opts.heldMaxPauseMs ?? HELD_MAX_PAUSE_MS));
+  /// What the deadline of something sent at `sentAt` counts from: when it
+  /// was sent, or the latest HELD, but never later than HELD_MAX_PAUSE_MS
+  /// after it was sent (flood review 2, R2: a run of HELD used to restart
+  /// at every PONG, so a server answering PINGs could hold an edit for good).
+  private deadlineFrom(sentAt: number): number {
+    if (this.lastHeldAt === null) return sentAt;
+    return Math.max(sentAt, Math.min(this.lastHeldAt, sentAt + (this.opts.heldMaxPauseMs ?? HELD_MAX_PAUSE_MS)));
   }
 
   private startLiveness(): void {
@@ -1427,7 +1418,6 @@ export class RunaSocket {
     this.pingSentAt = null;
     this.lastPingAt = performance.now();
     this.lastFrameAt = this.lastPingAt;
-    this.heldSince = null;
     this.lastHeldAt = null;
     this.livenessTimer = setInterval(() => {
       if (gen !== this.generation) {
@@ -1435,15 +1425,14 @@ export class RunaSocket {
         return;
       }
       const now = performance.now();
-      const held = this.heldCredit();
       const oldest = this.inflight[0];
-      if (oldest && now - Math.max(oldest.sentAt, held) > timeout) {
+      if (oldest && now - this.deadlineFrom(oldest.sentAt) > timeout) {
         this.abandonConnection();
         return;
       }
       if (!this.heartbeat) return;
       if (this.pingSentAt !== null) {
-        if (now - Math.max(this.pingSentAt, this.lastFrameAt, held) > timeout) this.abandonConnection();
+        if (now - Math.max(this.deadlineFrom(this.pingSentAt), this.lastFrameAt) > timeout) this.abandonConnection();
         return;
       }
       if (now - this.lastPingAt >= beat) {
