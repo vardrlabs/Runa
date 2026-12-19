@@ -1,7 +1,8 @@
 import { Worker } from "node:worker_threads";
+import { isBuiltin } from "node:module";
 import { fileURLToPath } from "node:url";
-import { dirname } from "node:path";
-import { build } from "esbuild";
+import { dirname, join } from "node:path";
+import { build, type Rollup } from "vite";
 import { beforeAll, describe, expect, it } from "vitest";
 import { PreviewRenderer, type PreviewOutcome, type WorkerLike } from "./preview";
 
@@ -23,26 +24,49 @@ let code = "";
 beforeAll(async () => {
   // The thread runs a bundle, as the browser does, so it needs nothing from
   // vitest's transform and nothing from the Node version's TypeScript support.
-  const out = await build({
-    stdin: {
-      contents: `
-        import { parentPort } from "node:worker_threads";
-        import { handleRenderRequest } from "./protocol";
-        parentPort.on("message", (m) => {
-          void handleRenderRequest(m).then((r) => { if (r) parentPort.postMessage(r); });
-        });
-        parentPort.postMessage({ type: "ready" });
-      `,
-      resolveDir: dirname(fileURLToPath(import.meta.url)),
-      loader: "ts",
-    },
-    bundle: true,
-    format: "esm",
-    platform: "node",
-    write: false,
+  // Vite builds it, being a declared dependency and the tool that builds the
+  // real worker, here for Node: plain package builds, and nothing left to
+  // import but Node's own modules. The entry exists only in this plugin; its
+  // imports resolve from this folder.
+  const here = dirname(fileURLToPath(import.meta.url));
+  const entry = join(here, "preview-thread-entry.js");
+  const out = (await build({
+    configFile: false,
+    root: here,
     logLevel: "silent",
-  });
-  code = out.outputFiles[0].text;
+    plugins: [
+      {
+        name: "preview-thread-entry",
+        enforce: "pre",
+        resolveId: (id) => (id === entry || id === "preview-thread-entry.js" ? entry : null),
+        load: (id) =>
+          id === entry
+            ? `
+              import { parentPort } from "node:worker_threads";
+              import { handleRenderRequest } from "./protocol";
+              parentPort.on("message", (m) => {
+                void handleRenderRequest(m).then((r) => { if (r) parentPort.postMessage(r); });
+              });
+              parentPort.postMessage({ type: "ready" });
+            `
+            : null,
+      },
+    ],
+    ssr: { noExternal: true, target: "node" },
+    build: {
+      ssr: "preview-thread-entry.js",
+      write: false,
+      minify: false,
+      rollupOptions: { output: { format: "es", inlineDynamicImports: true } },
+    },
+  })) as Rollup.RollupOutput | Rollup.RollupOutput[];
+  const [first] = Array.isArray(out) ? out : [out];
+  const chunk = first.output.find((o): o is Rollup.OutputChunk => o.type === "chunk" && o.isEntry);
+  if (!chunk) throw new Error("the build produced no entry chunk");
+  code = chunk.code;
+  // Everything but Node's own modules is in the bundle.
+  const imported = [...code.matchAll(/^import .* from "([^"]+)";$/gm)].map((m) => m[1]);
+  expect(imported.filter((name) => !isBuiltin(name))).toEqual([]);
 }, 60_000);
 
 class ThreadWorker implements WorkerLike {
@@ -101,6 +125,13 @@ describe("a hostile document in the preview", () => {
       expect(longestStallMs).toBeLessThan(500);
     });
   }
+
+  it("answers too large, not with 20 MB of HTML, for 24 KB that repeats one long address", async () => {
+    const source = `[a]: https://example.org/${"x".repeat(20_000)}\n\n${"[a] ".repeat(1000)}`;
+    const { outcome, longestStallMs } = await renderOnce(source);
+    expect(outcome).toEqual({ kind: "too-large" });
+    expect(longestStallMs).toBeLessThan(500);
+  });
 
   it("still renders an ordinary 50 KB document, sanitised", async () => {
     const source = ("Some **bold** text and a [link](https://example.org).\n\n<img src=x onerror=alert(1)>\n\n").repeat(600);
