@@ -41,6 +41,8 @@ describe("the shred dialog", () => {
     render(3);
     expect(dialog().querySelector("select")).toBeNull();
     expect(dialog().textContent).toContain("Every one of the 3 people connected right now has to agree");
+    // The count is of connections, so the dialog says so.
+    expect(dialog().textContent).toContain("Each open tab counts as one person.");
     expect(dialog().textContent).not.toMatch(/majority|two-thirds|half/i);
   });
 

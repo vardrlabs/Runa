@@ -25,6 +25,7 @@ import { type TemperState } from "../ui/temper";
 import { QuorumDial, useAccent } from "../ui/dial";
 import { ShredModal } from "../ui/ShredModal";
 import type { ShredRequest } from "../shred/machine";
+import { shredRefusalText } from "../shred/refusals";
 import { MissingKey } from "./MissingKey";
 import { exportPdf, type ExportDensity } from "../export/paged";
 import { exportMarkdown } from "../export/markdown";
@@ -368,13 +369,7 @@ function JoinableRoom(props: RoomProps) {
             // Say it out loud. A shred request that no peer will act on has to
             // be visible to somebody, or it looks exactly like a request that
             // was never sent.
-            announce(
-              reason === "roster-mismatch"
-                ? "Ignored a shred request: this room's occupant list disagrees with the sender's."
-                : reason === "cancel-not-from-initiator"
-                  ? "Ignored an attempt to cancel the shred vote by someone who did not start it."
-                  : `Ignored a shred request (${reason}).`,
-            );
+            announce(shredRefusalText(reason));
           },
           onHistoryPressure: (m) => setHistoryPressure(m),
           onKeyStatus: (m, alarming) => setKeyStatus(m ? { text: m, alarming } : null),

@@ -100,16 +100,14 @@ export function ShredModal(props: ShredModalProps) {
   );
 }
 
-/// The machine's state names are for the machine. Anything unrecognised is
-/// passed through, because the session also routes human messages (an
-/// extension notice, say) down this same channel.
 /// Shred asks everyone, so the only thing to say before confirming is who
-/// that is.
+/// that is. The count is of connections, which is what the vote counts, so
+/// the sentence says that a second tab is a second person.
 function whoDecides(peerCount: number): string {
   if (peerCount <= 1) {
     return "You are the only one here, so the room is destroyed as soon as you confirm.";
   }
-  return `Every one of the ${peerCount} people connected right now has to agree, and any one of them can say no.`;
+  return `Every one of the ${peerCount} people connected right now has to agree, and any one of them can say no. Each open tab counts as one person.`;
 }
 
 /// "COPPER-LANTERN", "COPPER-LANTERN and TIN-HARBOUR", "A, B and C".
@@ -119,6 +117,9 @@ function formatNames(names: string[]): string {
   return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
+/// The machine's state names are for the machine. Anything unrecognised is
+/// passed through, because the session also routes human messages (an
+/// extension notice, say) down this same channel.
 function humanState(state: string): string {
   switch (state) {
     case "IDLE":

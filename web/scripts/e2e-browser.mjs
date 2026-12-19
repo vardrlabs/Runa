@@ -2189,7 +2189,17 @@ async function main() {
     throw new Error("[shred] the peer was never prompted: the request was dropped in silence");
   }
   await alice.click('[role="alertdialog"] button:has-text("Reject")');
-  await bob.waitForTimeout(500);
+
+  // And her answer must reach him and be counted. Bob's tab takes a vote only
+  // from the connection of the person who signed it, comparing the peer id the
+  // relay attached with the one in the vote, so if those two encodings ever
+  // disagreed every shred would quietly run out its clock instead of ending
+  // here.
+  try {
+    await bob.waitForSelector('[role="alertdialog"] >> text=Someone declined. The room stays.', { timeout: 15000 });
+  } catch {
+    throw new Error("[shred] alice's refusal never reached bob's tab: an honest vote was not counted");
+  }
 
   // Export offered PDF at one fixed size and nothing else: a long document
   // became sixty-odd pages with no way to change it, and there was no way to

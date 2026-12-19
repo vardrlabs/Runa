@@ -494,6 +494,85 @@ describe("a settled vote stays settled", () => {
   });
 });
 
+describe("each layer that keeps a settled vote settled", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  /// A asks, B approves, the third peer is marked unreachable, and the
+  /// deadline passes.
+  async function expiredWhileStalled() {
+    const h = await makeHarness(3);
+    const keys = [...h.identities.keys()];
+    const req = await h.machine.createRequest("room", 0, 60_000);
+    await h.machine.onVoteIncoming(await makeVote(h, keys[1], req.requestId, "APPROVE"));
+    h.machine.markUnreachable(keys[2]);
+    expect(h.machine.state).toBe("STALLED");
+    vi.advanceTimersByTime(60_001);
+    expect(h.machine.state).toBe("EXPIRED");
+    return { h, keys };
+  }
+
+  it("a heartbeat after the deadline leaves the expired vote's record alone", async () => {
+    const { h, keys } = await expiredWhileStalled();
+    const before = { waiting: h.machine.waitingOn(), tally: h.machine.tally() };
+    h.machine.noteHeartbeat(keys[2]);
+    expect(h.machine.waitingOn()).toEqual(before.waiting);
+    expect(h.machine.tally()).toEqual(before.tally);
+  });
+
+  it("an unreachable mark after the deadline leaves the expired vote's record alone", async () => {
+    const h = await makeHarness(3);
+    const keys = [...h.identities.keys()];
+    await h.machine.createRequest("room", 0, 60_000);
+    vi.advanceTimersByTime(60_001);
+    expect(h.machine.state).toBe("EXPIRED");
+    const before = { waiting: h.machine.waitingOn(), tally: h.machine.tally() };
+    h.machine.markUnreachable(keys[1]);
+    expect(h.machine.waitingOn()).toEqual(before.waiting);
+    expect(h.machine.tally()).toEqual(before.tally);
+  });
+
+  it("evaluating an expired vote changes nothing, even when nothing else stops the call", async () => {
+    const { h } = await expiredWhileStalled();
+    const stalls = h.hooks.stalls.length;
+    (h.machine as unknown as { evaluate(): void }).evaluate();
+    expect(h.machine.state).toBe("EXPIRED");
+    expect(h.hooks.stalls.length).toBe(stalls);
+  });
+});
+
+describe("a refused request changes nothing", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("leaves a settled vote as it was when the next request is refused", async () => {
+    const h = await makeHarness(2);
+    const keys = [...h.identities.keys()];
+    const responder = new ShredMachine(h.identities.get(keys[1])!, keys[1], () => h.roster, h.hooks);
+    const first = await h.machine.createRequest("room", 0, 60_000);
+    expect(await responder.onRequestIncoming(first)).toBe(true);
+    await responder.castMyVote(first.requestId, "REJECT");
+    expect(responder.state).toBe("REJECTED");
+
+    const bad = [
+      await signedRequest(h, keys[0], { deadlineMs: 600_000 }),
+      await signedRequest(h, keys[0], { policy: "MAJORITY" }),
+      await signedRequest(h, keys[0], { rosterHash: "not-this-room" }),
+      { ...(await signedRequest(h, keys[0], {})), sig: "QUFBQQ==" },
+    ];
+    for (const req of bad) {
+      expect(await responder.onRequestIncoming(req)).toBe(false);
+      expect(responder.state).toBe("REJECTED");
+      expect(responder.currentRequest()?.requestId).toBe(first.requestId);
+    }
+
+    // A request that passes every check still replaces it.
+    const next = await h.machine.createRequest("room", 0, 60_000);
+    expect(await responder.onRequestIncoming(next)).toBe(true);
+    expect(responder.state).toBe("VOTING");
+  });
+});
+
 describe("a request id is used once", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());

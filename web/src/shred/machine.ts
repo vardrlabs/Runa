@@ -249,11 +249,10 @@ export class ShredMachine {
     }
     // A settled vote is not a vote in progress. Refusing every later request
     // until something calls reset() left the room unable to shred at all
-    // after one rejection or timeout.
-    if (this.state === "REJECTED" || this.state === "EXPIRED") {
-      this.reset();
-    }
-    if (this.state !== "IDLE") {
+    // after one rejection or timeout. It is cleared only once the new request
+    // has passed every check below, so a refused frame changes nothing.
+    const settled = this.state === "REJECTED" || this.state === "EXPIRED";
+    if (this.state !== "IDLE" && !settled) {
       this.hooks.onVoteRejectedByGuard("busy");
       return false;
     }
@@ -292,6 +291,7 @@ export class ShredMachine {
       this.hooks.onVoteRejectedByGuard("bad-signature");
       return false;
     }
+    if (settled) this.reset();
     this.rememberRequestId(request.requestId);
     this.frozen = { ...request, frozenRoster: roster };
     this.state = "VOTING";
