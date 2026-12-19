@@ -1548,7 +1548,7 @@ impl RoomRegistry {
             rooms: DashMap::new(),
             names: DashMap::new(),
             retired: DashMap::new(),
-            log_budget: std::sync::Arc::new(LogBudget::new(total_log_bytes)),
+            log_budget: std::sync::Arc::new(LogBudget::with_room_floor(total_log_bytes, max_rooms)),
             max_rooms: max_rooms.max(1),
             // Retired ids exist only to stop id reuse; bound the tombstones
             // so they cannot become their own memory leak.

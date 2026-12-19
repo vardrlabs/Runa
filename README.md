@@ -668,6 +668,14 @@ all rooms  max_rooms=512 max_log_mib_per_room=32 max_total_log_mib=512
 per-room limit only caps a single document; the total is what a host shared
 with anything else needs.
 
+Half of that total is set aside so that every room can hold
+`RUNA_MAX_TOTAL_LOG_MB / 2 / RUNA_MAX_ROOMS` of history of its own, however
+full the rest is: 512 KiB at the defaults. History a room holds above that
+comes out of the other half, which all rooms share. So one client who fills
+the shared half with rooms of its own can't stop anyone else's room from
+taking edits up to its floor, and a snapshot that makes a room's history
+smaller is always accepted, however full the budget is.
+
 | Variable | Default | What it bounds |
 |---|---|---|
 | `RUNA_MAX_TOTAL_LOG_MB` | `512` | **Ciphertext retained across all rooms.** The real memory ceiling |

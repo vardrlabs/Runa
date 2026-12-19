@@ -113,6 +113,29 @@ section, so this file is not documentation of the release, it is part of it.
   request asking to stay open for up to an hour. It now refuses one that asks
   for more than two minutes and never asks for more itself; the page asks for
   one minute.
+- **One address could fill the history budget every room shares, and then no
+  room could take an edit or compact its way out.** The server holds at most
+  `RUNA_MAX_TOTAL_LOG_MB` of history across all rooms. Someone who made rooms
+  of their own, filled each to its 32 MiB limit and left them alone could hold
+  all of it for as long as the rooms lived, which is up to 30 days; at the
+  deploy values that took one address about 70 minutes. From then on every
+  room on the server refused every edit with 4004, and since a refused edit is
+  not relayed either, live editing stopped too. The snapshot that would have
+  freed space was refused as well, because it reserved its own size before
+  giving back the entries it replaced. With a 4 MiB budget I reproduced it:
+  another room's 200-byte edit and the full room's own snapshot were both
+  refused. Now a snapshot asks the budget only for what it adds, and gives
+  back what it frees, so one that makes a room smaller is always taken. And
+  half of the budget is set aside as a floor for each room
+  (`RUNA_MAX_TOTAL_LOG_MB / 2 / RUNA_MAX_ROOMS`, 512 KiB at the defaults): a
+  room always gets its floor, and only what it holds above that comes from
+  the half all rooms share. Filling the shared half no longer stops anyone
+  else's room from taking edits up to its floor. Rooms that hold a lot of
+  history between snapshots can still be refused while someone holds the
+  shared half, until their next snapshot. I didn't limit how many rooms one
+  address may keep alive, because that would mean remembering addresses for
+  the life of a room, and the server forgets them once its rate limits no
+  longer need them. This has been in every release since 0.2.0-rc.2.
 - **The limits on how fast one connection may send never limited.** Each
   connection is meant to be held to 100 frames and 1 MiB a second, with a burst
   of twice that, and closed with 4002 when it goes past. From 0.2.0 through
