@@ -88,12 +88,20 @@ export async function exportPdf(density: ExportDensity = "normal", previewIsStal
   }
 
   document.body.classList.add("paged-mode");
+  let host: HTMLElement | null = null;
   try {
     const { Previewer: MaybePreviewer } = await loadPaged();
     if (!MaybePreviewer) throw new Error("pagedjs Previewer unavailable");
     const Previewer = MaybePreviewer;
-    const host = document.createElement("div");
+    host = document.createElement("div");
     host.id = "runa-paged-host";
+    // The pages carry a second copy of the document's links, outside the
+    // preview and its link handler (`ui/follow-link.ts`), and they are on
+    // screen while pagedjs lays them out and for a moment after the print
+    // dialog closes. Inert, nothing in them can be clicked or focused, so a
+    // link there cannot move the room's tab or skip the question about
+    // another site. Printing is unaffected.
+    host.setAttribute("inert", "");
     document.body.append(host);
 
     const previewer = new Previewer();
@@ -102,10 +110,12 @@ export async function exportPdf(density: ExportDensity = "normal", previewIsStal
 
     window.print();
     await new Promise((r) => setTimeout(r, 400));
-    host.remove();
   } catch {
     window.print();
   } finally {
+    // Also when the layout failed, which used to leave the pages, and their
+    // links, on the page for good.
+    host?.remove();
     document.body.classList.remove("paged-mode");
   }
 }
