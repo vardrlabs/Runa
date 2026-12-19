@@ -902,28 +902,37 @@ export class Session {
     return this.sealed ?? { ttl: { kind: "none", secs: 0 }, ceilingOptout: false, level: this.securityLevel };
   }
 
-  /// Everyone else in the room, in the order they joined, with the handle
-  /// their signing key gives them. A connection holding this tab's own key
-  /// (an earlier connection not yet gone) is not someone else.
-  async evictCandidates(): Promise<{ peerId: Uint8Array; handle: string }[]> {
+  /// Everyone else in the room, once per signing key, in the order their
+  /// first listed connection joined, with the handle that key gives them. A
+  /// person is their key: several tabs or a reconnect are one row, and a
+  /// removal names the key. A connection holding this tab's own key (an
+  /// earlier connection not yet gone) is not someone else.
+  async evictCandidates(): Promise<{ key: Uint8Array; handle: string }[]> {
     const me = this.internals.myPeerId;
     const others = [...this.internals.roster.values()]
       .filter((r) => r.pubkey && toB64(r.peerId) !== me && !bytesEqual(r.pubkey, this.identity.publicKeyRaw))
       .sort((a, b) => a.joinedAtSeq - b.joinedAtSeq || cmpBytes(a.peerId, b.peerId));
-    return Promise.all(others.map(async (r) => ({ peerId: r.peerId.slice(), handle: await handleFromPubkey(r.pubkey!) })));
+    const keys: Uint8Array[] = [];
+    for (const r of others) if (!keys.some((k) => bytesEqual(k, r.pubkey!))) keys.push(r.pubkey!.slice());
+    return Promise.all(keys.map(async (key) => ({ key, handle: await handleFromPubkey(key) })));
   }
 
-  /// Ask the room to remove `target`, or nobody (a link change). A shared
+  /// Ask the room to remove the person holding the signing key `targetKey`,
+  /// or nobody (a link change). A shared
   /// room's new passphrase is held to the create form's strength check and
   /// run through Argon2id here, before anyone is asked. Returns null once the
   /// request is out, or a code for `proposeErrorText`. The new way in belongs
   /// to the evict coordinator from the moment it is handed over: it wipes it
   /// on every path that does not keep it.
-  async proposeEviction(target: Uint8Array | null, passphrase?: string): Promise<string | null> {
+  async proposeEviction(targetKey: Uint8Array | null, passphrase?: string): Promise<string | null> {
     // A removed or left-out tab holds no way in the room still opens.
     if (this.destroyed || this.removedSaid || this.leftOutSaid) return "failed";
-    const victim = target ? ([...this.internals.roster.values()].find((r) => bytesEqual(r.peerId, target)) ?? null) : null;
-    if (target && !victim) return "target-gone";
+    // Any connection listed under the key: the one the dialog showed may
+    // have gone while another of theirs is here.
+    const victim = targetKey
+      ? ([...this.internals.roster.values()].find((r) => r.pubkey !== undefined && bytesEqual(r.pubkey, targetKey)) ?? null)
+      : null;
+    if (targetKey && !victim) return "target-gone";
     let way: WayIn;
     if (this.cfg.wayKind === "pass") {
       if (!passphrase || !estimatePassphrase(passphrase).ok) return "weak-passphrase";
@@ -943,8 +952,8 @@ export class Session {
       wipeWayIn(way);
       return "failed";
     }
-    // The coordinator checks the target against the roster again, on its
-    // queue, so a member who left during Argon2id is refused there.
+    // The coordinator looks the key up in the roster again, on its queue,
+    // so a person with no connection left after Argon2id is refused there.
     return this.evict.propose(victim, way);
   }
 

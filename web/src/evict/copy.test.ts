@@ -103,7 +103,6 @@ const IGNORED_REASONS = [
   "wrong-root",
   "unknown-proposer",
   "proposer-is-target",
-  "unknown-target",
   "target-key-mismatch",
   "roster-mismatch",
   "bad-signature",

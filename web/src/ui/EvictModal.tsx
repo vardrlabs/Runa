@@ -13,8 +13,10 @@ import {
 import { PassphraseField } from "./PassphraseField";
 import type { WayKind } from "../evict/reroot";
 
+/// One person, by their signing key: several connections under one key are
+/// one row.
 export interface EvictCandidate {
-  peerId: Uint8Array;
+  key: Uint8Array;
   handle: string;
 }
 
@@ -92,7 +94,8 @@ export function EvictModal(props: {
   state: string;
   stateReason?: string;
   returnFocus?: FocusFallback;
-  onPropose(target: Uint8Array | null, passphrase: string): Promise<string | null>;
+  /// `targetKey` is the chosen person's signing key, or null for a link change.
+  onPropose(targetKey: Uint8Array | null, passphrase: string): Promise<string | null>;
   /// Closes the dialog. An open request of this tab's stays open.
   onClose(): void;
   /// Withdraws this tab's own request, and closes the dialog.
@@ -142,7 +145,7 @@ export function EvictModal(props: {
     if (locked) return;
     setError(null);
     setBusy(true);
-    const target = choice >= 0 ? (props.candidates[choice]?.peerId ?? null) : null;
+    const target = choice >= 0 ? (props.candidates[choice]?.key ?? null) : null;
     let code: string | null;
     try {
       code = await props.onPropose(target, passphrase);

@@ -511,7 +511,8 @@ the threat model's section on removing someone.
 *Who decides.* Every member present except the person being removed must
 approve: the UNANIMOUS policy of the shred machine, with the target left out of
 the count. "The target" is the named peer and any other connection in the
-roster holding the same signing key. Every approval names that key as well as
+roster holding the same signing key: the target is that key, whichever of its
+connections is listed. Every approval names that key as well as
 the peer, so the server recognises all of those connections too. Any one of
 the members who must approve can stop it by refusing, and a request nobody
 settles fails at its deadline (60 seconds by default, at most two minutes).
@@ -551,10 +552,14 @@ only make prompts come and go. The target can still block its
 own removal another way: a connection it opened under another signing key before
 the request is a member whose approval is needed like any other, so it can
 refuse or leave, and eight such identities can fill every place a member holds.
-Connections that come and go under other signing keys also change every
-member's roster hash, so a stream of them can delay a request or keep it from
-starting, as any join or leave during a request can. Its own connections
-cannot, because the roster hash leaves them out.
+A connection that presents no signing key, which the server accepts, is in
+every request's list like anyone else, can never approve, and fails the vote
+when it leaves, so it blocks a removal the same way. Connections that come and
+go under other signing keys, or under none, also change every member's roster
+hash, so a stream of them can delay a request or keep it from starting, as any
+join or leave during a request can. Connections under the target's own key
+cannot, the named one included, because the roster hash leaves them out and a
+member takes a request whose named connection has gone.
 The threat model states what follows from this.
 
 *The new way in.* The proposer makes it before asking. For a private room it is
@@ -638,10 +643,28 @@ signing key in the raw form it sent in its JOIN, 32 bytes for Ed25519 or the
 fields are all zero.
 
 A member accepts a request only from a member in its roster, only if the root
-it names is the root of its own keyring, and only if it names a target in its
-roster with the signing key the roster shows for it, with a roster hash equal
-to its own, with itself in that roster under its own signing key, and with a
-valid signature over the digest of the target's key.
+it names is the root of its own keyring, only if its `targetKey` is a valid
+signing key that the proposer does not hold, only if the named peer, when it is
+listed, is listed under that key, with a roster hash equal to its own, with
+itself in that roster under its own signing key, and with a valid signature
+over the digest of the target's key. It signs an approval only over that same
+digest. It counts an approval only from a member whose approval the request
+needs, and only once. A REJECT carries no signature: the relay's sender
+envelope already binds who sent it, and under UNANIMOUS any member can block by
+not answering. A cancel counts only from the proposer. A member never makes a
+request whose deadline is zero or over 120 000 milliseconds, and refuses one it
+receives.
+
+The target is its signing key, for presence as for everything else, as the
+server holds it. A member takes a request whose named peer is not in its
+roster: the named connection may have left while the request was on its way,
+and another connection under the same key taken its place. The proposer names
+a connection listed under the key when it asks (the one the person chose, if
+it is still listed), and refuses to ask when no connection holds the key.
+A request whose key no listed connection holds removes nobody who is present.
+It still needs the approval of everyone listed, so it does no more than a link
+change, which everyone must also approve; each member is shown the handle of
+the key it names.
 
 The roster hash a request carries, and the one each member compares it with,
 covers the roster without the target: the canonical roster bytes of the shred
@@ -649,20 +672,14 @@ machine, taken over every entry except the named peer and every other entry
 holding the target's signing key. That is exactly the list the request
 freezes as the members whose approval it needs. A link change names nobody and
 covers every entry. So connections the target opens and closes under its own
-signing key while a request is made or read change neither the proposer's hash
-nor any member's, and cannot keep a request from starting; they never vote
-anyway. Anyone else joining or leaving between the proposer's snapshot and a
-member's check still changes the hash, and that member refuses the request.
-The proposer sends nothing if, while it builds the request, its roster without
-the target changes or the named peer is no longer listed under the key it
-names. The server reads no roster hash, and its own count already leaves out
-every connection holding the target's key. It signs an approval
-only over that same digest. It counts an approval only from a member whose
-approval the request needs, and only once. A REJECT carries no signature: the
-relay's sender envelope already binds who sent it, and under UNANIMOUS any
-member can block by not answering. A cancel counts only from the proposer. A
-member never makes a request whose deadline is zero or over 120 000
-milliseconds, and refuses one it receives.
+signing key while a request is made or read, the named one included, change
+neither the proposer's hash nor any member's, and cannot keep a request from
+starting; they never vote anyway. Anyone else joining or leaving between the
+proposer's snapshot and a member's check still changes the hash, and that
+member refuses the request. The proposer sends nothing if its roster without
+the target changes while it builds the request. The server reads no roster
+hash, and its own count already leaves out every connection holding the
+target's key.
 
 *EVICT_COMMIT.* Once every approval is in, the proposer sends EVICT_COMMIT
 with the room's current epoch, the one it holds, in the header. If it applies

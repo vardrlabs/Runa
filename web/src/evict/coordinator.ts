@@ -443,10 +443,14 @@ export class EvictCoordinator {
       let targetId: Uint8Array | null = null;
       let targetKey: Uint8Array | null = null;
       if (target) {
-        const entry = members.find((m) => eq(m.peerId, target.peerId));
-        const key = entry?.pubkey;
-        if (!key || (target.pubkey && !eq(target.pubkey, key))) return "bad-target";
-        if (eq(entry.peerId, me) || eq(key, this.d.identity.publicKeyRaw) || !algForPubkey(key)) return "bad-target";
+        // The target is a signing key. The connection the page showed may
+        // have gone while another of theirs is listed, so the request names
+        // whichever is listed now, that one if it still is.
+        const key = target.pubkey ?? members.find((m) => eq(m.peerId, target.peerId))?.pubkey;
+        if (!key || eq(key, myKey) || !algForPubkey(key)) return "bad-target";
+        const holders = members.filter((m) => m.pubkey !== undefined && eq(m.pubkey, key));
+        const entry = holders.find((m) => eq(m.peerId, target.peerId)) ?? holders[0];
+        if (!entry || eq(entry.peerId, me)) return "bad-target";
         targetId = entry.peerId.slice();
         targetKey = key.slice();
       }
@@ -478,14 +482,11 @@ export class EvictCoordinator {
       if (this.pending !== null || this.overBounds(myKey) || this.d.keyring.rootEpoch !== root) return "busy";
       // Someone joined or left meanwhile: every member would refuse the
       // request's roster digest, so it is not sent. Connections under the
-      // target's key coming and going are not counted, since the digest
-      // leaves them out; the named target itself must still be listed under
-      // that key, or every member would refuse it as an unknown target.
+      // target's key coming and going, the named one included, are not
+      // counted: the digest leaves them out, and members take a request
+      // whose named connection has gone.
       const now = this.d.members();
       if (!eq(canonicalRosterBytes(withoutTarget(now, targetId, targetKey)), canonicalRosterBytes(withoutTarget(members, targetId, targetKey)))) {
-        return "roster-changed";
-      }
-      if (targetId && !now.some((m) => eq(m.peerId, targetId) && m.pubkey !== undefined && targetKey !== null && eq(m.pubkey, targetKey))) {
         return "roster-changed";
       }
       const machine = this.newMachine();

@@ -178,8 +178,6 @@ export function ignoredText(reason: string, way?: WayKind): string {
       return `${request}, because it was made with a different list of people than this tab sees.`;
     case "unknown-proposer":
       return `${request}, because the person who sent it is not in this tab's list of people.`;
-    case "unknown-target":
-      return `${request}, because the person it names is not in this tab's list of people.`;
     case "target-key-mismatch":
       return `${request}, because it names someone by a key that is not theirs.`;
     case "proposer-is-target":

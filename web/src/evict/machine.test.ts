@@ -205,8 +205,6 @@ describe("the evict machine fails closed (amendment K)", () => {
     const [a, b, t] = room.people;
     const wrongKey = await requestBy(room, a, t, { targetKey: b.identity.publicKeyRaw });
     expect(await machineFor(room, b).onRequest(wrongKey, a.id)).toBe("target-key-mismatch");
-    const absent = await requestBy(room, a, t, { target: new Uint8Array(16).fill(0xee) });
-    expect(await machineFor(room, b).onRequest(absent, a.id)).toBe("unknown-target");
     const self = await requestBy(room, a, a);
     expect(await machineFor(room, b).onRequest(self, a.id)).toBe("proposer-is-target");
   });
@@ -863,5 +861,47 @@ describe("the roster digest leaves out the target's connections (audit V4)", () 
     const req = await requestBy(room, a, null);
     room.roster = [...room.roster, ghost(t, 1)];
     expect(await machineFor(room, b).onRequest(req, a.id)).toBe("roster-mismatch");
+  });
+});
+
+describe("the target is a key for presence, as the server holds it (audit V4)", () => {
+  it("takes a request whose named connection has left, while another connection under the key is listed", async () => {
+    const room = await makeRoom(4);
+    const [a, b, c, t] = room.people;
+    const req = await requestBy(room, a, t);
+    const t2: RosterEntry = { peerId: new Uint8Array(16).fill(0xd7), pubkey: t.identity.publicKeyRaw, joinedAtSeq: 40 };
+    room.roster = [...room.roster.filter((r) => r !== t.entry), t2];
+    const m = machineFor(room, b);
+    expect(await m.onRequest(req, a.id)).toBeNull();
+    expect(m.current()!.policySet.map((r) => r.peerId)).toEqual([a.id, b.id, c.id]);
+    expect(await m.onVote({ id: req.id, vote: "APPROVE", sig: await sign(t, req) }, t2.peerId)).toBe("not-in-policy-set");
+  });
+
+  it("takes a request naming a key nobody listed holds: nobody present is removed, and everyone listed must approve", async () => {
+    const room = await makeRoom(3);
+    const [a, b, c] = room.people;
+    const gone = await generateIdentity();
+    const ghost: Person = { id: new Uint8Array(16).fill(0xe9), identity: gone, entry: { peerId: new Uint8Array(16).fill(0xe9), pubkey: gone.publicKeyRaw, joinedAtSeq: 50 } };
+    const req = await requestBy(room, a, ghost);
+    const m = machineFor(room, b);
+    expect(await m.onRequest(req, a.id)).toBeNull();
+    expect(m.current()!.policySet.map((r) => r.peerId)).toEqual([a.id, b.id, c.id]);
+    m.recordOwn(await sign(b, req));
+    expect(m.state).toBe("VOTING");
+    await m.onVote(await approve(c, req), c.id);
+    expect(m.state).toBe("APPROVED");
+  });
+
+  it("still refuses a named connection listed under another key, a proposer naming its own key, and a key that is not one", async () => {
+    const room = await makeRoom(3);
+    const [a, b, t] = room.people;
+    // t's peer id, b's key: the named connection is listed and does not hold it.
+    expect(await machineFor(room, b).onRequest(await requestBy(room, a, t, { targetKey: b.identity.publicKeyRaw }), a.id)).toBe("target-key-mismatch");
+    // A peer id nobody holds, under the proposer's own key.
+    const own = await requestBy(room, a, t, { target: new Uint8Array(16).fill(0xee), targetKey: a.identity.publicKeyRaw });
+    expect(await machineFor(room, b).onRequest(own, a.id)).toBe("proposer-is-target");
+    // A peer id nobody holds, under bytes that are no signing key.
+    const junk = await requestBy(room, a, t, { target: new Uint8Array(16).fill(0xee), targetKey: new Uint8Array(7).fill(1) });
+    expect(await machineFor(room, b).onRequest(junk, a.id)).toBe("malformed");
   });
 });

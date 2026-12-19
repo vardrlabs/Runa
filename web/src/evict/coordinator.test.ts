@@ -710,7 +710,9 @@ describe("EvictCoordinator (amendment K)", () => {
     const same = { ...b.view(), pubkey: a.identity.publicKeyRaw };
     expect(await a.ev.propose(same, w2)).toBe("bad-target");
     expect(w2.secret.every((x) => x === 0)).toBe(true);
-    expect(await a.ev.propose({ ...b.view(), peerId: new Uint8Array(16).fill(0xee) }, newLinkWayIn())).toBe("bad-target");
+    // A peer id nobody holds, under a key nobody holds either.
+    const stranger = await generateIdentity();
+    expect(await a.ev.propose({ ...b.view(), peerId: new Uint8Array(16).fill(0xee), pubkey: stranger.publicKeyRaw }, newLinkWayIn())).toBe("bad-target");
   });
 
   it("does not let the proposer vote its own request down by a vote", async () => {
@@ -2384,22 +2386,97 @@ describe("the person being removed cannot stop a removal by churning connections
     expect(x2.keyring.rootEpoch).toBe(0);
   });
 
-  it("does not send when the named connection itself left while the request was made, since every member would not find it", async () => {
+  it("still sends when the named connection itself left while the request was made, and the vote passes", async () => {
     const { hub, peers } = await room(3);
     const [a, b, c] = peers;
-    hub.peers.push(await connection(hub, c));
+    const x = await connection(hub, c);
+    hub.peers.push(x);
     const cfg = a.config;
     Object.defineProperty(a, "config", {
       get: () => {
-        hub.peers = hub.peers.filter((p) => p !== c);
+        hub.leave(c);
         return cfg;
       },
     });
+    expect(await a.ev.propose(c.view(), newLinkWayIn())).toBeNull();
+    await hub.flush();
+    expect(b.refusals).toEqual([]);
+    await answer(b, "APPROVE");
+    await hub.flush();
+    expect(hub.epoch).toBe(1);
+    for (const p of [a, b]) expect(p.keyring.rootEpoch).toBe(1);
+    expect(x.removed).toBe(true);
+  });
+
+  it("names a connection listed now under the key when the one the dialog showed has gone", async () => {
+    const { hub, peers } = await room(3);
+    const [a, b, c] = peers;
+    const x = await connection(hub, c);
+    hub.peers.push(x);
+    hub.leave(c);
+    await hub.flush();
+    expect(await a.ev.propose(c.view(), newLinkWayIn())).toBeNull();
+    const req = decodeRequest(hub.sent[0].pt)!;
+    expect(hexOf(req.target!)).toBe(hexOf(x.id));
+    expect(req.targetKey).toEqual(c.identity.publicKeyRaw);
+    await hub.flush();
+    await answer(b, "APPROVE");
+    await hub.flush();
+    expect(hub.epoch).toBe(1);
+    expect(x.removed).toBe(true);
+  });
+
+  it("refuses to ask for a key nobody listed holds", async () => {
+    const { hub, peers } = await room(3);
+    const [a, , c] = peers;
+    hub.leave(c);
+    await hub.flush();
     const way = newLinkWayIn();
-    expect(await a.ev.propose(c.view(), way)).toBe("roster-changed");
+    expect(await a.ev.propose(c.view(), way)).toBe("bad-target");
     expect(way.secret.every((x) => x === 0)).toBe(true);
     expect(hub.sent).toHaveLength(0);
-    expect(b.prompts).toHaveLength(0);
+  });
+
+  it("the target rotating the named connection between sending and reading stops nothing: the vote passes and every connection under its key is closed", async () => {
+    const { hub, peers } = await room(4);
+    const [a, b, d, c] = peers;
+    const x1 = await connection(hub, c);
+    const x2 = await connection(hub, c);
+    hub.peers.push(x1);
+    const relay = hub.sealed.bind(hub);
+    const held = holdFrames(hub);
+    // a names x1; before b and d read the request, x1 and c have gone and
+    // x2, under the same key, has joined.
+    expect(await a.ev.propose(x1.view(), newLinkWayIn())).toBeNull();
+    const req = decodeRequest(held[0].pt)!;
+    expect(hexOf(req.target!)).toBe(hexOf(x1.id));
+    hub.leave(x1);
+    hub.leave(c);
+    hub.peers.push(x2);
+    await hub.flush();
+    await release(hub, held, relay);
+    for (const p of [b, d]) {
+      expect(p.refusals).toEqual([]);
+      expect(p.prompts).toHaveLength(1);
+      expect(p.prompts[0].targetKey).toEqual(c.identity.publicKeyRaw);
+    }
+    // c comes back under its key too, before the commit.
+    hub.peers.push(c);
+    await answer(b, "APPROVE");
+    await answer(d, "APPROVE");
+    await hub.flush();
+    expect(hub.epoch).toBe(1);
+    for (const p of [a, b, d]) {
+      expect(p.keyring.rootEpoch).toBe(1);
+      expect(p.applied).toHaveLength(1);
+      expect(p.applied[0].targetKey).toEqual(c.identity.publicKeyRaw);
+    }
+    const commit = decodeCommit(hub.captured[0].body)!;
+    expect(commit.tail.wraps.map((w) => hexOf(w.p)).sort()).toEqual([hexOf(b.id), hexOf(d.id)].sort());
+    for (const x of [c, x2]) {
+      expect(x.removed).toBe(true);
+      expect(x.applied).toHaveLength(0);
+    }
   });
 
   it("members still take the request when the target's connections changed between its sending and their reading it", async () => {

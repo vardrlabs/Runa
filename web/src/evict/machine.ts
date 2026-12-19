@@ -20,7 +20,6 @@ export type Guard =
   | "wrong-root"
   | "unknown-proposer"
   | "proposer-is-target"
-  | "unknown-target"
   | "target-key-mismatch"
   | "roster-mismatch"
   | "bad-signature"
@@ -292,12 +291,19 @@ export class EvictMachine {
     const roster = this.d.members();
     const proposer = roster.find((r) => eq(r.peerId, sender));
     if (!proposer?.pubkey) return "unknown-proposer";
+    // The target is its signing key, for presence as for everything else,
+    // as the server holds it: the named connection may have left while the
+    // request was on its way, and another of the target's connections taken
+    // its place, so a missing peer id is not a refusal. A named connection
+    // that is listed must hold the key the request names. A key nobody
+    // listed holds removes nobody present, and the request still needs
+    // everyone listed, like a link change.
     if (req.target) {
       if (eq(req.target, sender)) return "proposer-is-target";
-      const target = roster.find((r) => eq(r.peerId, req.target!));
-      if (!target) return "unknown-target";
-      if (!target.pubkey || !req.targetKey || !eq(target.pubkey, req.targetKey)) return "target-key-mismatch";
-      if (eq(target.pubkey, proposer.pubkey)) return "proposer-is-target";
+      if (!req.targetKey || !algForPubkey(req.targetKey)) return "malformed";
+      if (eq(req.targetKey, proposer.pubkey)) return "proposer-is-target";
+      const named = roster.find((r) => eq(r.peerId, req.target!));
+      if (named && (!named.pubkey || !eq(named.pubkey, req.targetKey))) return "target-key-mismatch";
     }
     // This member votes only on a roster that lists it under its own signing
     // key. Otherwise the policy set it freezes would not need its approval (a

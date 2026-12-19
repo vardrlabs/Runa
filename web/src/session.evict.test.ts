@@ -112,7 +112,7 @@ interface SessionPrivates {
   evictStateChanged(state: string, reason?: string, vote?: { id: string; mine: boolean }): void;
   respondToEviction(id: string, choice: "APPROVE" | "REJECT"): Promise<void>;
   raiseEvictPrompt(p: { requestId: Uint8Array; proposerKey: Uint8Array; target: Uint8Array | null; targetKey: Uint8Array | null }): Promise<void>;
-  proposeEviction(target: Uint8Array | null, passphrase?: string): Promise<string | null>;
+  proposeEviction(targetKey: Uint8Array | null, passphrase?: string): Promise<string | null>;
   sealedConfig(): { ttl: { kind: string; secs: number }; ceilingOptout: boolean; level: string };
   carryOver(): boolean;
 }
@@ -533,12 +533,44 @@ describe("asking the room", () => {
     expect(propose).not.toHaveBeenCalled();
   });
 
-  it("says the person has left when they are no longer listed", async () => {
+  it("says the person has left when no connection holds their key", async () => {
     const { s, session } = fakeSession();
+    const other = { peerId: new Uint8Array(16).fill(8), pubkey: new Uint8Array(32).fill(2), joinedAtSeq: 2 };
+    (s.internals as { roster: Map<string, unknown> }).roster.set(toB64(other.peerId), other);
     const propose = vi.fn();
     s.evict = { propose };
-    expect(await session.proposeEviction(new Uint8Array(16).fill(8))).toBe("target-gone");
+    expect(await session.proposeEviction(new Uint8Array(32).fill(1))).toBe("target-gone");
     expect(propose).not.toHaveBeenCalled();
+  });
+
+  it("finds the person by their key when the connection the dialog showed has gone (audit V4)", async () => {
+    const { s, session } = fakeSession();
+    // The dialog listed them under one connection; only another, under the
+    // same key, is listed now.
+    const now = { peerId: new Uint8Array(16).fill(9), pubkey: new Uint8Array(32).fill(1), joinedAtSeq: 5 };
+    (s.internals as { roster: Map<string, unknown> }).roster.set(toB64(now.peerId), now);
+    const propose = vi.fn(async () => null);
+    s.evict = { propose };
+    expect(await session.proposeEviction(new Uint8Array(32).fill(1))).toBeNull();
+    expect((propose.mock.calls[0] as unknown as [unknown])[0]).toBe(now);
+  });
+
+  it("lists each other person once, by key, however many connections they hold (audit V4)", async () => {
+    const { s, session } = fakeSession();
+    const mine = new Uint8Array(32).fill(7);
+    s.identity = { publicKeyRaw: mine };
+    (s.internals as { myPeerId: string }).myPeerId = toB64(new Uint8Array(16).fill(1));
+    const roster = (s.internals as { roster: Map<string, unknown> }).roster;
+    const entries = [
+      { peerId: new Uint8Array(16).fill(1), pubkey: mine, joinedAtSeq: 1 },
+      { peerId: new Uint8Array(16).fill(2), pubkey: new Uint8Array(32).fill(3), joinedAtSeq: 2 },
+      { peerId: new Uint8Array(16).fill(3), pubkey: new Uint8Array(32).fill(4), joinedAtSeq: 3 },
+      { peerId: new Uint8Array(16).fill(4), pubkey: new Uint8Array(32).fill(3), joinedAtSeq: 4 },
+      { peerId: new Uint8Array(16).fill(5), pubkey: mine, joinedAtSeq: 5 },
+    ];
+    for (const e of entries) roster.set(toB64(e.peerId), e);
+    const rows = await (session as unknown as { evictCandidates(): Promise<{ key: Uint8Array; handle: string }[]> }).evictCandidates();
+    expect(rows.map((r) => r.key[0])).toEqual([3, 4]);
   });
 
   it("hands a private room's new link to the coordinator with the listed member", async () => {
@@ -547,7 +579,7 @@ describe("asking the room", () => {
     (s.internals as { roster: Map<string, unknown> }).roster.set(toB64(target.peerId), target);
     const propose = vi.fn(async () => null);
     s.evict = { propose };
-    expect(await session.proposeEviction(target.peerId.slice())).toBeNull();
+    expect(await session.proposeEviction(target.pubkey.slice())).toBeNull();
     expect(propose).toHaveBeenCalledTimes(1);
     const [victim, way] = propose.mock.calls[0] as unknown as [unknown, { kind: string; secret: Uint8Array }];
     expect(victim).toBe(target);

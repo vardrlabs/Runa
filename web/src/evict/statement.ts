@@ -62,7 +62,10 @@ export async function rosterDigest(roster: RosterEntry[]): Promise<Uint8Array> {
 /// proposer's roster digest, every member's check of it, and the policy set
 /// each side freezes all come from this one list, so they leave out exactly
 /// the same entries, and connections the target opens and closes under its
-/// own key change none of them.
+/// own key change none of them. Leaving out the named peer by its id adds
+/// nothing while every side requires a listed named peer to hold the key;
+/// it is kept so the lists still agree if a named peer is ever listed under
+/// another key, which every side refuses today.
 export function withoutTarget<T extends { peerId: Uint8Array; pubkey?: Uint8Array }>(
   roster: T[],
   target: Uint8Array | null,
