@@ -269,26 +269,31 @@ section, so this file is not documentation of the release, it is part of it.
   "aaa aaaa aaaaa aaaaaa aaaaaaa", "qwe rty uio asd fgh" and "one two three
   four five". A phrase with any other character was scored as if every
   character were new and random, so a repeated pattern passed, and so did
-  "P@ssw0rd!", "Summer2024!", "1qaz2wsx3edc", "the_cat_sat_on_the_mat" and
-  "Butterfly2024!". Now only a word from Generate's list is worth 11 bits, and
-  a word counts once however often it appears. Any other word of letters
-  counts as a dictionary word someone chose, 8 bits at three letters and 10
-  from four to twelve, and a longer run of letters counts as words typed
-  without spaces. The check also knows a set of patterns and gives each of
-  them little: a piece repeated end to end, runs like "abc" or "321", walks
-  along the keyboard and two of them woven together ("q1w2e3r4"), a word that
-  only extends another one in the phrase, number words, years, and a short
-  list of common password words with capitals, l33t spellings and digits or
-  symbols around them. It also scores the phrase with its words pulled apart
-  at marks, underscores, capitals and digits, and keeps the lower score. It's
-  still an estimate without a full dictionary: a famous phrase of ordinary
-  words, or a l33t spelling of a word that isn't on either list, can still
-  pass, and the threat model says exactly what it counts and what it can't
-  see. Generate draws five different words from its list, so what it makes
-  always scores 55 and passes. The check runs when a room is made, and in this
-  release also when a new passphrase is chosen for a room and when each member
-  checks that new passphrase, so a passphrase a room already uses keeps
-  working.
+  "P@ssw0rd!", "Summer2024!", "1qaz2wsx3edc", "the_cat_sat_on_the_mat",
+  "Butterfly2024!" and "John_F_Kennedy_1963". Now only a word from Generate's
+  list is worth 11 bits, and a word counts once however often it appears. Any
+  other word of letters counts as a dictionary word someone chose, 8 bits at
+  three letters and 10 from four to twelve, and a longer run of letters counts
+  as words typed without spaces, at 1.5 bits a letter. The check also knows a
+  set of patterns and gives each of them little: a piece repeated end to end,
+  runs like "abc" or "321", walks along the keyboard and two of them woven
+  together ("q1w2e3r4"), a word that only extends another one in the phrase,
+  number words, years, and a short list of common password words with
+  capitals, l33t spellings and digits or symbols around them. When a phrase's
+  pieces look like words, it also scores it with the words pulled apart at
+  marks, underscores, capitals and digits, and keeps the lower score. It reads
+  full-width letters as ordinary ones for the estimate. It's still an estimate
+  without a full dictionary. A famous phrase of ordinary words can pass, and
+  so can a phrase with pieces that don't look like words to it, such as a name
+  in mixed case or an abbreviation beside a single word, or a l33t spelling of
+  a word that isn't on either list. A random password of small letters and
+  digits alone is refused more often than one with capitals, about one in ten
+  at 16 characters. The threat model says exactly what the check counts and
+  what it can't see. Generate draws five different words from its list, so
+  what it makes always scores 55 and passes. The check runs when a room is
+  made, and in this release also when a new passphrase is chosen for a room
+  and when each member checks that new passphrase, so a passphrase a room
+  already uses keeps working.
 - **serde_json 1.0.157 and ed25519-dalek 3, clear of four advisories
   published in December 2026.** RUSTSEC-2026-0650 lets a crafted document
   overflow the stack when it is parsed into a `serde_json::Value`. The server

@@ -130,17 +130,19 @@ function keyStep(a: string, b: string): string | null {
   return null;
 }
 
-/// The steps from `a` to `b` that can be part of a pattern: to a neighbouring
-/// key in a direction, and up or down one letter or digit, or the same key.
-function patternSteps(a: string, b: string): string[] {
-  const out: string[] = [];
+/// The steps from `a` to `b` that can be part of a pattern, as bits: to a
+/// neighbouring key in one of six directions, and one letter or digit down,
+/// the same, or up.
+const STEP_BITS: Record<string, number> = { "0-1": 1, "01": 2, "1-1": 4, "11": 8, "-1-1": 16, "-11": 32 };
+function patternSteps(a: string, b: string): number {
+  let out = 0;
   const key = keyStep(a, b);
-  if (key !== null) out.push(`k${key}`);
+  if (key !== null) out |= STEP_BITS[key] ?? 0;
   const x = a.toLowerCase();
   const y = b.toLowerCase();
   const sameClass = (/^[a-z]$/.test(x) && /^[a-z]$/.test(y)) || (/^[0-9]$/.test(x) && /^[0-9]$/.test(y));
   const d = y.charCodeAt(0) - x.charCodeAt(0);
-  if (sameClass && Math.abs(d) <= 1) out.push(`s${d}`);
+  if (sameClass && Math.abs(d) <= 1) out |= 1 << (7 + d);
   return out;
 }
 
@@ -183,9 +185,11 @@ const MAX_TOKENS = 64;
 /// The longest word of letters treated as one dictionary word. A longer run
 /// of letters in one case is taken to be words typed without spaces.
 const MAX_WORD = 12;
-/// What one character of words typed without spaces is worth: ten bits for
-/// every five letters, about a dictionary word for every word's length.
-const GLUED_BITS_PER_LETTER = 2;
+/// What one letter of words typed without spaces is worth. English text
+/// carries about one to one and a half bits a letter, and a phrase people
+/// know carries less. At 1.5, "tobeornottobethatisthequestion" scores 45 and
+/// is refused, and random lower-case letters need 34 to pass.
+const GLUED_BITS_PER_LETTER = 1.5;
 /// What choosing how the words are joined is worth: an underscore, a dot or
 /// other mark, or capitals with nothing between. About thirty-two ways.
 const SEPARATOR_BITS = 5;
@@ -209,6 +213,9 @@ function tokenBits(raw: string[], charBits: number, memo: Map<string, number>): 
   const relax = (end: number, cost: number) => {
     if (cost < best[end]) best[end] = cost;
   };
+  // weave[k]: the pattern steps from character k - 2 to character k.
+  const weave = new Int32Array(n);
+  for (let k = 2; k < n; k++) weave[k] = patternSteps(chars[k - 2], chars[k]);
   // run[p][k]: how many characters from k on equal the one p further on.
   const run: Int32Array[] = [];
   for (let p = 1; 2 * p <= n; p++) {
@@ -268,13 +275,12 @@ function tokenBits(raw: string[], charBits: number, memo: Map<string, number>): 
     // one direction, or one letter or digit up or down, or the same again.
     // Worth two short walks.
     {
-      const steps: (string[] | null)[] = [null, null];
+      const steps = [~0, ~0];
       let j = i + 2;
       for (; j < n; j++) {
         const half = (j - i) % 2;
-        const here2 = patternSteps(chars[j - 2], chars[j]);
-        const still = steps[half] === null ? here2 : steps[half]!.filter((x) => here2.includes(x));
-        if (!still.length) break;
+        const still = steps[half] & weave[j];
+        if (!still) break;
         steps[half] = still;
       }
       for (let e = i + 6; e <= j; e++) relax(e, here + 2 * Math.log2(47) + Math.log2(e - i) + 1);
@@ -301,14 +307,16 @@ function wordShaped(token: string): boolean {
   return /^\p{Ll}+$/u.test(token) || /^\p{Lu}\p{Ll}*$/u.test(token) || /^\p{Lu}+$/u.test(token);
 }
 
-/// Whether letters could be an English word by their vowels: at least one in
-/// five (a, e, i, o, u or y), which "Starbucks" just makes. Letters outside
-/// ASCII are given the benefit of the doubt. Random letters fail this more
-/// often than words do.
+/// Whether letters could be an English word by their vowels (a, e, i, o, u
+/// or y): one up to eight letters ("strength", "Schmidt"), and one in five
+/// beyond. Letters outside ASCII are given the benefit of the doubt. Without a
+/// dictionary this is a weak test: random letters pass it about as often as
+/// words do, which is why the pieces it accepts are priced as words and the
+/// lower score is kept, never the higher.
 function hasVowel(word: string): boolean {
   if (/\P{ASCII}/u.test(word)) return true;
   const vowels = (word.match(/[aeiouy]/gi) ?? []).length;
-  return vowels > 0 && 5 * vowels >= word.length;
+  return vowels > 0 && (word.length <= 8 || 5 * vowels >= word.length);
 }
 
 /// The fewest Generate-list words that make up `low` exactly, or null.
@@ -419,19 +427,21 @@ function pulledApart(trimmed: string): { tokens: string[]; bits: number } | null
         // Capitals between words, when most of what that gives is a word of
         // three letters or more.
         // Only true camel case: an optional word in lower case, then words
-        // that each start with a capital and go on in lower case; a single
-        // capital, or any word under three letters, only if it is a common
-        // short word ("I", "On", "Be"). Every longer word has vowels. Random
-        // letters rarely look like that.
+        // that each start with a capital and go on in lower case, at least
+        // two of them words of three letters or more. Every other piece must
+        // be a common short word ("I", "On", "Be"), except for one stray piece
+        // of up to three letters ("JohnFKennedy"), which is priced as random
+        // characters. Random letters rarely look like that.
         const segs = /^\p{L}+$/u.test(part) ? (part.match(/\p{Lu}?\p{Ll}+|\p{Lu}(?=\p{Lu}\p{Ll}|$)/gu) ?? [part]) : [part];
-        const long = segs.filter((g) => g.length >= 3).length;
+        const long = segs.filter((g) => g.length >= 3 && hasVowel(g)).length;
+        const stray = segs.filter((g) => !(g.length >= 3 ? hasVowel(g) : SHORT_WORDS.has(g.toLowerCase())));
         const camel =
           segs.length > 1 &&
           segs.join("") === part &&
-          segs.every((g, k) => (k === 0 || /^\p{Lu}/u.test(g)) && (g.length >= 3 || SHORT_WORDS.has(g.toLowerCase()))) &&
-          segs.every((g) => g.length < 3 || hasVowel(g)) &&
+          segs.every((g, k) => k === 0 || /^\p{Lu}/u.test(g)) &&
           long >= 2 &&
-          2 * long >= segs.length;
+          stray.length <= 1 &&
+          stray.every((g) => g.length <= 3);
         if (camel) {
           changed = true;
           // The capitals are the way of joining, paid for once below.
@@ -443,15 +453,22 @@ function pulledApart(trimmed: string): { tokens: string[]; bits: number } | null
     }
   }
   if (!changed) return null;
-  // Only when every piece looks like part of a phrase: each piece of letters
-  // a word (a common short word, or three letters or more with vowels, in one
-  // case or with a capital first), each other piece digits alone, and at
-  // least one word of three letters or more. A random password almost always
-  // leaves a piece that is neither, and keeps its random score.
+  // Only when the pieces look like a phrase: each piece a word (a common
+  // short word, or three letters or more with a vowel, in one case or with a
+  // capital first) or digits alone, with at least one word of three letters
+  // or more. One stray piece is allowed and priced as random characters: a
+  // single character beside at least one word ("Butterfly2024!x"), or up to
+  // three characters beside at least two ("John_F_Kennedy_1963"). A random
+  // password usually leaves more than that, and keeps its first score.
   const isWord = (t: string) =>
     wordShaped(t) && (Array.from(t).length >= 3 ? hasVowel(t) : SHORT_WORDS.has(t.toLowerCase()));
-  if (!tokens.every((t) => /^\p{N}+$/u.test(t) || isWord(t))) return null;
-  if (!tokens.some((t) => Array.from(t).length >= 3 && isWord(t))) return null;
+  const stray = tokens.filter((t) => !(/^\p{N}+$/u.test(t) || isWord(t)));
+  const longWords = tokens.filter((t) => Array.from(t).length >= 3 && isWord(t)).length;
+  if (longWords === 0 || stray.length > 1) return null;
+  if (stray.length === 1) {
+    const len = Array.from(stray[0]).length;
+    if (len > 3 || (len > 1 && longWords < 2)) return null;
+  }
   let bits = SEPARATOR_BITS;
   const counts = [...marks.values()].sort((a, b) => b - a);
   for (const c of counts.slice(1)) bits += c * Math.log2(33);
@@ -474,7 +491,10 @@ export interface PassphraseVerdict {
 /// recognise is scored as random characters. It stops the patterns people
 /// reach for; it cannot promise a typed passphrase is as strong as it scores.
 export function estimatePassphrase(passphrase: string): PassphraseVerdict {
-  const trimmed = passphrase.trim().slice(0, MAX_INPUT);
+  // Compatibility forms folded (full-width "ｐａｓｓ" reads as "pass"), for the
+  // estimate only: the passphrase itself, and what the key is derived from,
+  // stay exactly as typed.
+  const trimmed = passphrase.normalize("NFKC").trim().slice(0, MAX_INPUT);
   const tokens = trimmed.length ? trimmed.split(/[\s-]+/).filter(Boolean) : [];
   let pool = 0;
   for (const p of CHAR_POOLS) if (p.re.test(trimmed)) pool += p.size;
