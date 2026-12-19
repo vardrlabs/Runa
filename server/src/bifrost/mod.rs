@@ -472,6 +472,18 @@ async fn run_connection(
             let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::AuthFailed))).await;
             return Err(WireCode::AuthFailed);
         }
+        // A newer restart ticket replaced the room after it was looked up
+        // (audit S6). Closed as a restart, so the client joins again and
+        // finds the room that replaced it.
+        Err(JoinError::Replaced) => {
+            let _ = sink
+                .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                    code: u16::from(WireCode::ServiceRestart),
+                    reason: "".into(),
+                })))
+                .await;
+            return Err(WireCode::ServiceRestart);
+        }
     };
     let peer_id = entry.peer_id;
 
@@ -652,7 +664,17 @@ async fn run_connection(
                             break;
                         }
                     }
-                    None => break,
+                    // The room dropped this connection. If a newer restart
+                    // ticket replaced the room (audit S6), say so with the
+                    // restart code: the client joins again with what it holds
+                    // and either gets into the room that replaced it or is
+                    // told its key no longer opens it.
+                    None => {
+                        if room.is_replaced() {
+                            conn_ok = Err(WireCode::ServiceRestart);
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -1033,7 +1055,7 @@ async fn process_frame(
                     // a lone member of a room it made is the whole cohort.
                     PurgeAckStatus::AllAcked(_) => {
                         tracing::info!("all connected peers acked; purging");
-                        surtr::purge(&state.rooms, &room.id, "shred-consensus").await;
+                        surtr::purge_room(&state.rooms, room, "shred-consensus").await;
                     }
                 }
             }

@@ -251,6 +251,25 @@ section, so this file is not documentation of the release, it is part of it.
   A name is now claimed in one step, and a room takes its name with it only
   while the name still leads to that room. This was in every release since
   0.2.0-rc.2.
+- **A room brought back after a restart now follows the newest ticket.** When
+  the server restarts, each member is handed a ticket that brings their room
+  back on the next process, and a room that is destroyed after that is
+  remembered so the ticket can't bring it back. That memory is only in the
+  running process, and tickets last ten minutes. So if the server restarted
+  twice inside ten minutes, a ticket from the first restart still worked on
+  the third process: a room destroyed in between came back, empty, under its
+  old link. With removals, which aren't released yet, someone removed in
+  between could have used their older ticket to bring the room back under the
+  passphrase they were removed from, and everyone holding the new one would
+  have been refused. Now a ticket from a later restart replaces a room brought
+  back from an earlier one, and closes the connections that joined it under
+  the old way in, so they join again with what they hold. A ticket from the
+  same restart or an earlier one changes nothing. The destroyed-room case
+  can't be closed without the server writing to disk, which it never does, so
+  the threat model now says plainly that two restarts inside ten minutes can
+  bring a destroyed room back as an empty room under its old link. Nothing
+  that was written in it comes back. This was in every release with restart
+  tickets, from 0.5.0.
 
 ## 0.5.4
 

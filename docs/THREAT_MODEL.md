@@ -497,10 +497,30 @@ server writing anything down. What makes that safe is what a ticket cannot do:
 - **It cannot open a room.** It recreates one with the verifier it had, so
   joining still takes the key. A leaked ticket lets its holder recreate an
   empty room nobody can enter without the key, and only for ten minutes.
-- **It cannot undo a shred.** Tickets are issued when the process stops, only
-  for rooms still alive at that moment, so a room shredded before then has
-  none. One shredded after it was brought back is a tombstone in the new
-  process, which refuses the ticket.
+- **It cannot undo a shred, except across two restarts inside ten minutes,
+  and then only as an empty room.** Tickets are issued when the process
+  stops, only for rooms still alive at that moment, so a room shredded before
+  then has none. One shredded after it was brought back is a tombstone in the
+  new process, which refuses the ticket. A tombstone lives only in memory,
+  though. If that process stops too before the first stop's tickets expire,
+  ten minutes after it, the next process has never heard of the shred, and a
+  ticket from the first stop brings the room back, empty, under its old link
+  or passphrase. Nothing that was written comes back, since the server never
+  held anything it could read, but the old link opens a room again. Closing
+  this would take writing tombstones to disk, and the server writes nothing.
+- **The newest ticket wins.** A process that brought a room back from one
+  ticket replaces it when a ticket from a later stop arrives: the room takes
+  the later ticket's way in, settings and epochs, and every connection that
+  joined under the older one is closed and has to join again with what it
+  holds. A ticket from the same stop or an earlier one changes nothing. So a
+  person removed from a room (amendment K), who still holds a ticket from
+  before the removal, can bring the room back under their old passphrase
+  after two quick restarts only until someone who was there at the later stop
+  presents theirs. If nobody does within ten minutes, or the later stop was a
+  crash, which hands out no tickets, the removed person's empty room stands
+  under the old way in, and the others need a new room. Tickets are ordered
+  by the server's clock in whole seconds, so two stops within the same second
+  count as one.
 - **It cannot be minted without the key.** `RUNA_RESTART_KEY` is operator
   configuration, kept out of the world-readable env file. Someone who has it
   can recreate rooms of their choosing under chosen ids and names, but every

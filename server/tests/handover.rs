@@ -462,3 +462,143 @@ async fn a_page_on_another_site_cannot_reach_the_socket_or_the_api() {
     assert_eq!(create(vec![("sec-fetch-site", "same-origin")]).await, 201);
     assert_eq!(create(vec![]).await, 201, "a client that is not a browser sends neither header");
 }
+
+// ── S6 · the newest ticket wins ─────────────────────────────────────────────
+
+/// A ticket for room `id` whose way in is `auth`, issued `ago` seconds ago,
+/// as a process that held the room at that moment would have issued it.
+fn ticket_for(id: [u8; 16], auth: &[u8; 32], ago: u64) -> String {
+    use runa_server::runar::room::{unix_now, Room, RoomClass, Ttl, TtlKind};
+    let room = Room::new(
+        id,
+        RoomClass::Unlisted,
+        unix_now() - 600,
+        Ttl { kind: TtlKind::IdlePeers, secs: 3600 },
+        false,
+        Some(runa_server::heimdall::verifier::hash_auth_key(auth)),
+        65536,
+        3,
+        1,
+        random(),
+        None,
+        1 << 20,
+        5,
+        8,
+    );
+    runa_server::runar::ticket::issue(&RestartKey(KEY), &room, unix_now() - ago).unwrap()
+}
+
+/// The code of the ERROR a JOIN with `auth` gets, or None for a JOIN_ACK.
+async fn join_answer(server: &str, room: &str, auth: [u8; 32]) -> (Option<u64>, Ws) {
+    let k = Keys { room: room.to_string(), auth };
+    let mut ws = connect(server, room).await;
+    ws.send(join(&k, 3, json!({}))).await.unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await.expect("stream ended").unwrap() {
+                Message::Binary(b) if b.len() >= 4 && b[3] == 0x02 => return None,
+                Message::Binary(b) if b.len() >= 4 && b[3] == 0x30 => return body_json(&b)["code"].as_u64(),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("no answer to the JOIN");
+    (answer, ws)
+}
+
+/// A ticket from a later stop replaces a room this process brought back from
+/// an earlier one (audit S6). Two restarts inside a ticket's lifetime used to
+/// let whoever presented the older ticket first keep the room under its older
+/// way in: after a removal in between, the removed member could restore the
+/// room under the passphrase they were removed from, and everyone holding the
+/// new one was refused.
+#[tokio::test]
+async fn a_newer_ticket_replaces_a_room_restored_from_an_older_one() {
+    let id: [u8; 16] = random();
+    let room = hex::encode(id);
+    let (old_auth, new_auth): ([u8; 32], [u8; 32]) = (random(), random());
+    let older = ticket_for(id, &old_auth, 120);
+    let newer = ticket_for(id, &new_auth, 30);
+
+    let (server, _) = spawn(config(Some(KEY))).await;
+    assert_eq!(restore(&server, &older).await.0, 201);
+    let (answer, mut stale) = join_answer(&server, &room, old_auth).await;
+    assert_eq!(answer, None, "the older ticket's way in opens the room it restored");
+
+    assert_eq!(restore(&server, &newer).await, (201, json!({ "ok": true, "restored": true })));
+    assert_eq!(
+        close_code(&mut stale).await,
+        Some(1012),
+        "a connection joined under the older way in is closed so it joins again with what it holds"
+    );
+    assert_eq!(join_answer(&server, &room, old_auth).await.0, Some(4001), "the older way in no longer opens it");
+    assert_eq!(join_answer(&server, &room, new_auth).await.0, None, "the newer one does");
+
+    assert_eq!(restore(&server, &older).await.0, 200, "the older ticket finds the room live and changes nothing");
+    assert_eq!(join_answer(&server, &room, old_auth).await.0, Some(4001));
+}
+
+#[tokio::test]
+async fn an_older_ticket_cannot_replace_a_room_restored_from_a_newer_one() {
+    let id: [u8; 16] = random();
+    let room = hex::encode(id);
+    let (old_auth, new_auth): ([u8; 32], [u8; 32]) = (random(), random());
+    let (server, _) = spawn(config(Some(KEY))).await;
+    assert_eq!(restore(&server, &ticket_for(id, &new_auth, 30)).await.0, 201);
+    let (_, mut member) = join_answer(&server, &room, new_auth).await;
+    assert_eq!(restore(&server, &ticket_for(id, &old_auth, 120)).await.0, 200);
+    assert_eq!(join_answer(&server, &room, old_auth).await.0, Some(4001));
+    assert_eq!(join_answer(&server, &room, new_auth).await.0, None);
+    let quiet = tokio::time::timeout(Duration::from_millis(300), member.next()).await;
+    assert!(
+        !matches!(quiet, Ok(Some(Ok(Message::Close(_)))) | Ok(None)),
+        "a member of the newer room was closed by an older ticket"
+    );
+}
+
+/// Tickets from one stop all carry the same moment, so an equal one is a
+/// fellow member's, and changes nothing.
+#[tokio::test]
+async fn a_ticket_issued_at_the_same_moment_does_not_replace_the_room() {
+    let id: [u8; 16] = random();
+    let room = hex::encode(id);
+    let (first, second): ([u8; 32], [u8; 32]) = (random(), random());
+    let (server, _) = spawn(config(Some(KEY))).await;
+    assert_eq!(restore(&server, &ticket_for(id, &first, 60)).await.0, 201);
+    assert_eq!(restore(&server, &ticket_for(id, &second, 60)).await.0, 200);
+    assert_eq!(join_answer(&server, &room, first).await.0, None);
+    assert_eq!(join_answer(&server, &room, second).await.0, Some(4001));
+}
+
+/// A room made in this process was never carried over by anyone, so no
+/// ticket can replace it.
+#[tokio::test]
+async fn a_ticket_never_replaces_a_room_created_in_this_process() {
+    let (server, _) = spawn(config(Some(KEY))).await;
+    let k = create_room(&server, json!({ "kind": "idle-peers", "secs": 3600 })).await;
+    let id: [u8; 16] = hex::decode(&k.room).unwrap().try_into().unwrap();
+    let other: [u8; 32] = random();
+    assert_eq!(restore(&server, &ticket_for(id, &other, 0)).await.0, 200);
+    assert_eq!(join_answer(&server, &k.room, k.auth).await.0, None);
+    assert_eq!(join_answer(&server, &k.room, other).await.0, Some(4001));
+}
+
+/// Destroying a room restored from an older ticket does not stop a newer
+/// ticket from bringing it back, or the removed member who restored it first
+/// could end it for everyone. A room restored from the newest ticket and
+/// destroyed here stays destroyed.
+#[tokio::test]
+async fn only_a_room_destroyed_under_its_newest_state_stays_destroyed() {
+    let id: [u8; 16] = random();
+    let (old_auth, new_auth): ([u8; 32], [u8; 32]) = (random(), random());
+    let (older, newer) = (ticket_for(id, &old_auth, 120), ticket_for(id, &new_auth, 30));
+    let (server, state) = spawn(config(Some(KEY))).await;
+    assert_eq!(restore(&server, &older).await.0, 201);
+    runa_server::surtr::purge(&state.rooms, &id, "shred-consensus").await;
+    assert_eq!(restore(&server, &older).await.0, 410);
+    assert_eq!(restore(&server, &newer).await.0, 201);
+    runa_server::surtr::purge(&state.rooms, &id, "shred-consensus").await;
+    assert_eq!(restore(&server, &newer).await, (410, json!({ "code": "GONE" })));
+    assert_eq!(restore(&server, &older).await.0, 410);
+}

@@ -339,8 +339,9 @@ members had shredded.
   countdown leaves nobody holding a way back. Nothing is written to disk: the
   key is configuration, and the tickets live in members' tabs.
 - A member whose JOIN is refused with 4001 while holding a ticket presents it
-  to `POST /api/rooms/restore {ticket}`. 201 means restored and 200 means
-  another member got there first; either way it joins again. 400 or 410 mean
+  to `POST /api/rooms/restore {ticket}`. 201 means restored (or, below,
+  replaced) and 200 means another member got there first; either way it
+  joins again. 400 or 410 mean
   the room is not coming back (a bad or expired ticket, a room shredded or
   expired in the new process, an absolute TTL that ran out during the
   restart, or no key); 409 means its name was taken in between; 429 and 503
@@ -364,6 +365,22 @@ members had shredded.
   service's stop timeout.
 - Tickets are bearer tokens for recreating a room, not for entering one: the
   restored room holds the old verifier, so joining still takes the key.
+- The newest ticket wins (audit S6, December 2026). A process remembers the
+  `issued` of the ticket each room was restored from. A ticket for a live room
+  restored from a ticket issued earlier replaces that room: the response is
+  201, the room takes the newer ticket's verifier, salt, config blob, expiry
+  and epochs with a new, empty log, and every connection to the old room is
+  closed with 1012, so the member joins again with what it holds. A ticket
+  whose `issued` is the same (every ticket from one stop carries the same
+  moment) or earlier changes nothing and gets 200. A room created in this
+  process is never replaced. A room ended in this process refuses every
+  ticket issued no later than the one it was restored from, and a ticket from
+  a later stop brings it back like any other.
+- A tombstone lives only in the process that ended the room. If that process
+  stops within ten minutes of the stop before it, the next process accepts
+  the earlier stop's tickets for a room that was shredded in between, and the
+  room comes back empty under its old way in. That cannot be refused without
+  writing to disk.
 
 **J · Epochs, EPOCH_KEY (0x20) and key agreement.** The epoch field and the
 EPOCH_KEY frame type were in the first version of this protocol with nothing

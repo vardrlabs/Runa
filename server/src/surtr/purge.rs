@@ -1,7 +1,7 @@
 use bytes::Bytes;
 
 use crate::bifrost::frame::{Header, FT_PURGE};
-use crate::runar::room::{RoomRegistry, RoomState};
+use crate::runar::room::{Room, RoomRegistry, RoomState};
 
 /// The one code path that ends a room's life, whatever the trigger: manual
 /// shred, consensus shred, timer expiry, idle ceiling, or drain completion.
@@ -13,6 +13,15 @@ pub async fn purge(registry: &RoomRegistry, room_id: &[u8; 16], reason: &str) ->
     let Some(room) = registry.get(room_id) else {
         return false;
     };
+    purge_room(registry, &room, reason).await
+}
+
+/// Purge this very room. A caller that already holds the room (one of its
+/// connections, or the scheduler) passes it rather than its id: a newer
+/// restart ticket may have replaced it under the same id since (audit S6),
+/// and the replacement must not be ended by what was meant for the old room.
+pub async fn purge_room(registry: &RoomRegistry, room: &std::sync::Arc<Room>, reason: &str) -> bool {
+    let room_id = &room.id;
     let state = room.current_state();
     if state == RoomState::Purging || state == RoomState::Dead {
         return false;
@@ -32,7 +41,5 @@ pub async fn purge(registry: &RoomRegistry, room_id: &[u8; 16], reason: &str) ->
         let mut log = room.log.write().unwrap();
         log.drain_and_drop();
     }
-    drop(room);
-
-    registry.remove_room(room_id).is_some()
+    registry.remove_exact(room).is_some()
 }
