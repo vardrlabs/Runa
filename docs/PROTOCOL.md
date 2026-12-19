@@ -320,7 +320,9 @@ refused.
   first part only while it can still complete. Through 0.5.5 a part given up
   was never counted, and held the watermark for the room's life. The snapshot
   index is the length of the unbroken run from zero, and sync requests resume
-  from it.
+  from it. An entry under an epoch the client holds no key for yet is not
+  counted; once the key arrives the client sends a sync request from its
+  watermark, so a live entry that overtook its key is read.
 - The index is written by the server and is outside the AEAD. A server that
   lied about it could make a snapshot cover entries the client never saw, and
   those would be lost. That is no new power, since it holds the log and can drop any

@@ -8,6 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
 import { Session, type SessionConfig, type SessionEvents } from "./session";
 import { FrameCipher } from "./crypto/aead";
+import { randomEpochSecret, stepKeys } from "./crypto/epoch";
+import type { Keyring } from "./epoch/keyring";
 import { wrapWithLengthAndPad } from "./doc/ydoc";
 import { FT, PROTOCOL_VERSION, buildJsonFrame, concatBytes, encodeHeader } from "./transport/frame";
 import { splitIntoParts, toB64 } from "./transport/socket";
@@ -460,5 +462,24 @@ describe("a split update that never completes", () => {
       await relay(ws, contentKey, HONEST, parts[1], i++);
       await waitFor(() => expect(session.doc.value.includes("PASTE-")).toBe(true));
     }
+  });
+
+  it("an update at an epoch whose key had not arrived yet is asked for again once it has", async () => {
+    const { session, contentKey, ws } = await joined();
+    await relay(ws, contentKey, OTHER, textUpdate("a"), 0);
+    await waitFor(() => expect(cursorOf(session)).toBe(1));
+    const keyring = (session as unknown as { keyring: Keyring }).keyring;
+    const secret = randomEpochSecret();
+    const next = await stepKeys(keyring.current, secret);
+    // The member who stepped writes under the new key before this tab has
+    // applied the step.
+    ws.deliver(await memberFrame(next.contentKey, OTHER, FT.DOC_UPDATE, textUpdate("b"), { epoch: 1, index: 1 }));
+    await sleep(50);
+    expect(session.doc.value).toBe("a");
+    const before = syncFrom(ws).length;
+    await keyring.applyStep(1, secret, next.confirm);
+    session.keysAdopted(1);
+    await waitFor(() => expect(syncFrom(ws).length).toBe(before + 1));
+    expect(syncFrom(ws).at(-1)).toBe(1);
   });
 });

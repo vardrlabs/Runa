@@ -360,6 +360,9 @@ export class RunaSocket {
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
   private reassembly = new Map<string, Group>();
   private reassemblyBytes = 0;
+  /// A document entry under an epoch ahead of the keyring arrived and could
+  /// not be read yet.
+  private missedAhead = false;
   /// The log the half-received updates above came from (amendment I).
   private reassemblyLog: string | null = null;
   private completedParts: string[] = [];
@@ -407,6 +410,15 @@ export class RunaSocket {
 
   get isAwaitingKeys(): boolean {
     return this.awaitingKeys;
+  }
+
+  /// Whether a document entry arrived under a key this tab did not hold yet
+  /// since the last time this was asked, or since the last join (whose sync
+  /// request covers it). Asking clears it.
+  takeMissedAhead(): boolean {
+    const missed = this.missedAhead;
+    this.missedAhead = false;
+    return missed;
   }
 
   /// Start encrypting under `epoch`, which the keyring now holds as current.
@@ -816,6 +828,8 @@ export class RunaSocket {
         if (this.reassemblyLog !== null && ack.log_id !== this.reassemblyLog) this.clearReassembly();
         this.reassemblyLog = ack.log_id;
       }
+      // The sync request every join sends covers whatever was missed before.
+      this.missedAhead = false;
       this.compactOutbox();
       if (this.acksEnabled || this.heartbeat) this.startLiveness();
       this.events.onJoinAck(ack);
@@ -975,8 +989,21 @@ export class RunaSocket {
     }
     // An epoch this member holds no key for is read from the log later, once
     // a member hands the key over; it is not counted as taken meanwhile.
+    // "Later" has to be asked for: a live entry under a key that is still on
+    // its way is marked here, and the session asks for the log again once the
+    // key is in (`takeMissedAhead`). Through 0.5.5 nothing asked, so an edit
+    // that overtook the step it was written under stayed missing until a
+    // reconnect or a divergence repair, and held the watermark meanwhile.
     const key = this.opts.keyring.keyFor(header.epoch);
-    if (!key) return;
+    if (!key) {
+      if (
+        (header.frameType === FT.DOC_UPDATE || header.frameType === FT.SNAPSHOT) &&
+        header.epoch > this.opts.keyring.current.epoch
+      ) {
+        this.missedAhead = true;
+      }
+      return;
+    }
 
     switch (header.frameType) {
       case FT.DOC_UPDATE: {

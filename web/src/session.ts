@@ -974,8 +974,13 @@ export class Session {
     // an epoch the room has left, and is built again (amendment K). Called
     // from inside the task that applied the step, so it is only queued.
     void this.evict?.stepped();
+    // Asked for again too when an entry under this key arrived before the
+    // key did: it was dropped unread, and nothing else asks for it.
+    const missed = this.socket.takeMissedAhead();
     if (this.syncDeferred && !this.socket.isAwaitingKeys) {
       this.syncDeferred = false;
+      this.socket.sendSyncRequest(this.indexed ? this.doc.cursor.watermark : this.doc.syncFrom());
+    } else if (missed && !this.syncDeferred) {
       this.socket.sendSyncRequest(this.indexed ? this.doc.cursor.watermark : this.doc.syncFrom());
     }
   }
