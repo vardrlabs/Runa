@@ -227,6 +227,18 @@ section, so this file is not documentation of the release, it is part of it.
   server now issues every ticket first and sends them all at once, waiting at
   most two seconds in all, so a slow member only costs its own ticket. This was
   in every release with restart tickets, from 0.5.0.
+- **A client can no longer write lines of its own into the server's log.**
+  When everyone in a room agrees to destroy it, the server logged the request
+  id the clients had acked, exactly as the client sent it. Someone alone in a
+  room they made is everyone in it, so they could choose that id, and a newline
+  in it started a new log line. Under systemd each line is its own journal
+  entry, so they could add lines that looked like the server's, including one
+  that seemed to log a visitor's address, which the threat model says never
+  happens. Terminal escape codes went through too. It only ever wrote the
+  sender's own text, never anyone else's data. The server no longer logs the
+  id. I went through every other log line as well: none of them carries
+  anything a client chose, and none logs an address. This was in every release
+  since 0.2.0-rc.2.
 
 ## 0.5.4
 

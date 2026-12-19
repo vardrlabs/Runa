@@ -1027,8 +1027,12 @@ async fn process_frame(
                 }
                 match room.note_purge_ack(&request_id, sender) {
                     PurgeAckStatus::Pending => {}
-                    PurgeAckStatus::AllAcked(id) => {
-                        tracing::info!(request = %id, "all connected peers acked; purging");
+                    // The request id is the client's own text, so it is
+                    // not logged (audit S7). Written with `%` it put
+                    // newlines and terminal escapes into the log as sent, and
+                    // a lone member of a room it made is the whole cohort.
+                    PurgeAckStatus::AllAcked(_) => {
+                        tracing::info!("all connected peers acked; purging");
                         surtr::purge(&state.rooms, &room.id, "shred-consensus").await;
                     }
                 }
