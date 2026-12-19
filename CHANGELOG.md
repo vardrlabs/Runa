@@ -380,7 +380,11 @@ section, so this file is not documentation of the release, it is part of it.
   back a destroyed room. The cap is 64 records for each room the server
   allows, and never fewer than 65,536, about 10 MB at the defaults, and the
   memory ceiling the server prints at boot counts it. Room ids are random
-  128-bit values, so nothing else depends on the records. I found this in review and have not reproduced the
+  128-bit values, so nothing else depends on the records. A record for a
+  room that came back after a restart is also kept past its fifteen minutes
+  if the server's wall clock has been set back meanwhile, until every ticket
+  it refuses has expired by that clock, since that is the clock a ticket's
+  expiry is read from. I found this in review and have not reproduced the
   memory growth. This was in every release since 0.2.0-rc.2.
 - **Members who stop reading can no longer hold up everyone else's restart
   ticket.** When the server restarts, it hands every member of every open room

@@ -2190,6 +2190,11 @@ pub enum RestoreError {
 /// 128-bit and random, so refusing a reissued one is not what it is for.
 pub const TOMBSTONE_LIFETIME: Duration = Duration::from_secs(15 * 60);
 
+// A tombstone outlives every ticket it refuses on the monotonic clock too:
+// a ticket lasts `TICKET_LIFETIME_SECS` from its `issued`, which may be up to
+// a minute ahead of this process's clock.
+const _: () = assert!(TOMBSTONE_LIFETIME.as_secs() >= crate::runar::ticket::TICKET_LIFETIME_SECS + 60);
+
 /// A hard cap on live rooms and tombstones together, for a registry of
 /// `max_rooms` live rooms. Reaching it refuses new rooms rather than dropping
 /// a tombstone early, which would let a held ticket undo a shred. Counted in
@@ -2723,6 +2728,20 @@ impl RoomRegistry {
     /// replaced (the id ended again) or removed (a newer ticket brought the
     /// room back) is matched by its time and left alone.
     pub fn expire_tombstones(&self, now: std::time::Instant) {
+        self.expire_tombstones_at(now, unix_now());
+    }
+
+    /// `expire_tombstones`, with the wall clock given. A tombstone refuses
+    /// tickets by their `issued`, and a ticket expires by the wall clock
+    /// (`ticket::open`), while the tombstone's age is kept on the monotonic
+    /// one. If the wall clock steps back, a ticket can still be accepted
+    /// after `TOMBSTONE_LIFETIME` has passed, so a tombstone that is due is
+    /// only dropped once `wall` is also past the expiry of every ticket it
+    /// refuses (`newest` plus the lifetime); until then it goes to the back
+    /// of the queue with a fresh time and is looked at again a lifetime
+    /// later. A tombstone for a room that never had a ticket refuses nothing
+    /// that could exist, and goes when it is due.
+    pub fn expire_tombstones_at(&self, now: std::time::Instant, wall: u64) {
         let due: Vec<([u8; 16], std::time::Instant)> = {
             let mut order = self.retired_order.lock().unwrap();
             let mut due = Vec::new();
@@ -2735,8 +2754,28 @@ impl RoomRegistry {
             }
             due
         };
+        let mut kept = Vec::new();
         for (id, at) in due {
-            self.retired.remove_if(&id, |_, t| t.at == at);
+            let mut keep = false;
+            self.retired.remove_if_mut(&id, |_, t| {
+                if t.at != at {
+                    return false;
+                }
+                if t.newest != 0 && wall < t.newest.saturating_add(crate::runar::ticket::TICKET_LIFETIME_SECS) {
+                    t.at = now;
+                    keep = true;
+                    return false;
+                }
+                true
+            });
+            if keep {
+                kept.push((id, now));
+            }
+        }
+        // Queued after the entries are released, so the queue's lock is
+        // never held with another.
+        if !kept.is_empty() {
+            self.retired_order.lock().unwrap().extend(kept);
         }
     }
 
@@ -4951,6 +4990,61 @@ mod newest_ticket_tests {
 
         reg.expire_tombstones(ended + TOMBSTONE_LIFETIME + Duration::from_secs(1));
         assert!(!reg.retired_contains(&id));
+        assert_eq!(reg.tombstone_count(), 0);
+    }
+
+    /// Tickets expire by the wall clock and tombstones by the monotonic one
+    /// (second restart audit). A wall clock stepped back while a tombstone
+    /// is alive let a ticket outlive the tombstone meant to refuse it, and
+    /// the shredded room came back in the same process. A tombstone now
+    /// stays until the wall clock has also passed the expiry of every ticket
+    /// it refuses. Here fifteen minutes pass on the monotonic clock and none
+    /// on the wall clock, as after a step back of fifteen minutes.
+    #[test]
+    fn a_wall_clock_step_back_does_not_let_a_ticket_outlive_its_tombstone() {
+        let reg = RoomRegistry::new();
+        let id = [0x53u8; 16];
+        let issued = unix_now();
+        let RestoreOutcome::Restored(room) = restore(&reg, id, [1u8; 32], issued) else { panic!("restored") };
+        let ended = std::time::Instant::now();
+        assert!(reg.remove_exact(&room).is_some());
+        reg.expire_tombstones(ended + TOMBSTONE_LIFETIME + Duration::from_secs(1));
+        assert!(
+            matches!(
+                reg.restore(
+                    id, None, unix_now(), Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, 0, false, [1u8; 32],
+                    65536, 3, 1, test_salt(), None, 1 << 20, 5, 8, 0, 0, issued,
+                ),
+                Err(RestoreError::Retired)
+            ),
+            "the shredded room came back from a ticket its tombstone was meant to refuse"
+        );
+    }
+
+    /// Once the wall clock has passed the expiry of every ticket a held
+    /// tombstone refuses, it goes at its next look; one for a room that
+    /// never had a ticket goes when it is due, whatever the wall clock says.
+    #[test]
+    fn a_held_tombstone_goes_once_the_wall_clock_has_caught_up() {
+        let reg = RoomRegistry::new();
+        let held = [0x54u8; 16];
+        let issued = unix_now();
+        let RestoreOutcome::Restored(room) = restore(&reg, held, [1u8; 32], issued) else { panic!("restored") };
+        let fresh = reg
+            .create_unlisted(Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, false, [1u8; 32], 65536, 3, 1, test_salt(), None, 1 << 20, 5, 8)
+            .unwrap();
+        let plain_id = fresh.id;
+        let ended = std::time::Instant::now();
+        reg.remove_exact(&room).unwrap();
+        reg.remove_exact(&fresh).unwrap();
+        let due = ended + TOMBSTONE_LIFETIME + Duration::from_secs(1);
+        reg.expire_tombstones_at(due, issued);
+        assert!(reg.retired_contains(&held), "dropped while a ticket it refuses is still valid by the wall clock");
+        assert!(!reg.retired_contains(&plain_id), "a room that never had a ticket was held");
+        // Looked at again a lifetime later, by which time the wall clock has
+        // passed the ticket's expiry.
+        reg.expire_tombstones_at(due + TOMBSTONE_LIFETIME, issued + crate::runar::ticket::TICKET_LIFETIME_SECS);
+        assert!(!reg.retired_contains(&held));
         assert_eq!(reg.tombstone_count(), 0);
     }
 

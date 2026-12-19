@@ -599,8 +599,12 @@ members had shredded.
   issued up to 60 s in the future is accepted, so a clock that steps backwards
   between stops can rank an earlier stop's tickets as newer. A tombstone's age
   is kept on the monotonic clock while a ticket's expiry is read off the wall
-  clock, so a wall clock that steps back by more than about four minutes while
-  a tombstone is alive lets a ticket outlive the tombstone meant to refuse it.
+  clock, so a tombstone that is due is dropped only once the wall clock is
+  also past the expiry of every ticket it refuses (its newest `issued` plus
+  ten minutes); until then it is kept and looked at again 15 minutes later. A
+  wall clock that steps back while a tombstone is alive therefore cannot let
+  a ticket outlive it. Before the second restart audit (December 2026) a step
+  back of more than about four minutes could.
 - A process keeps a tombstone for 15 minutes, longer than any ticket it could
   refuse can still be presented (ten minutes from `issued`, which may be up to
   a minute ahead), and then drops it. Live rooms and tombstones together are

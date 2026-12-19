@@ -629,11 +629,14 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   minutes with nobody from the second stop presenting in between. Tickets are
   ordered by the server's clock in whole seconds, so two stops within the
   same second count as one; tickets one process issues for one room are
-  always strictly ordered, a second apart if need be. If the clock steps backwards between two stops (a
-  time correction, or a virtual machine restored or moved), the earlier
-  stop's tickets rank as the newer ones and win, and a ticket stamped up to
-  60 seconds in the future is still accepted, to allow for small clock
-  differences.
+  always strictly ordered, a second apart if need be. If the clock steps
+  backwards between two stops (a time correction, or a virtual machine
+  restored or moved), the earlier stop's tickets rank as the newer ones and
+  win, and a ticket stamped up to 60 seconds in the future is still
+  accepted, to allow for small clock differences. A clock that steps
+  backwards within one process does not let a held ticket bring back a room
+  shredded there: the process keeps the room's tombstone until its clock is
+  past the expiry of every ticket the tombstone refuses.
 - **A shared room's name is held for its members for a minute.** Someone who
   knows a shared room's name could create it on the new process before the
   members' pages, which back off while the server is down, presented their
