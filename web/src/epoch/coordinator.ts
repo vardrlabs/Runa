@@ -207,11 +207,13 @@ export class EpochCoordinator {
     }
   }
 
-  /// A frame from `peerId` opened under `epoch`'s key. A key above the root
-  /// is one only a handover or a step can have given it, so a newcomer seen
-  /// writing under one needs no handover from this member.
+  /// A frame from `peerId` opened under `epoch`'s key. The room's current key
+  /// is one only a handover or a step can have given a newcomer, so one seen
+  /// writing under it needs no handover from this member. An older key above
+  /// the root proves less (the socket opens the epoch before for a while after
+  /// a step), so it does not count.
   memberReads(peerId: Uint8Array, epoch: number): void {
-    if (epoch > this.d.keyring.rootEpoch) this.handovers.delete(hex(peerId));
+    if (epoch >= this.d.keyring.current.epoch && epoch > this.d.keyring.rootEpoch) this.handovers.delete(hex(peerId));
   }
 
   restartNotice(inSecs: number): void {

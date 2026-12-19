@@ -594,6 +594,35 @@ describe("handing a newcomer the keys of a rotated room (J3)", () => {
     expect(hub.handoversFrom(stay)).toBe(3);
   });
 
+  it("a frame under an epoch above the root but below the room's current one does not stop the handovers", async () => {
+    const { hub, peers } = await room(5);
+    const stay = peers.slice(0, 3);
+    for (const g of peers.slice(3)) {
+      hub.leaveNow(g);
+      hub.now += LEAVE_GRACE_MS;
+      await hub.tickAll();
+      hub.now += 6_000;
+    }
+    expect(hub.epoch).toBe(2);
+    const n = await newcomer(hub);
+    // A hello the newcomer sealed under epoch 1, within the overlap after a step to 2.
+    hub.readable(n, 1);
+    for (let i = 0; i < 6; i++) {
+      await hub.tickAll();
+      hub.now += HANDOVER_FALLBACK_MS;
+    }
+    expect(hub.handoversFrom(stay)).toBe(3);
+    // One sealed under the current epoch does stop them.
+    const m = await newcomer(hub);
+    const before = hub.log.length;
+    hub.readable(m, 2);
+    for (let i = 0; i < 4; i++) {
+      await hub.tickAll();
+      hub.now += HANDOVER_FALLBACK_MS;
+    }
+    expect(hub.handoversFrom(stay, before)).toBe(0);
+  });
+
   it("a handover whose confirmation is not the room's is still shown as refused by the others", async () => {
     const { hub, stay } = await rotatedRoom(3);
     const [a, b, c] = stay;

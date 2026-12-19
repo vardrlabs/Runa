@@ -451,7 +451,7 @@ sends no steps and ignores any it receives.
 with the lowest `joined_at_seq` sends it a handover when it sees the PEER_JOIN,
 and each later member in that order sends its own 10 seconds after the one
 before it. A member stops waiting for its turn once a live frame from the
-newcomer opens under a key above the root, which only a handover or a step
+newcomer opens under the room's current key, which only a handover or a step
 could have given it; a tab that was waiting for a handover sends a presence
 frame as soon as it has the key, so in practice one or two handovers are sent.
 Seeing another member's handover for the newcomer does not stop a member's
