@@ -44,9 +44,8 @@ function typedWordBits(length: number): number {
 /// Words passwords are built from. A short list of the commonest, not a
 /// dictionary: it is what lets "Summer2024!", "P@ssw0rd!" and "Tr0ub4dor&3"
 /// (the last from a well-known comic about passwords) be seen for what they
-/// are. A word that is on neither list is scored as random characters when it
-/// is part of a longer token, so a l33t spelling of an uncommon word is not
-/// caught.
+/// are. A word on neither list that is spelled with l33t substitutions
+/// ("L1v3rp00l") is scored as random characters, so it is not caught.
 const COMMON_WORDS = [
   "password", "passwd", "pass", "admin", "administrator", "root", "user", "guest", "login", "welcome",
   "letmein", "master", "secret", "default", "changeme", "test", "qwerty", "qwertz", "azerty", "asdf",
@@ -60,6 +59,15 @@ const COMMON_WORDS = [
   "august", "september", "october", "november", "december", "monday", "tuesday", "wednesday",
   "thursday", "friday", "saturday", "sunday", "world", "family", "forever", "mustang",
 ];
+
+/// The commonest words of one and two letters. They count as words when
+/// deciding whether a passphrase pulled apart is made of words.
+const SHORT_WORDS = new Set([
+  "a", "i", "o", "am", "an", "as", "at", "be", "by", "do", "go", "he", "hi", "if", "in", "is", "it", "me", "my",
+  "no", "of", "oh", "ok", "on", "or", "so", "to", "up", "us", "we", "ya", "yo",
+  // What is left of a contraction once its apostrophe is taken out.
+  "s", "t", "d", "m", "ll", "re", "ve",
+]);
 
 /// Number words, worth little in a row: "one two three four five" is five of
 /// about thirty.
@@ -122,6 +130,20 @@ function keyStep(a: string, b: string): string | null {
   return null;
 }
 
+/// The steps from `a` to `b` that can be part of a pattern: to a neighbouring
+/// key in a direction, and up or down one letter or digit, or the same key.
+function patternSteps(a: string, b: string): string[] {
+  const out: string[] = [];
+  const key = keyStep(a, b);
+  if (key !== null) out.push(`k${key}`);
+  const x = a.toLowerCase();
+  const y = b.toLowerCase();
+  const sameClass = (/^[a-z]$/.test(x) && /^[a-z]$/.test(y)) || (/^[0-9]$/.test(x) && /^[0-9]$/.test(y));
+  const d = y.charCodeAt(0) - x.charCodeAt(0);
+  if (sameClass && Math.abs(d) <= 1) out.push(`s${d}`);
+  return out;
+}
+
 /// How many ways of capitalising a word give this one: nothing for all lower
 /// case, one bit for a capital first letter or all capitals, more for capitals
 /// scattered through it.
@@ -155,6 +177,18 @@ const MAX_TOKEN = 256;
 const MAX_PIECE = 32;
 /// The longest passphrase this looks at, for the same reason.
 const MAX_INPUT = 4096;
+/// The most words this looks at. Sixty-four words is far past the floor for
+/// anything but a pattern, and the bound keeps the work per keystroke small.
+const MAX_TOKENS = 64;
+/// The longest word of letters treated as one dictionary word. A longer run
+/// of letters in one case is taken to be words typed without spaces.
+const MAX_WORD = 12;
+/// What one character of words typed without spaces is worth: ten bits for
+/// every five letters, about a dictionary word for every word's length.
+const GLUED_BITS_PER_LETTER = 2;
+/// What choosing how the words are joined is worth: an underscore, a dot or
+/// other mark, or capitals with nothing between. About thirty-two ways.
+const SEPARATOR_BITS = 5;
 
 /// The cheapest way to describe one token as a run of pieces, in bits: random
 /// characters, known words (with their capitals and l33t spellings), runs like
@@ -229,6 +263,22 @@ function tokenBits(raw: string[], charBits: number, memo: Map<string, number>): 
         if (year >= 1900 && year <= 2099) relax(i + 4, here + Math.log2(200));
       }
     }
+    // Two patterns woven together a character at a time: q1w2e3r4, a1b2c3,
+    // 1a2a3a. Each half takes the same step every time: to the next key in
+    // one direction, or one letter or digit up or down, or the same again.
+    // Worth two short walks.
+    {
+      const steps: (string[] | null)[] = [null, null];
+      let j = i + 2;
+      for (; j < n; j++) {
+        const half = (j - i) % 2;
+        const here2 = patternSteps(chars[j - 2], chars[j]);
+        const still = steps[half] === null ? here2 : steps[half]!.filter((x) => here2.includes(x));
+        if (!still.length) break;
+        steps[half] = still;
+      }
+      for (let e = i + 6; e <= j; e++) relax(e, here + 2 * Math.log2(47) + Math.log2(e - i) + 1);
+    }
     // A piece repeated end to end: aaa, abab, Aa1!Aa1!. Worth one copy of
     // the piece and the count.
     for (let p = 1; i + 2 * p <= n; p++) {
@@ -248,7 +298,164 @@ function tokenBits(raw: string[], charBits: number, memo: Map<string, number>): 
 /// case, with a capital first letter, or in capitals. Letters in random case
 /// are scored as random characters instead.
 function wordShaped(token: string): boolean {
-  return /^[a-z]+$/.test(token) || /^[A-Z][a-z]*$/.test(token) || /^[A-Z]+$/.test(token);
+  return /^\p{Ll}+$/u.test(token) || /^\p{Lu}\p{Ll}*$/u.test(token) || /^\p{Lu}+$/u.test(token);
+}
+
+/// Whether letters could be an English word by their vowels: at least one in
+/// five (a, e, i, o, u or y), which "Starbucks" just makes. Letters outside
+/// ASCII are given the benefit of the doubt. Random letters fail this more
+/// often than words do.
+function hasVowel(word: string): boolean {
+  if (/\P{ASCII}/u.test(word)) return true;
+  const vowels = (word.match(/[aeiouy]/gi) ?? []).length;
+  return vowels > 0 && 5 * vowels >= word.length;
+}
+
+/// The fewest Generate-list words that make up `low` exactly, or null.
+function listWordCount(low: string): number | null {
+  const n = low.length;
+  const best = new Array<number>(n + 1).fill(Infinity);
+  best[0] = 0;
+  for (let i = 0; i < n; i++) {
+    if (best[i] === Infinity) continue;
+    for (let j = i + 3; j <= Math.min(n, i + 9); j++) {
+      if (LIST.has(low.slice(i, j)) && best[i] + 1 < best[j]) best[j] = best[i] + 1;
+    }
+  }
+  return best[n] === Infinity ? null : best[n];
+}
+
+/// Scores a list of words, each on its own and against the words before it.
+class Phrase {
+  private memo = new Map<string, number>();
+  /// `apart`: the words came from pulling a passphrase apart, so only a piece
+  /// that looks like a word (a common short word, or three letters or more
+  /// with vowels) is taken for one.
+  constructor(
+    private charBits: number,
+    private apart = false,
+  ) {}
+
+  private dp(chars: string[]): number {
+    return tokenBits(chars, this.charBits, this.memo);
+  }
+
+  bits(tokens: string[]): number {
+    const seen: { low: string; chars: string[] }[] = [];
+    let total = 0;
+    for (const token of tokens.slice(0, MAX_TOKENS)) {
+      const low = token.toLowerCase();
+      // A word counts once however often it is repeated.
+      if (seen.some((s) => s.low === low)) continue;
+      const chars = Array.from(token);
+      total += this.word(token, low, chars, seen);
+      seen.push({ low, chars });
+    }
+    return total;
+  }
+
+  private word(token: string, low: string, chars: string[], seen: { low: string; chars: string[] }[]): number {
+    if (/^[a-zA-Z]+$/.test(token) && LIST.has(low)) return LIST_WORD_BITS + caseBits(chars);
+    const whole = this.dp(chars);
+    let cost = whole;
+    const wordLike = !this.apart || (chars.length >= 3 ? hasVowel(token) : SHORT_WORDS.has(low));
+    if (wordShaped(token) && wordLike) {
+      const letters = chars.length;
+      const caps = caseBits(chars);
+      if (letters <= MAX_WORD) {
+        cost = Math.min(cost, typedWordBits(letters) + caps);
+      } else {
+        // Words typed without spaces. Generate's words are recognised and
+        // worth what they are; anything else is about a dictionary word for
+        // every five letters, not a random letter each.
+        const listed = listWordCount(low);
+        const glued = listed !== null ? listed * LIST_WORD_BITS : letters * GLUED_BITS_PER_LETTER;
+        cost = Math.min(cost, glued + caps);
+      }
+    }
+    // A word that only extends an earlier one ("aaa aaaa", "abc abcd", "qwe
+    // qwer") is worth what its new characters add in context, and a word that
+    // is the start of an earlier one is worth little more than its length.
+    // Only the longest earlier word it extends is tried, which keeps this to
+    // one more description per word.
+    let longest: { low: string; chars: string[] } | null = null;
+    for (const before of seen) {
+      if (low.length > before.low.length && low.startsWith(before.low)) {
+        if (!longest || before.low.length > longest.low.length) longest = before;
+      } else if (before.low.startsWith(low)) {
+        cost = Math.min(cost, Math.log2(before.chars.length));
+      }
+    }
+    if (longest) cost = Math.min(cost, 1 + Math.max(0, whole - this.dp(longest.chars)));
+    return cost;
+  }
+}
+
+/// The same passphrase with its words pulled apart: marks and underscores
+/// between words become spaces, words written together in capitals
+/// ("TheCatSat") are split, and so are words from the digits next to them
+/// ("Butterfly2024"). Null when nothing changes, or when what comes apart
+/// does not look like words, so a random password keeps its random score.
+/// Also returns what the way of joining is worth: one choice among about
+/// thirty-two, and every other mark at a symbol's worth.
+function pulledApart(trimmed: string): { tokens: string[]; bits: number } | null {
+  const marks = new Map<string, number>();
+  let changed = false;
+  const tokens: string[] = [];
+  for (const raw of trimmed.split(/[\s-]+/).filter(Boolean)) {
+    const pieces = raw.split(/[^\p{L}\p{N}]+/u);
+    if (pieces.length > 1 || pieces[0] !== raw) {
+      changed = true;
+      for (const m of raw.match(/[^\p{L}\p{N}]/gu) ?? []) marks.set(m, (marks.get(m) ?? 0) + 1);
+    }
+    for (const piece of pieces.filter(Boolean)) {
+      // Letters from digits, where the letters are three or more.
+      const parts = piece
+        .replace(/(\p{L}{3,})(?=\p{N})/gu, "$1 ")
+        .replace(/(\p{N})(?=\p{L}{3,})/gu, "$1 ")
+        .split(" ");
+      if (parts.length > 1) changed = true;
+      for (const part of parts) {
+        // Capitals between words, when most of what that gives is a word of
+        // three letters or more.
+        // Only true camel case: an optional word in lower case, then words
+        // that each start with a capital and go on in lower case; a single
+        // capital, or any word under three letters, only if it is a common
+        // short word ("I", "On", "Be"). Every longer word has vowels. Random
+        // letters rarely look like that.
+        const segs = /^\p{L}+$/u.test(part) ? (part.match(/\p{Lu}?\p{Ll}+|\p{Lu}(?=\p{Lu}\p{Ll}|$)/gu) ?? [part]) : [part];
+        const long = segs.filter((g) => g.length >= 3).length;
+        const camel =
+          segs.length > 1 &&
+          segs.join("") === part &&
+          segs.every((g, k) => (k === 0 || /^\p{Lu}/u.test(g)) && (g.length >= 3 || SHORT_WORDS.has(g.toLowerCase()))) &&
+          segs.every((g) => g.length < 3 || hasVowel(g)) &&
+          long >= 2 &&
+          2 * long >= segs.length;
+        if (camel) {
+          changed = true;
+          // The capitals are the way of joining, paid for once below.
+          tokens.push(...segs.map((g) => g.toLowerCase()));
+        } else {
+          tokens.push(part);
+        }
+      }
+    }
+  }
+  if (!changed) return null;
+  // Only when every piece looks like part of a phrase: each piece of letters
+  // a word (a common short word, or three letters or more with vowels, in one
+  // case or with a capital first), each other piece digits alone, and at
+  // least one word of three letters or more. A random password almost always
+  // leaves a piece that is neither, and keeps its random score.
+  const isWord = (t: string) =>
+    wordShaped(t) && (Array.from(t).length >= 3 ? hasVowel(t) : SHORT_WORDS.has(t.toLowerCase()));
+  if (!tokens.every((t) => /^\p{N}+$/u.test(t) || isWord(t))) return null;
+  if (!tokens.some((t) => Array.from(t).length >= 3 && isWord(t))) return null;
+  let bits = SEPARATOR_BITS;
+  const counts = [...marks.values()].sort((a, b) => b - a);
+  for (const c of counts.slice(1)) bits += c * Math.log2(33);
+  return { tokens, bits };
 }
 
 export interface PassphraseVerdict {
@@ -260,44 +467,25 @@ export interface PassphraseVerdict {
 /// An estimate of how many guesses a passphrase would take, in bits. It is a
 /// heuristic: it knows the Generate word list, a short list of common password
 /// words, number words, l33t spellings, runs like "abc" and "123", walks along
-/// a QWERTY keyboard, years, repetition, and a word that only extends another
-/// in the same phrase. Anything it does not recognise is scored as random
-/// characters, or as a dictionary word if it is a word made of letters. It
-/// stops the patterns people reach for; it cannot promise a typed passphrase
-/// is as strong as it scores.
+/// a QWERTY keyboard and two of them woven together, years, repetition, a word
+/// that only extends another in the same phrase, and words joined by marks,
+/// underscores, capitals or digits instead of spaces. A word of letters it does
+/// not know is taken to be a dictionary word; anything else it does not
+/// recognise is scored as random characters. It stops the patterns people
+/// reach for; it cannot promise a typed passphrase is as strong as it scores.
 export function estimatePassphrase(passphrase: string): PassphraseVerdict {
   const trimmed = passphrase.trim().slice(0, MAX_INPUT);
   const tokens = trimmed.length ? trimmed.split(/[\s-]+/).filter(Boolean) : [];
   let pool = 0;
   for (const p of CHAR_POOLS) if (p.re.test(trimmed)) pool += p.size;
   const charBits = Math.log2(Math.max(pool, 2));
-  const memo = new Map<string, number>();
 
-  const seen: string[] = [];
-  let bits = 0;
-  for (const token of tokens) {
-    const low = token.toLowerCase();
-    // A word counts once however often it is repeated.
-    if (seen.includes(low)) continue;
-    let cost: number;
-    if (/^[a-zA-Z]+$/.test(token) && LIST.has(low)) {
-      cost = LIST_WORD_BITS + caseBits(Array.from(token));
-    } else {
-      cost = tokenBits(Array.from(token), charBits, memo);
-      if (wordShaped(token)) cost = Math.min(cost, typedWordBits(token.length) + caseBits(Array.from(token)));
-      // A word that only extends one already in the phrase, or is the start
-      // of one: "aaa aaaa aaaaa", "abc abcd abcde", "qwe qwer qwert".
-      for (const before of seen) {
-        if (low.startsWith(before)) {
-          cost = Math.min(cost, 1 + tokenBits(Array.from(token).slice(Array.from(before).length), charBits, memo));
-        } else if (before.startsWith(low)) {
-          cost = Math.min(cost, Math.log2(Array.from(before).length));
-        }
-      }
-    }
-    seen.push(low);
-    bits += cost;
-  }
+  let bits = new Phrase(charBits).bits(tokens);
+  // Scored again with the words pulled apart, and the lower score counts:
+  // "the_cat_sat_on_the_mat" is the same guess as "the cat sat on the mat".
+  const apart = pulledApart(trimmed);
+  if (apart) bits = Math.min(bits, new Phrase(charBits, true).bits(apart.tokens) + apart.bits);
+
   const dicewareWords =
     tokens.length > 0 && tokens.every((t) => /^[a-z]+$/.test(t) && LIST.has(t)) ? new Set(tokens).size : 0;
   return {

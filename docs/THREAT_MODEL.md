@@ -546,23 +546,41 @@ whatever rate they can afford. The page holds a new passphrase to an estimate
 of 50 bits, when a room is made and when a removal or a passphrase change
 chooses a new one, and every member's tab checks a new passphrase it receives
 in a removal commit against the same estimate (`web/src/crypto/passphrase.ts`).
-The estimate is a heuristic, not a measurement. A word from the 2048-word list
-Generate draws from is worth 11 bits, so five different ones, which is what
-Generate makes, score 55 and always pass. Any other word of letters is taken
-to be a dictionary word, worth 8 bits at three letters and 10 at four or more.
-Anything else is scored as random characters from the classes the passphrase
-uses. It knows these patterns and gives them little: a word repeated, a piece
-repeated end to end, runs of one letter, runs up or down the alphabet or the
-digits (abc, 321), walks along a QWERTY keyboard, including ones cut into words
-(qwe rty, 1qaz2wsx), a word that only extends another in the same phrase (abc
-abcd abcde), number words (one two three), digits and years, and a short list
-of common password words with capitals, l33t spellings (P@ssw0rd) and digits
-or symbols around them (Summer2024!). It has no full dictionary, so it scores a
-well-known phrase of ordinary words as if each word had been chosen freely, and
-a l33t spelling of a word that is on neither list as random characters. It
-judges at most 256 characters of one word and 4,096 of the whole. A passphrase
-it passes can still be weaker than it scores, and Generate is the way to get
-one that is as strong as it scores.
+The estimate is a heuristic, not a measurement, and it errs low. It splits
+the passphrase into words at spaces and hyphens. A word from the 2048-word
+list Generate draws from is worth 11 bits, so five different ones, which is
+what Generate makes, score 55 and always pass. A word repeated counts once. A
+word of letters in one case, or with only its first letter a capital, is taken
+to be a dictionary word: nothing under three letters, 8 bits at three letters,
+10 from four to twelve. Longer than that, it is taken to be words typed
+without spaces: Generate's words where it is made of them, and otherwise 2
+bits a letter. Anything else is described as the cheapest run of pieces it can
+find, each priced by what it is: a random character from the classes the
+passphrase uses, a known word (the Generate list, a short list of about 115
+common password words, number words) with its capitals and l33t spellings
+(P@ssw0rd), a run up or down the alphabet or the digits (abc, 321), a walk
+along a QWERTY keyboard (qwerty, 1qaz2wsx), two such walks woven together
+(q1w2e3r4), digits and years, or a piece repeated end to end. A word that
+only extends an earlier one (abc abcd abcde) is worth what its new characters
+add, and a word that is the start of an earlier one is worth almost nothing.
+The passphrase is then scored a second time with its words pulled apart:
+marks and underscores become spaces, words written together in capitals
+(TheCatSat) are split, and so are words from the digits next to them
+(Butterfly2024). That second score adds 5 bits for the way of joining, about
+one choice in thirty-two, plus a symbol's worth for every other mark, and it
+is used only when every piece is a word or a number, so a random password
+keeps its first score. The lower of the two counts. What it still cannot see:
+it has no full dictionary, so a well-known phrase of ordinary words ("the
+quick brown fox jumps over the lazy dog") is scored as if each word had been
+chosen freely; a l33t spelling of a word on neither list (L1v3rp00l) is scored
+as random characters; letters that only look like Latin ones, or full-width
+forms, are scored as random characters; and digits that are well known
+(3141592653) are scored as random digits. In the other direction, a random
+string of letters in one case needs at least 25 letters to pass, because up
+to twelve it is taken for one word and beyond that for words typed together. It
+judges at most 64 words, 256 characters of one word and 4,096 of the whole. A
+passphrase it passes can still be weaker than it scores, and Generate is the
+way to get one that is as strong as it scores.
 
 Delivery acknowledgements come from the server and are not authenticated. A
 client stops resending an edit once the server says it stored it, so a hostile
