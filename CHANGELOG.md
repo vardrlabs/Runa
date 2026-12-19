@@ -16,9 +16,9 @@ section — so this file is not documentation of the release, it is part of it.
   earlier should update.
 - **Requests to the API are held to a size and a deadline.** A request body
   can now be at most 80 KiB, which still fits the largest restart ticket, and
-  every `/api` request has ten seconds to arrive and be answered, body
-  included. Until now a body could be up to 1 MiB and take as long as it
-  liked.
+  once its headers are in, every `/api` request has ten seconds for its body to
+  arrive and its answer to go out. Until now a body could be up to 1 MiB and
+  take as long as it liked.
 - **Withdrawn crates replaced.** `pin-project-lite` 0.2.17 and `serde`
   1.0.229 had been withdrawn by their authors, and `url` moves to 2.5.9 for
   RUSTSEC-2026-0592, which only the test suite could reach.
