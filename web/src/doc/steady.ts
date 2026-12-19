@@ -29,7 +29,7 @@ export interface SteadyLinks {
 }
 
 /// Steady mode's clock. While it runs, exactly one frame of typing activity
-/// leaves per tick: the edits merged since the last tick if there are any,
+/// leaves per tick: every edit not yet sent, merged, if there are any,
 /// otherwise the latest cursor if it moved, otherwise cover. Each is padded
 /// to the same minimum. Frames that are not typing (shred, removal, keys,
 /// snapshots, sync) do not pass through here and keep going out at once.

@@ -1360,9 +1360,9 @@ export class Session {
       return;
     }
     this.doc.hold(STEADY_MIN_BYTES);
-    // The outbox drains one frame per tick too, so what was queued across a
-    // reconnect or a key handover leaves on the tick grid, at the minimum
-    // size, and not as a burst.
+    // The outbox drains one frame per tick too: what was queued across a
+    // reconnect or a key handover is merged into the next tick's update, at
+    // least the minimum size, and does not go out as a burst.
     this.socket.setSteady(STEADY_MIN_BYTES);
     this.steady = new SteadySlots({
       editWaiting: () => this.doc.hasPending || this.socket.hasQueued,

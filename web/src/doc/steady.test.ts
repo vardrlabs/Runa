@@ -295,12 +295,19 @@ describe("Steady on the wire", () => {
 
   /// Every activity frame since `from` is one tick apart at most once per
   /// tick, on the tick grid that started at `t0`, and 572 bytes long.
-  function expectOnePerTick(frames: { at: number; bytes: Uint8Array }[], t0: number) {
+  function expectOnePerTick(frames: { at: number; bytes: Uint8Array }[], t0: number, o: { atLeast?: boolean } = {}) {
     const slots = frames.map((f) => Math.floor((f.at - t0) / STEADY_INTERVAL_MS));
     expect(new Set(slots).size).toBe(slots.length);
+    const min = HEADER_LEN + 4 + 8 + STEADY_MIN_BYTES + 16;
     for (const f of frames) {
       expect((f.at - t0) % STEADY_INTERVAL_MS).toBeLessThan(10);
-      expect(f.bytes.length).toBe(HEADER_LEN + 4 + 8 + STEADY_MIN_BYTES + 16);
+      // A merged backlog may be larger, padded to a 256-byte bucket.
+      if (o.atLeast) {
+        expect(f.bytes.length).toBeGreaterThanOrEqual(min);
+        expect((f.bytes.length - min) % 256).toBe(0);
+      } else {
+        expect(f.bytes.length).toBe(min);
+      }
     }
   }
 
@@ -497,6 +504,82 @@ describe("Steady on the wire", () => {
       Y.applyUpdate(receiver, unwrapLengthPrefix(await w.open(f.bytes)));
     }
     expect(receiver.getText("content").toString()).toBe("wxyz");
+    w.teardown();
+  });
+
+  it("folds a backlog into the next tick while someone keeps typing, so it never grows and peers get everything in order", async () => {
+    vi.useFakeTimers(FAKE);
+    const w = await wire();
+    const t0 = Date.now();
+    const unsent = () =>
+      (w.socket as unknown as { outbox: { sent: number; refused: boolean; parts: Uint8Array[] | null }[] }).outbox.filter(
+        (i) => !i.refused && i.sent < (i.parts ? i.parts.length : 1),
+      ).length;
+    let most = 0;
+    let typed = "";
+    const type = async (ms: number) => {
+      const ch = String.fromCharCode(97 + (typed.length % 26));
+      typed += ch;
+      w.doc.ydoc.transact(() => w.doc.text.insert(w.doc.text.length, ch), "local");
+      for (let t = 0; t < ms; t += 50) {
+        await run(50);
+        most = Math.max(most, unsent());
+      }
+    };
+    w.steadyOn();
+    await run(150);
+    w.ws.onclose?.();
+    await run(400);
+    const ws2 = FakeWebSocket.all[FakeWebSocket.all.length - 1];
+    ws2.open();
+    await run(5);
+    joinAck(ws2, 1);
+    await run(5);
+    expect(w.socket.isAwaitingKeys).toBe(true);
+    for (let i = 0; i < 10; i++) await type(400); // ten edit ticks while waiting
+    const content = await crypto.subtle.importKey("raw", new Uint8Array(32).fill(3), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+    const chain = await crypto.subtle.importKey("raw", new Uint8Array(32).fill(4), "HKDF", false, ["deriveBits", "deriveKey"]);
+    expect(await w.keyring.reroot(1, content, chain)).not.toBeNull();
+    w.socket.adoptEpoch(1);
+    for (let i = 0; i < 15; i++) await type(200); // typing goes on after the keys
+    expect(most).toBeLessThanOrEqual(1);
+    await run(800);
+    const after = ws2.sent.filter((f) => f.bytes[3] === FT.DOC_UPDATE || f.bytes[3] === FT.AWARENESS);
+    expectOnePerTick(after, t0, { atLeast: true });
+    // In order: each update applies with nothing left waiting on another.
+    const receiver = new Y.Doc();
+    for (const f of w.activity().filter((x) => x.bytes[3] === FT.DOC_UPDATE)) {
+      Y.applyUpdate(receiver, unwrapLengthPrefix(await w.open(f.bytes)));
+      expect(receiver.store.pendingStructs).toBeNull();
+    }
+    expect(receiver.getText("content").toString()).toBe(typed);
+    w.teardown();
+  });
+
+  it("stops a drain already running when Steady is turned on", async () => {
+    vi.useFakeTimers(FAKE);
+    const w = await wire();
+    // Steady off, waiting for keys: each 80 ms flush queues its own item.
+    w.ws.onclose?.();
+    await run(400);
+    const ws2 = FakeWebSocket.all[FakeWebSocket.all.length - 1];
+    ws2.open();
+    await run(5);
+    joinAck(ws2, 1);
+    await run(5);
+    for (const ch of "abcd") {
+      w.doc.ydoc.transact(() => w.doc.text.insert(w.doc.text.length, ch), "local");
+      await run(100);
+    }
+    const before = ws2.sent.length;
+    const content = await crypto.subtle.importKey("raw", new Uint8Array(32).fill(3), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+    const chain = await crypto.subtle.importKey("raw", new Uint8Array(32).fill(4), "HKDF", false, ["deriveBits", "deriveKey"]);
+    expect(await w.keyring.reroot(1, content, chain)).not.toBeNull();
+    w.socket.adoptEpoch(1); // starts an ungated drain
+    w.steadyOn(); // in the same turn, before the drain has sent anything
+    await run(300); // short of the first tick
+    const burst = ws2.sent.slice(before).filter((f) => f.bytes[3] === FT.DOC_UPDATE);
+    expect(burst.length).toBeLessThanOrEqual(1);
     w.teardown();
   });
 });

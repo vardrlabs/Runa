@@ -121,22 +121,25 @@ section, so this file is not documentation of the release, it is part of it.
   connection could read keystroke timing between the cover frames, and the
   server could read it from the frame type. The mode cost bandwidth and hid
   nothing. Now, while Steady is on, exactly one frame of typing activity
-  leaves every 400 ms: the edits made since the last one, merged into one
-  update, or else the latest cursor position, or else cover. All three are
-  padded to 512 bytes, so they're the same length on the wire, and edits that
-  waited out a reconnect or a key handover leave the same way, one per tick.
-  Frames that aren't typing still go out when they happen: liveness pings,
-  snapshots, sync requests, and shred, removal and key frames. That hides
-  keystroke timing within each 400 ms and when you move the cursor. Browsers
-  slow timers in a tab you've switched away from, so the tick rate shows when
-  you do. It can't hide which ticks carried an edit: the server has to read
-  the frame type to know what to store, so it learns when someone wrote, to
-  the nearest 400 ms, and someone watching the connection both ways can tell
-  the same from the server's acknowledgements. A paste larger than about 500
-  bytes still goes out larger, so its size shows. If you leave the room, up to
-  400 ms of typing still waiting for its tick isn't sent. Tabs on 0.5.4 and
-  earlier read the padded frames as usual. The threat model and the button's
-  tooltip now say exactly this.
+  leaves every 400 ms: every edit not yet sent, merged into one update, or
+  else the latest cursor position, or else cover. All three are padded to 512
+  bytes, so they're the same length on the wire. Edits that waited out a
+  reconnect or a key handover go out merged into the next tick's update. A tab
+  waiting for a key handover sends nothing at all, so that gap shows. Frames
+  that aren't typing still go out when they happen: liveness pings, snapshots,
+  sync requests, and shred, removal and key frames. That hides keystroke
+  timing within each 400 ms and when you move the cursor. Browsers slow timers
+  in a tab you've switched away from, so the tick rate shows when you do. It
+  can't hide which ticks carried an edit: the server has to read the frame
+  type to know what to store, so it learns when someone wrote, to the nearest
+  400 ms, and someone watching the connection both ways can tell the same from
+  the server's acknowledgements. Any update larger than about 508 bytes, a big
+  paste or a merged backlog, still goes out larger, so its size shows. If you
+  leave the room, typing that hasn't gone out yet is dropped: up to 400 ms
+  waiting for its tick, plus anything still queued because the connection was
+  down or a key hadn't arrived. Tabs on 0.5.4 and earlier read the padded
+  frames as usual. The threat model and the button's tooltip now say exactly
+  this.
 - **The limits on how fast one connection may send never limited.** Each
   connection is meant to be held to 100 frames and 1 MiB a second, with a burst
   of twice that, and closed with 4002 when it goes past. From 0.2.0 through

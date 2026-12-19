@@ -1161,7 +1161,8 @@ export class RunaSocket {
   /// Steady mode on (with its minimum plaintext size) or off (null). While it
   /// is on, nothing drains the outbox by itself, not a reconnect and not keys
   /// arriving: the Steady tick sends one frame at a time through
-  /// sendQueuedOne, so a backlog leaves on the tick grid and not as a burst.
+  /// sendQueuedOne, which merges a backlog into one first, so it leaves on
+  /// the tick grid and not as a burst.
   /// Off drains whatever is queued at once, as before.
   setSteady(minBytes: number | null): void {
     this.steadyMin = minBytes;
@@ -1174,8 +1175,41 @@ export class RunaSocket {
   }
 
   /// Send the next queued document frame, if the connection can take it.
+  /// With Steady on, everything still unsent is merged into one first, so a
+  /// backlog (from a key handover, say) goes out whole at the next tick
+  /// instead of one item per tick behind the edits still being typed.
   async sendQueuedOne(): Promise<void> {
+    if (this.steadyMin !== null && !this.pumping) this.compactUnsent();
     await this.pump(1);
+  }
+
+  /// Merge every queued item that has never gone out on this connection into
+  /// one, in the place of the first. Unlike compactOutbox, which runs when
+  /// `sent` has just been reset, this runs mid-connection, so it must leave
+  /// out anything sent and awaiting its ack: folding that into a new item
+  /// would send it twice. Not while a send is in progress, which holds an
+  /// item it has not yet marked sent.
+  private compactUnsent(): void {
+    const compact = this.opts.compactUpdates;
+    if (!compact) return;
+    const loose = this.outbox.filter((i) => i.sent === 0 && i.acked === 0 && !i.parts && !i.refused);
+    if (loose.length < 2) return;
+    let merged: Uint8Array[];
+    try {
+      merged = compact(loose.map((i) => i.wrapped), this.steadyMin ?? 0);
+    } catch {
+      return;
+    }
+    const looseSet = new Set(loose);
+    const at = this.outbox.indexOf(loose[0]);
+    const rest = this.outbox.filter((i) => !looseSet.has(i));
+    const before = rest.filter((i) => this.outbox.indexOf(i) < at);
+    const after = rest.filter((i) => this.outbox.indexOf(i) > at);
+    this.outbox = [
+      ...before,
+      ...merged.map((wrapped) => ({ wrapped, parts: null, acked: 0, sent: 0, refused: false })),
+      ...after,
+    ];
   }
 
   /// Merge updates that have not been partly stored into fewer. A backlog of
@@ -1209,7 +1243,9 @@ export class RunaSocket {
     this.pumping = true;
     let sentNow = 0;
     try {
-      while (sentNow < limit && this.canSendDocuments()) {
+      // The Steady gate is checked on every pass: turning Steady on stops a
+      // drain that was already running.
+      while (sentNow < limit && this.canSendDocuments() && !(limit === Infinity && this.steadyMin !== null)) {
         const item = this.outbox.find((i) => !i.refused && i.sent < this.framesFor(i).length);
         if (!item) return;
         const plaintext = this.framesFor(item)[item.sent];
