@@ -6,7 +6,7 @@ const OTHER = "e6f9e6f9e6f9e6f9e6f9e6f9e6f9b69b";
 const KEY = "#k=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&s=AAAAAAAAAAAAAAAAAAAAAA";
 
 function host(answer = true, here = ROOM) {
-  const seen = { asked: [] as string[], opened: [] as string[], scrolled: [] as string[] };
+  const seen = { asked: [] as string[], opened: [] as string[] };
   const h: LinkHost = {
     here,
     confirm: (m) => {
@@ -15,9 +15,6 @@ function host(answer = true, here = ROOM) {
     },
     openNewTab: (u) => {
       seen.opened.push(u);
-    },
-    scrollToFragment: (id) => {
-      seen.scrolled.push(id);
     },
   };
   return { h, seen };
@@ -34,11 +31,15 @@ describe("a link clicked in the preview", () => {
     }
   });
 
-  it("scrolls to a fragment's target inside the preview, by its decoded name", () => {
-    const { h, seen } = host();
-    createLinkFollower()("#user-content-fn-1", h);
-    createLinkFollower()("#caf%C3%A9", h);
-    expect(seen.scrolled).toEqual(["user-content-fn-1", "café"]);
+  it("does nothing for a footnote link, whose target the preview never has", () => {
+    // The sanitiser allows no `id`, so a footnote's link and its way back
+    // point at nothing. They must still never reach the address.
+    const follow = createLinkFollower();
+    for (const href of ["#user-content-fn-1", "#user-content-fnref-1", "#caf%C3%A9"]) {
+      const { h, seen } = host();
+      expect(follow(href, h)).toBe(false);
+      expect(seen).toEqual({ asked: [], opened: [] });
+    }
   });
 
   it("asks before a path on this server, and opens it in a new tab, never this one", () => {

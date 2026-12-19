@@ -8,8 +8,9 @@
 /// server (`/r/<another room>#k=...`) took the tab out of the room without a
 /// word. Now every link goes through here:
 ///
-///   - a fragment scrolls the preview, if it names something in it, and
-///     never reaches the address;
+///   - a fragment does nothing and never reaches the address. The sanitiser
+///     allows no `id` in the preview, so there is nothing for one to point
+///     at, footnote links included;
 ///   - a path on this server opens in a new tab, without an opener, after a
 ///     question that names the path (never the key after it);
 ///   - another site opens in a new tab, without an opener or a referrer,
@@ -24,8 +25,6 @@ export interface LinkHost {
   confirm(message: string): boolean;
   /// Opens a new tab with no opener and no referrer.
   openNewTab(url: string): void;
-  /// Scrolls to the element with this id inside the preview, if there is one.
-  scrollToFragment(id: string): void;
 }
 
 export const LEAVING_RUNA = "This leaves RÚNA and tells that site you were here.";
@@ -67,13 +66,6 @@ export function createLinkFollower(): LinkFollower {
     }
     // `url.hash` is empty for a bare `#`, which is still a fragment link.
     if (url.pathname === here.pathname && url.search === here.search && url.href.includes("#")) {
-      let id: string;
-      try {
-        id = decodeURIComponent(url.hash.slice(1));
-      } catch {
-        id = url.hash.slice(1);
-      }
-      if (id !== "") host.scrollToFragment(id);
       return false;
     }
     const message = `This link opens ${shownPath(url)} in a new tab, and this room stays open here.`;

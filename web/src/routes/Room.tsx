@@ -15,21 +15,12 @@ loader.config({ monaco: monacoModule });
 /// about other sites is asked once per page, wherever the link was clicked.
 const followLink = createLinkFollower();
 
-function linkHost(previewEl: HTMLElement | null): LinkHost {
+function linkHost(): LinkHost {
   return {
     here: window.location.href,
     confirm: (message) => window.confirm(message),
     openNewTab: (url) => {
       window.open(url, "_blank", "noopener,noreferrer");
-    },
-    scrollToFragment: (id) => {
-      if (!previewEl) return;
-      for (const el of previewEl.querySelectorAll("[id]")) {
-        if (el.id === id) {
-          el.scrollIntoView();
-          return;
-        }
-      }
     },
   };
 }
@@ -47,7 +38,7 @@ function routeEditorLinks(): void {
   monacoModule.editor.registerLinkOpener({
     open: (resource) => {
       const href = editorLinkHref(resource);
-      return href === null || !followLink(href, linkHost(null));
+      return href === null || !followLink(href, linkHost());
     },
   });
 }
@@ -1196,7 +1187,7 @@ function JoinableRoom(props: RoomProps) {
             if (!anchor || !e.currentTarget.contains(anchor)) return;
             const href = anchor.getAttribute("href");
             if (href === null) return;
-            if (!followLink(href, linkHost(e.currentTarget))) e.preventDefault();
+            if (!followLink(href, linkHost())) e.preventDefault();
           }}
         >
           {previewStalled && (
