@@ -157,6 +157,10 @@ function JoinableRoom(props: RoomProps) {
   } | null>(null);
   const previewPaneRef = useRef<HTMLDivElement | null>(null);
   const [steady, setSteady] = useState(false);
+  // The button can be pressed once the room is live, which can happen before
+  // Session.create returns. The ref lets the session pick up a press that
+  // came before it existed.
+  const steadyRef = useRef(false);
   const [awayNames, setAwayNames] = useState<string[]>([]);
   const [menuOpen, setMenuOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -474,6 +478,7 @@ function JoinableRoom(props: RoomProps) {
         },
       );
       sessionRef.current = session;
+      if (steadyRef.current) session.setSteadyTraffic(true);
       // Was previously called on `sessionRef.current` before it was assigned,
       // so the plain-ws warning could never fire.
       session.setInsecure(wsInfo.insecure);
@@ -1036,9 +1041,10 @@ function JoinableRoom(props: RoomProps) {
             {!stranded && (
             <button
               aria-pressed={steady}
-              title="Constant-rate transmission: closes the typing-cadence channel at a bandwidth cost"
+              title="Sends one padded frame every 400 ms, so your keystroke timing and cursor moves don't show on the network. The server, and anyone watching its replies to you, can still tell which ticks carried an edit, and a large paste still shows its size."
               onClick={() => {
                 const next = !steady;
+                steadyRef.current = next;
                 setSteady(next);
                 sessionRef.current?.setSteadyTraffic(next);
               }}
