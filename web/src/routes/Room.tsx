@@ -50,6 +50,7 @@ import {
 } from "../keys-session";
 import { Api } from "../api";
 import { PreviewRenderer, createPreviewWorker, type PreviewOutcome } from "../render/preview";
+import { debounceWithCeiling, type Debouncer } from "../render/debounce";
 import { type TemperState } from "../ui/temper";
 import { QuorumDial, useAccent } from "../ui/dial";
 import { ShredModal } from "../ui/ShredModal";
@@ -121,6 +122,7 @@ function JoinableRoom(props: RoomProps) {
   // Why the preview is showing an older render, if it is.
   const [previewStalled, setPreviewStalled] = useState<Exclude<PreviewOutcome, { kind: "rendered" }> | null>(null);
   const rendererRef = useRef<PreviewRenderer | null>(null);
+  const previewDebounceRef = useRef<Debouncer<string> | null>(null);
   const [peerCount, setPeerCount] = useState(0);
   // What the status bar shows. Kept separate from peerCount, which is the
   // roster size and feeds the shred consensus bar.
@@ -555,19 +557,29 @@ function JoinableRoom(props: RoomProps) {
       }
     });
     rendererRef.current = renderer;
+    // It draws 150 ms after edits pause, and at least once a second while
+    // they don't: a plain pause never ended while someone kept typing, and
+    // the preview stayed behind for as long as they did (render/debounce.ts).
+    // A second is far above an honest render (tens of milliseconds) and below
+    // the 1.5 s budget, and renders run one at a time with only the newest
+    // text waiting, so this never queues work in the worker.
+    const debouncer = debounceWithCeiling(150, 1000, (text: string) => renderer.render(text));
+    previewDebounceRef.current = debouncer;
     return () => {
+      debouncer.cancel();
       renderer.dispose();
       if (rendererRef.current === renderer) rendererRef.current = null;
+      if (previewDebounceRef.current === debouncer) previewDebounceRef.current = null;
     };
   }, []);
 
   useEffect(() => {
     if (!markdown) {
+      previewDebounceRef.current?.cancel();
       rendererRef.current?.render("");
       return;
     }
-    const id = setTimeout(() => rendererRef.current?.render(markdown), 150);
-    return () => clearTimeout(id);
+    previewDebounceRef.current?.push(markdown);
   }, [markdown]);
 
   // The PDF is drawn from the editor's text at the click, by the preview's

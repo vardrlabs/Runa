@@ -466,10 +466,13 @@ the budget in my measurements: 7 million, from 1 MB of highlighted code),
 and the preview keeps the last good render with a note saying the document
 is too large to preview. What remains is that such a document cannot be
 previewed or exported to PDF in its current form, and each change to it
-costs a worker 1.5 seconds of CPU on every member's machine. The PDF is not
-printed from the preview, which can be behind the editor: at the click the
-export takes the editor's text and has the preview's worker draw it, under
-the same budget, size cap and sanitiser, as a render tagged for the export
+costs a worker 1.5 seconds of CPU on every member's machine. The preview
+starts a render once edits pause for 150 ms, and at least once a second
+while they don't, so a member who keeps typing can no longer hold
+everyone's preview behind for as long as they type. The PDF is not printed
+from the preview, which can be behind the editor: at the click the export
+takes the editor's text and has the preview's worker draw it, under the
+same budget, size cap and sanitiser, as a render tagged for the export
 alone (`PreviewRenderer.snapshot`), and prints that render and nothing
 else. If the text can't be drawn (too complex for the budget, too large, or
 the worker failed), the export prints nothing and says why: otherwise a
