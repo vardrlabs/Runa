@@ -663,7 +663,7 @@ async fn an_evicted_connection_gets_its_error_and_4014_after_the_room_lets_it_go
     };
     let kx_less = runa_server::bytes::Bytes::from_static(b"unused");
     let at = room
-        .commit_eviction(&rr, std::time::Instant::now(), &commit, a_id, &evicted.into(), &kx_less)
+        .commit_eviction(&rr, std::time::Instant::now(), &commit, a_id, &evicted.into(), &kx_less, None)
         .unwrap();
     assert_eq!(at, 1);
     assert_eq!(room.peer_count(), 1, "the evicted connection is still in the room's list");

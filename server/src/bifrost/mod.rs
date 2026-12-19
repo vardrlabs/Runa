@@ -1321,6 +1321,7 @@ async fn process_frame(
                 sender,
                 &error_frame(room.id, WireCode::Evicted),
                 &error_frame(room.id, WireCode::ProtocolError),
+                state.cfg.restart_key.as_ref(),
             ) {
                 Ok(epoch) => tracing::info!(epoch, "room re-rooted by an eviction or link change"),
                 Err(why) => tracing::debug!(?why, "eviction commit refused"),
@@ -1680,6 +1681,7 @@ mod closing_sender_tests {
             sender,
             &error_frame(ROOM, WireCode::Evicted),
             &error_frame(ROOM, WireCode::ProtocolError),
+            None,
         )
         .expect("the commit is applied")
     }

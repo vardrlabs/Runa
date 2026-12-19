@@ -1088,3 +1088,153 @@ async fn a_commit_listing_one_voter_many_times_is_refused_before_any_signature_i
     assert_eq!(&next_ft(&mut a.ws, 0x23).await[48..], &honest[..]);
     assert_eq!(room.vote_checks(), 2);
 }
+
+// ── T1 · after a commit the members who stayed hold the newest ticket ─────
+
+const RESTART_KEY: [u8; 32] = [0x42; 32];
+
+fn keyed() -> runa_server::config::Config {
+    runa_server::config::Config { restart_key: Some(runa_server::runar::ticket::RestartKey(RESTART_KEY)), ..cfg() }
+}
+
+/// A ticket for room `id` whose way in is `auth`, issued `ago` seconds ago,
+/// as the process before this one would have handed it out as it stopped.
+fn earlier_ticket(id: [u8; 16], auth: &[u8; 32], ago: u64) -> String {
+    use runa_server::runar::room::{unix_now, Room, RoomClass, Ttl, TtlKind};
+    let room = Room::new(
+        id,
+        RoomClass::Unlisted,
+        unix_now() - 600,
+        Ttl { kind: TtlKind::IdlePeers, secs: 3600 },
+        false,
+        Some(verifier(auth)),
+        65536,
+        3,
+        1,
+        rand16(),
+        None,
+        1 << 20,
+        5,
+        8,
+    );
+    runa_server::runar::ticket::issue(&runa_server::runar::ticket::RestartKey(RESTART_KEY), &room, unix_now() - ago).unwrap()
+}
+
+async fn restore(server: &str, ticket: &str) -> u16 {
+    reqwest::Client::new()
+        .post(format!("{server}/api/rooms/restore"))
+        .json(&json!({ "ticket": ticket }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+fn ticket_of(frame: &[u8]) -> String {
+    json_body(frame)["ticket"].as_str().unwrap().to_string()
+}
+
+fn ticket_body(ticket: &str) -> Value {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64U;
+    serde_json::from_slice(&B64U.decode(ticket.split_once('.').unwrap().0).unwrap()).unwrap()
+}
+
+/// Audit T1. A room brought back from a ticket can be removed from by a
+/// member who still holds that ticket. If the process then stops (or
+/// crashes) within the ticket's lifetime, the removed member's ticket used to
+/// bring the room back under the way in they were removed from: nothing
+/// newer existed after a crash, and members who missed the removal then
+/// joined that room and sent it their copy. Now every remaining member is
+/// handed a ticket for the room's new state as the commit lands, so the
+/// newest ticket is theirs, and a ticket the room itself handed out does not
+/// replace it while it is live.
+#[tokio::test]
+async fn after_a_removal_in_a_carried_over_room_the_members_who_stayed_hold_the_newest_ticket() {
+    let room_id = rand16();
+    let room_hex = hex::encode(room_id);
+    let old_auth = rand32();
+    let t0 = earlier_ticket(room_id, &old_auth, 30);
+    let (p2, p2_state) = spawn_with_state(keyed()).await;
+    assert_eq!(restore(&p2, &t0).await, 201);
+    let k = Keys::new(&room_hex, old_auth);
+    let mut a = join(&p2, &k, Signer::ed()).await;
+    let mut b = join(&p2, &k, Signer::ed()).await;
+    let mut gone = join(&p2, &k, Signer::ed()).await;
+
+    let c = Commit::new(0, named(&gone));
+    let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
+    propose_and_commit(&k, &mut a, 0, &body).await;
+    next_ft(&mut a.ws, 0x23).await;
+    let to_a = next_ft(&mut a.ws, 0x16).await;
+    let to_b = next_ft(&mut b.ws, 0x16).await;
+    assert_eq!(to_a, to_b, "everyone who stayed gets the same ticket");
+    assert!(frames_of(&mut gone.ws, 0x16, 300).await.is_empty(), "the removed member got the new ticket");
+    let m = ticket_of(&to_a);
+    let (body_t0, body_m) = (ticket_body(&t0), ticket_body(&m));
+    assert!(body_m["issued"].as_u64() > body_t0["issued"].as_u64(), "the new ticket is newer than the one the room came back from");
+    assert_eq!(body_m["verifier"], B64.encode(c.verifier), "and it carries the new way in");
+    assert_eq!((body_m["epoch"].as_u64(), body_m["root_epoch"].as_u64()), (Some(1), Some(1)));
+    // The connections that hold it are not closed by it: it is not a restart.
+    let quiet = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            match a.ws.next().await {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return false,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(quiet.is_err(), "a member was closed after being handed the ticket");
+
+    // In this process neither ticket changes the room: the room's own ticket
+    // describes it as it is, and the removed member's describes it as it was.
+    assert_eq!(restore(&p2, &m).await, 200, "a member presenting the room's own ticket on a reconnect replaced it");
+    assert_eq!(restore(&p2, &t0).await, 200);
+    assert_eq!(try_join(&p2, &room_hex, old_auth).await.unwrap_err(), 4001);
+
+    // A second change in the same second still hands out a newer ticket.
+    let c2 = Commit::new(1, None);
+    let body2 = c2.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
+    propose_and_commit(&k, &mut a, 1, &body2).await;
+    let m2 = ticket_of(&next_ft(&mut a.ws, 0x16).await);
+    assert!(ticket_body(&m2)["issued"].as_u64() > body_m["issued"].as_u64(), "two commits in one second gave equal tickets");
+
+    // P2 crashes. On P3 the removed member presents its old ticket first, and
+    // its room stands only until a member who stayed presents theirs.
+    let (p3, _) = spawn_with_state(keyed()).await;
+    assert_eq!(restore(&p3, &t0).await, 201);
+    let mut stale = connect(&p3, &room_hex).await;
+    stale
+        .send(frame(&room_hex, 0x01, 0, json!({"auth_key": B64.encode(old_auth), "pubkey": B64.encode(rand32())}).to_string().as_bytes()))
+        .await
+        .unwrap();
+    next_ft(&mut stale, 0x02).await;
+    assert_eq!(restore(&p3, &m2).await, 201, "the newest ticket replaces the removed member's room");
+    assert_eq!(close_code(&mut stale).await, 1012);
+    assert_eq!(try_join(&p3, &room_hex, old_auth).await.unwrap_err(), 4001, "the old way in no longer opens it");
+    assert_eq!(try_join(&p3, &room_hex, c2.new_auth).await.unwrap()["root_epoch"], 2);
+    assert_eq!(restore(&p3, &t0).await, 200);
+
+    // In P2, a shred after the change refuses every ticket the room ever had.
+    runa_server::surtr::purge(&p2_state.rooms, &room_id, "shred-consensus").await;
+    for t in [&t0, &m, &m2] {
+        assert_eq!(restore(&p2, t).await, 410);
+    }
+}
+
+/// A room made in this process has no earlier ticket anyone could hold, so a
+/// commit hands out none: one would only let a crash bring back a room that
+/// was shredded after it.
+#[tokio::test]
+async fn a_commit_in_a_room_never_carried_over_hands_out_no_ticket() {
+    let s = spawn(keyed()).await;
+    let k = create(&s).await;
+    let mut a = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::ed()).await;
+    let c = Commit::new(0, None);
+    let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
+    propose_and_commit(&k, &mut a, 0, &body).await;
+    next_ft(&mut b.ws, 0x23).await;
+    assert!(frames_of(&mut b.ws, 0x16, 300).await.is_empty());
+}

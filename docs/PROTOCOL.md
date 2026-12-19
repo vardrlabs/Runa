@@ -583,8 +583,9 @@ members had shredded.
   whose `issued` is the same (every ticket from one stop carries the same
   moment) or earlier changes nothing and gets 200. A room created in this
   process is never replaced. A room ended in this process refuses every
-  ticket issued no later than the one it was restored from, and a ticket from
-  a later stop brings it back like any other. A client holding a ticket from a
+  ticket issued no later than the newest ticket it had (the one it was
+  restored from, or one issued after a commit, below), and a ticket from a
+  later stop brings it back like any other. A client holding a ticket from a
   restart close presents it before its next JOIN, not only after a 4001, so a
   newer ticket wins even when the older one's way in still opens the room.
   `issued` is the stopping process's clock in whole seconds, and a ticket
@@ -600,6 +601,22 @@ members had shredded.
   refuses new rooms with 503 rather than drop a tombstone early, which would
   let a held ticket undo a shred. A restore is held only to the cap on live
   rooms, since the room was live a moment before in the process that stopped.
+- After a commit (amendment K: a removal or a link change), in a room that
+  has had a ticket issued in the last ten minutes plus a minute for clock
+  skew (the one it was restored from, or one issued since), the server sends
+  every peer that gets the commit a RESTART_TICKET for the room's new state
+  right behind it (audit T1, December 2026). This is not a handover: the
+  connection stays open, and the room keeps moving. A client takes it like
+  any other ticket, keeps it across a JOIN_ACK with the same `log_id`, and
+  presents it before its next JOIN as above, so after a crash the members
+  who stayed hold a ticket newer than one a removed member kept from the
+  restart before. Every ticket a process issues for one room has an
+  `issued` later than any the room has had, one second later if the clock
+  has not moved on, and a process compares a ticket with the newest one the
+  room has had, not only the one it was restored from: a ticket issued at or
+  before it neither replaces the live room (200) nor brings back a room that
+  ended here. A room made in this process has had no ticket, so a commit in
+  it hands out none.
 - A tombstone lives only in the process that ended the room. If that process
   stops within ten minutes of the stop before it, the next process accepts
   the earlier stop's tickets for a room that was shredded in between, and the

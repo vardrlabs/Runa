@@ -442,7 +442,17 @@ section, so this file is not documentation of the release, it is part of it.
   passphrase they were removed from, and everyone holding the new one would
   have been refused. Now a ticket from a later restart replaces a room brought
   back from an earlier one, and closes the connections that joined it under
-  the old way in, so they join again with what they hold. The page now hands
+  the old way in, so they join again with what they hold. When someone is
+  removed or the link changes in a room brought back in the last ten minutes,
+  everyone who stayed is handed a newer ticket right away, so even if the
+  server then crashes and hands out nothing, the removed person's older
+  ticket loses to theirs. Without that, a crash left the removed person's
+  ticket the newest one, and anyone who had missed the removal, still holding
+  the old link, would join that room and their page would send it everything
+  they had. What's left is the few seconds between the removed person
+  bringing the room back and the first person who stayed reconnecting, up to
+  about 20 seconds after the server is back, which the threat model spells
+  out. The page now hands
   its ticket to the server before it joins again, not only after being turned
   away, so the newer ticket wins even when the older one would still let it
   in. A ticket from the same restart or an earlier one changes nothing. The

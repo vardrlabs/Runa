@@ -722,6 +722,14 @@ pub struct Room {
     /// or 0 for a room made in this process (audit S6). A ticket issued later
     /// replaces the room; one issued at the same moment or before does not.
     restored_from: AtomicU64,
+    /// The newest `issued` any ticket for this room has carried: the one it
+    /// was restored from, and every one this process has issued for it
+    /// since, or 0 for a room made here that has had none (audit T1). A
+    /// ticket issued at or before it describes this room as it was, never a
+    /// later state, so it neither replaces the room nor brings it back once
+    /// it has ended here. Moved only under `epochs`, so tickets issued for
+    /// one room are strictly ordered.
+    newest_ticket: AtomicU64,
     /// Set once a newer ticket has replaced this room in the registry. Its
     /// connections are closed as a restart, and nobody can join it again.
     replaced: std::sync::atomic::AtomicBool,
@@ -1075,6 +1083,7 @@ impl Room {
             shred: Mutex::new(Shred::default()),
             vote_checks: AtomicU64::new(0),
             restored_from: AtomicU64::new(0),
+            newest_ticket: AtomicU64::new(0),
             replaced: std::sync::atomic::AtomicBool::new(false),
             inbound: std::sync::OnceLock::new(),
         }
@@ -1096,6 +1105,32 @@ impl Room {
     /// The `issued` of the ticket this room was restored from, 0 if none.
     pub fn restored_from(&self) -> u64 {
         self.restored_from.load(Ordering::SeqCst)
+    }
+
+    /// The newest `issued` any ticket for this room has carried, 0 if none.
+    pub fn newest_ticket(&self) -> u64 {
+        self.newest_ticket.load(Ordering::SeqCst)
+    }
+
+    /// The `issued` for a ticket this room hands out now: the wall clock, or
+    /// one second past the newest ticket the room has had if that is not
+    /// later, so two tickets issued in the same second still rank. Call under
+    /// the `epochs` guard (`_epochs` is the proof), so tickets for one room
+    /// are ordered as the states they describe.
+    fn next_ticket_issued(&self, _epochs: &Epochs, now: u64) -> u64 {
+        let issued = now.max(self.newest_ticket().saturating_add(1));
+        self.newest_ticket.store(issued, Ordering::SeqCst);
+        issued
+    }
+
+    /// Whether a ticket this room has had could still be presented at `now`
+    /// on some process: one issued at most `TICKET_LIFETIME_SECS` ago, with
+    /// a minute for a next process whose clock is behind this one's. Only
+    /// then can someone the room has since removed hold one, and only then
+    /// does a commit hand the members who stayed a newer one (audit T1).
+    fn ticket_outstanding(&self, now: u64) -> bool {
+        let newest = self.newest_ticket();
+        newest != 0 && now < newest.saturating_add(crate::runar::ticket::TICKET_LIFETIME_SECS + 60)
     }
 
     /// Whether a newer ticket has replaced this room (audit S6).
@@ -1147,11 +1182,15 @@ impl Room {
     /// the members holding a ticket that brings the room back with the old
     /// way in, refusing the new key they hold. Lock order: this takes
     /// `epochs` alone, as the first lock of a step or a commit.
-    pub fn ticket_access(&self) -> (AccessView, Option<zeroize::Zeroizing<[u8; 32]>>) {
+    ///
+    /// Also returns the `issued` the ticket carries: `now`, or later if the
+    /// room has had a ticket this second (`next_ticket_issued`).
+    pub fn ticket_access(&self, now: u64) -> (AccessView, Option<zeroize::Zeroizing<[u8; 32]>>, u64) {
         let mut epochs = self.epochs.lock().unwrap();
         epochs.handed_over = true;
         let verifier = epochs.access.verifier.as_ref().map(|v| zeroize::Zeroizing::new(*v.expose_secret()));
-        (epochs.view(), verifier)
+        let issued = self.next_ticket_issued(&epochs, now);
+        (epochs.view(), verifier, issued)
     }
 
     /// Note that one vote signature is about to be verified for this room.
@@ -1598,6 +1637,19 @@ impl Room {
     /// key-agreement key are queued `kx_less_error` and closed with 4005, and
     /// every other peer, the sender included, gets the commit with the sender
     /// envelope. Returns the new epoch.
+    ///
+    /// With a restart key, in a room that has had a ticket that could still
+    /// be presented (`ticket_outstanding`), every peer that gets the commit
+    /// is then handed a ticket for the room's new state, issued now and
+    /// newer than any before it (audit T1). Whoever the commit removed may
+    /// hold an older ticket, from the restart that brought the room back,
+    /// and after a crash nothing newer would exist: their ticket would bring
+    /// the room back under the way in they were removed from, and members
+    /// who missed the removal would join it and send it their copy. Issued
+    /// here, under the same guard as the commit, so it holds exactly the way
+    /// in the commit set. It does not stop the room moving, as a handover's
+    /// does: a later commit hands out a newer one.
+    #[allow(clippy::too_many_arguments)]
     pub fn commit_eviction(
         &self,
         r: &ReRoot,
@@ -1606,6 +1658,7 @@ impl Room {
         sender: [u8; 16],
         evicted_error: &Bytes,
         kx_less_error: &Bytes,
+        restart_key: Option<&crate::runar::ticket::RestartKey>,
     ) -> Result<u32, Refusal> {
         let mut epochs = self.epochs.lock().unwrap();
         let mut peers = self.peers.lock().unwrap();
@@ -1625,6 +1678,15 @@ impl Room {
             salt: r.salt,
             config_blob: r.config_blob.clone(),
             generation,
+        };
+        let wall = unix_now();
+        let ticket = match restart_key {
+            Some(key) if self.ticket_outstanding(wall) => {
+                let issued = self.next_ticket_issued(&epochs, wall);
+                crate::runar::ticket::issue_with(key, self, &epochs.view(), &r.verifier, issued)
+                    .map(|t| crate::bifrost::restart_ticket(self.id, &t))
+            }
+            _ => None,
         };
         let outbound = envelop(frame, sender);
         let mut backlogged = Vec::new();
@@ -1651,6 +1713,12 @@ impl Room {
                 continue;
             }
             if p.tx.try_send(outbound.clone()).is_err() {
+                backlogged.push(p.peer_id);
+                continue;
+            }
+            // A must-have like the commit itself: a peer that cannot take it
+            // is dropped, and rejoins with the new way in it now holds.
+            if ticket.as_ref().is_some_and(|t| p.tx.try_send(t.clone()).is_err()) {
                 backlogged.push(p.peer_id);
             }
         }
@@ -2139,10 +2207,14 @@ pub const TOMBSTONE_BYTES: u64 = 160;
 /// could still be presented.
 struct Tombstone {
     at: std::time::Instant,
-    /// The ended room's `restored_from`. A ticket issued after it describes a
-    /// later state than the one that was ended here, and replaces it like it
-    /// would replace the live room (audit S6).
-    restored_from: u64,
+    /// The ended room's `newest_ticket`: the newest `issued` any ticket for
+    /// it carried, or 0 for a room made here that had none, which refuses
+    /// every ticket. A ticket issued after it describes a later state than
+    /// the one that was ended here, and brings the room back like it would
+    /// replace the live room (audit S6). One issued at or before it is
+    /// refused, the tickets this process handed out after a commit included
+    /// (audit T1).
+    newest: u64,
 }
 
 pub struct RoomRegistry {
@@ -2413,21 +2485,24 @@ impl RoomRegistry {
         if issued == 0 {
             return Err(RestoreError::Retired);
         }
+        // Against the newest ticket the live room has had, not only the one
+        // it came back from: after a commit the room hands its members a
+        // newer one (audit T1), and a member presenting it on a reconnect
+        // must find the room as it is, not replace it with an empty copy.
         let supersedes = |live: &Room| {
-            let from = live.restored_from();
             let same_class = match (&live.class, name) {
                 (RoomClass::Named(n), Some(m)) => n == m,
                 (RoomClass::Unlisted, None) => true,
                 _ => false,
             };
-            from != 0 && issued > from && same_class
+            live.restored_from() != 0 && issued > live.newest_ticket() && same_class
         };
         match self.get(&id) {
             Some(live) if !supersedes(&live) => return Ok(RestoreOutcome::AlreadyLive),
             Some(_) => {}
             None => {
                 if let Some(t) = self.retired.get(&id) {
-                    if t.restored_from == 0 || issued <= t.restored_from {
+                    if t.newest == 0 || issued <= t.newest {
                         return Err(RestoreError::Retired);
                     }
                 }
@@ -2467,6 +2542,7 @@ impl RoomRegistry {
             .store(ttl_extension_secs.min(MAX_TTL_EXTENSION_SECS), Ordering::SeqCst);
         room.restore_epochs(epoch, root_epoch);
         room.restored_from.store(issued, Ordering::SeqCst);
+        room.newest_ticket.store(issued, Ordering::SeqCst);
         match self.rooms.entry(id) {
             dashmap::mapref::entry::Entry::Vacant(slot) => {
                 // Checked again under the entry. The check above ran with no
@@ -2475,7 +2551,7 @@ impl RoomRegistry {
                 // `remove_exact` writes the tombstone under this same entry,
                 // so it is either here now or the room is still live. Lock
                 // order: `rooms`, then `retired`, as in `remove_exact`.
-                if self.retired.get(&id).is_some_and(|t| t.restored_from == 0 || issued <= t.restored_from) {
+                if self.retired.get(&id).is_some_and(|t| t.newest == 0 || issued <= t.newest) {
                     return Err(RestoreError::Retired);
                 }
                 if let Some(n) = name {
@@ -2509,7 +2585,7 @@ impl RoomRegistry {
         }
         // Restored over a tombstone from an older state: the tombstone no
         // longer describes anything.
-        self.retired.remove_if(&id, |_, t| t.restored_from < issued);
+        self.retired.remove_if(&id, |_, t| t.newest < issued);
         Ok(RestoreOutcome::Restored(room))
     }
 
@@ -2610,7 +2686,7 @@ impl RoomRegistry {
         // `sweep_candidates` takes them in turn).
         let removed = match self.rooms.entry(*id) {
             dashmap::mapref::entry::Entry::Occupied(e) if std::sync::Arc::ptr_eq(e.get(), room) => {
-                self.retired.insert(*id, Tombstone { at, restored_from: room.restored_from() });
+                self.retired.insert(*id, Tombstone { at, newest: room.newest_ticket() });
                 // Only while the name still leads to this room. Removing it
                 // whatever it led to unmapped a live room that held the name
                 // after a race of two creates, and freed its name for anyone
@@ -3687,6 +3763,7 @@ mod evict_tests {
             sender,
             &Bytes::from_static(ERR_EVICTED),
             &Bytes::from_static(ERR_KX_LESS),
+            None,
         )
     }
 
@@ -4074,7 +4151,7 @@ mod evict_tests {
         assert_eq!(commit(&r, &rr, &frame, a.id), Err(Refusal::NoOpenRequest), "only the target asked");
         r.note_evict_request(a.id);
         let later = Instant::now() + EVICT_REQUEST_WINDOW + Duration::from_secs(1);
-        assert_eq!(r.commit_eviction(&rr, later, &frame, a.id, &none, &none), Err(Refusal::NoOpenRequest), "too old");
+        assert_eq!(r.commit_eviction(&rr, later, &frame, a.id, &none, &none, None), Err(Refusal::NoOpenRequest), "too old");
         assert_eq!((r.epoch(), r.root_epoch()), (0, 0));
         assert_eq!(t.flag.get(), None);
         assert_eq!(commit(&r, &rr, &frame, a.id), Ok(1));
@@ -4208,7 +4285,7 @@ mod evict_tests {
         }
         let frame = Bytes::from(vec![0u8; 40]);
         let rr = reroot(0, target(t.id, 3), &[(&a, 1), (&b, 2)]);
-        assert_eq!(r.commit_eviction(&rr, start + Duration::from_secs(1), &frame, a.id, &frame, &frame), Ok(1));
+        assert_eq!(r.commit_eviction(&rr, start + Duration::from_secs(1), &frame, a.id, &frame, &frame, None), Ok(1));
     }
 
     #[test]
@@ -4357,7 +4434,7 @@ mod evict_tests {
         let frame = Bytes::from(vec![0xC0u8; 40]);
         let rr = ReRoot { root: 0, ..reroot(1, target(t.id, 3), &[(&a, 1), (&b, 2)]) };
         let (evicted, kx_less) = (Bytes::from_static(ERR_EVICTED), Bytes::from_static(ERR_KX_LESS));
-        assert_eq!(r.commit_eviction(&rr, now, &frame, a.id, &evicted, &kx_less), Ok(2));
+        assert_eq!(r.commit_eviction(&rr, now, &frame, a.id, &evicted, &kx_less, None), Ok(2));
         assert_eq!((r.epoch(), r.root_epoch()), (2, 2));
         assert_eq!(t.flag.get(), Some(WireCode::Evicted));
         assert_eq!(a.rx.recv().await.unwrap()[0], 0x57);
@@ -4422,7 +4499,7 @@ mod evict_tests {
         let a = member(&r, 1, true);
         let b = member(&r, 2, true);
         r.note_evict_request(a.id);
-        let (view, _) = r.ticket_access();
+        let (view, _, _) = r.ticket_access(unix_now());
         assert_eq!((view.epoch, view.root_epoch), (0, 0));
         let step = Bytes::from(vec![0u8; 40]);
         assert_eq!(r.step_epoch(1, Instant::now(), Duration::ZERO, &step, b.id, &Bytes::from_static(ERR_KX_LESS)), Offer::Refused);
@@ -4498,7 +4575,7 @@ mod evict_tests {
         let rr = reroot(0, None, &[(&a, 1), (&b, 2)]);
         let none = Bytes::new();
         assert_eq!(step_at(&r, 1, t0 + secs(1), b.id), Offer::Refused, "the room is held");
-        assert_eq!(r.commit_eviction(&rr, t0 + secs(1), &frame, a.id, &none, &none), Ok(1));
+        assert_eq!(r.commit_eviction(&rr, t0 + secs(1), &frame, a.id, &none, &none, None), Ok(1));
         assert_eq!(step_at(&r, 2, t0 + secs(2), b.id), Offer::Advanced);
         assert_eq!((r.epoch(), r.root_epoch()), (2, 1));
     }
@@ -4583,7 +4660,7 @@ mod evict_tests {
         let frame = Bytes::from(vec![0xC0u8; 40]);
         let rr = ReRoot { root: 0, ..reroot(1, None, &[(&a, 1), (&b, 2)]) };
         let none = Bytes::new();
-        assert_eq!(r.commit_eviction(&rr, t0 + secs(302), &frame, a.id, &none, &none), Ok(2));
+        assert_eq!(r.commit_eviction(&rr, t0 + secs(302), &frame, a.id, &none, &none, None), Ok(2));
     }
 
     #[test]
@@ -4646,9 +4723,9 @@ mod evict_tests {
         let frame = Bytes::from(vec![0xC0u8; 40]);
         let rr = reroot(0, None, &[(&a, 1), (&b, 2)]);
         let none = Bytes::new();
-        assert_eq!(r.commit_eviction(&rr, t0 + secs(151), &frame, a.id, &none, &none), Err(Refusal::NoOpenRequest));
+        assert_eq!(r.commit_eviction(&rr, t0 + secs(151), &frame, a.id, &none, &none, None), Err(Refusal::NoOpenRequest));
         assert_eq!((r.epoch(), r.root_epoch()), (0, 0));
-        assert_eq!(r.commit_eviction(&rr, t0 + secs(149), &frame, a.id, &none, &none), Ok(1));
+        assert_eq!(r.commit_eviction(&rr, t0 + secs(149), &frame, a.id, &none, &none, None), Ok(1));
     }
 
     /// Review M8: 4014 reads back as Evicted, any other code as a protocol

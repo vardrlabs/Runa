@@ -24,7 +24,7 @@ use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 
-use crate::runar::room::{Room, RoomClass, TtlKind};
+use crate::runar::room::{AccessView, Room, RoomClass, TtlKind};
 
 const DOMAIN: &[u8] = b"runa/v1/restart-ticket\0";
 
@@ -115,9 +115,20 @@ pub fn ttl_kind_name(kind: TtlKind) -> &'static str {
 
 /// A ticket for `room` as it stands. None for a room with no verifier, which
 /// nothing the server creates today lacks, and which could not be rejoined.
+///
+/// For the handover as the process stops: reading the room's way in for it
+/// stops the room moving (`Room::ticket_access`). `issued` is `now`, or one
+/// second past the room's newest ticket if that is not earlier.
 pub fn issue(key: &RestartKey, room: &Room, now: u64) -> Option<String> {
-    let (view, verifier) = room.ticket_access();
-    let verifier = verifier.as_ref()?;
+    let (view, verifier, issued) = room.ticket_access(now);
+    issue_with(key, room, &view, verifier.as_ref()?, issued)
+}
+
+/// A ticket for `room` with the way in `view` and `verifier` as read under
+/// the room's `epochs` guard by the caller, issued at `issued`. A commit
+/// uses this for the ticket it hands the members who stayed (audit T1),
+/// which leaves the room free to move.
+pub fn issue_with(key: &RestartKey, room: &Room, view: &AccessView, verifier: &[u8; 32], issued: u64) -> Option<String> {
     let body = Ticket {
         v: 1,
         id: hex::encode(room.id),
@@ -138,8 +149,8 @@ pub fn issue(key: &RestartKey, room: &Room, now: u64) -> Option<String> {
         config_blob: view.config_blob.as_ref().map(|b| B64.encode(b)),
         epoch: view.epoch,
         root_epoch: view.root_epoch,
-        issued: now,
-        expires: now.saturating_add(TICKET_LIFETIME_SECS),
+        issued,
+        expires: issued.saturating_add(TICKET_LIFETIME_SECS),
     };
     let json = serde_json::to_vec(&body).ok()?;
     let tag = mac(key, &json).finalize().into_bytes();
@@ -283,7 +294,7 @@ mod tests {
             config_blob: Some(bytes::Bytes::from_static(b"sealed-again")),
         };
         let none = bytes::Bytes::new();
-        r.commit_eviction(&rr, std::time::Instant::now(), &bytes::Bytes::from(vec![0u8; 40]), a, &none, &none)
+        r.commit_eviction(&rr, std::time::Instant::now(), &bytes::Bytes::from(vec![0u8; 40]), a, &none, &none, None)
             .unwrap();
         let body = open(&KEY, &issue(&KEY, &r, 2_000).unwrap(), 2_010).unwrap();
         assert_eq!(B64.decode(&body.verifier).unwrap(), verifier.to_vec());
