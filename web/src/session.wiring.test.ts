@@ -57,7 +57,11 @@ vi.mock("./transport/socket", async (importOriginal) => {
     sendAwareness = async () => {};
     hasQueued = false;
     setSteady = (min: number | null) => void this.calls.push(`setSteady ${min}`);
-    sendQueuedOne = async () => void this.calls.push("sendQueuedOne");
+    /// Stands for a socket whose frame always goes out at the tick.
+    sendQueuedOne = async () => {
+      this.calls.push("sendQueuedOne");
+      return true;
+    };
     sendShredFrame = async () => {};
     sendEvictFrame = async (ft: number) => {
       this.evictSent.push(ft);

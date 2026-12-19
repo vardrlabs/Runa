@@ -50,6 +50,13 @@ export function mergeWrapped(items: Uint8Array[], minBytes = 0): Uint8Array[] {
 export class RunaDoc {
   readonly ydoc = new Y.Doc();
   readonly text: Y.Text;
+  /// What the count trigger for a snapshot counts since the last one: local
+  /// edits, and while Steady holds edits, the entries the room stored
+  /// instead. Counting keystrokes under Steady made the elected member's
+  /// snapshot come early after a couple of thousand of them, which told an
+  /// observer how many keystrokes it had made, the count Steady hides. Entries
+  /// stored are frames the observer already sees, one per tick that carried
+  /// an edit, or one per part of a large update.
   updateCount = 0;
   baseIndex = 0;
   /// Entries this client has added to the room log since its last snapshot,
@@ -92,7 +99,7 @@ export class RunaDoc {
     if (this.destroyed) return;
     this.buffer.push(update);
     this.bufferedBytes += update.length;
-    this.updateCount += 1;
+    if (!this.held) this.updateCount += 1;
     // Held edits leave only when the Steady tick calls flush(), however large
     // they grow: a size-triggered flush would put a frame between ticks.
     if (this.held) return;
@@ -111,6 +118,11 @@ export class RunaDoc {
   /// Hold edits for Steady mode. Anything already buffered stays buffered
   /// and goes out at the next tick.
   hold(minBytes: number): void {
+    // Keystrokes counted before Steady give way to the entries the room
+    // stored since the last snapshot, which went out as frames anyone could
+    // count. Otherwise a snapshot soon after turning Steady on would still
+    // tell how many keystrokes came before it.
+    if (!this.held) this.updateCount = this.storedCount;
     this.held = true;
     this.minPad = minBytes;
     if (this.flushTimer) {
@@ -124,6 +136,12 @@ export class RunaDoc {
     this.held = false;
     this.minPad = 0;
     if (this.buffer.length) void this.flush();
+  }
+
+  /// The room stored `count` more entries from this client.
+  noteStored(count: number): void {
+    this.storedCount += count;
+    if (this.held) this.updateCount += count;
   }
 
   /// Whether an edit is waiting to be handed to the transport.

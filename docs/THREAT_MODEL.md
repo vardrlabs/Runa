@@ -431,7 +431,7 @@ serves bad JavaScript.
 | That a room exists and when | Routing | Unlisted room IDs are 128-bit and unguessable; identical responses for "wrong password" and "no such room". Named rooms give this up by construction. |
 | Number of connected peers | Relay fan-out | Not hideable in a client-server relay |
 | Approximate document size | Ciphertext length | Padding to 256-byte buckets |
-| Edit cadence and typing rhythm | Frame timing, the frame type in the clear header, and frame size | Edits are coalesced on an 80 ms timer. The optional Steady mode sends exactly one frame of typing activity (an edit or a cursor) every 400 ms while it is on: every edit not yet sent, merged into one update, otherwise the latest cursor position, otherwise cover, each padded to at least 512 bytes of plaintext so all three are the same length on the wire. Edits queued while the connection was down or while the tab waited for a key handover go out merged into the next tick's update. A tab waiting for a key handover sends nothing at all, so the stream stops for the length of the wait, and that gap shows. Frames that are not typing still go out when they happen: liveness pings, snapshots, sync requests, and shred, removal and key frames. That hides keystroke timing within a tick, how many keystrokes a small edit took, and when the cursor moves, from a network observer watching what the browser sends. Browsers slow timers in a tab that is not in front, so the tick rate drops when someone switches away, and that shows. It does not hide which ticks carried an edit. The server must read the frame type to store edits and not presence, so it learns when someone wrote, to the nearest 400 ms, and a network observer who also sees the replies can tell the same from the server's acknowledgement of each stored edit and from the 8-byte log index on the copy relayed to the others. Any update larger than about 508 bytes, such as a big paste or a backlog merged after a reconnect or a key handover, goes out larger, padded to 256-byte buckets, so its size shows. Session length shows either way. When someone leaves the room, typing not yet sent is dropped: up to 400 ms held for the next tick, plus anything still queued because the connection was down or a key had not arrived. Steady costs about 1.4 KB a second of upload |
+| Edit cadence and typing rhythm | Frame timing, the frame type in the clear header, and frame size | Edits are coalesced on an 80 ms timer. The optional Steady mode sends exactly one frame of typing activity (an edit or a cursor) every 400 ms while it is on: every edit not yet sent, merged into one update, otherwise the latest cursor position, otherwise cover, each padded to at least 512 bytes of plaintext so all three are the same length on the wire. Edits queued while the connection was down or while the tab waited for a key handover go out merged into the next tick's update. A tab waiting for a key handover sends nothing at all, so the stream stops for the length of the wait, and that gap shows. Frames that are not typing still go out when they happen: liveness pings, snapshots, sync requests, and shred, removal and key frames. With Steady on, the elected member's snapshot comes due after ten minutes, or once the entries this tab added to the room log pass a count, and an observer sees each of those entries go out; it is never triggered by how many keystrokes they took. That hides keystroke timing within a tick, how many keystrokes a small edit took, and when the cursor moves, from a network observer watching what the browser sends. Browsers slow timers in a tab that is not in front, so the tick rate drops when someone switches away, and that shows. It does not hide which ticks carried an edit. The server must read the frame type to store edits and not presence, so it learns when someone wrote, to the nearest 400 ms, and a network observer who also sees the replies can tell the same from the server's acknowledgement of each stored edit and from the 8-byte log index on the copy relayed to the others. Any update larger than about 508 bytes, such as a big paste or a backlog merged after a reconnect or a key handover, goes out larger, padded to 256-byte buckets, so its size shows. One too large for a single frame (over about 1 MiB with the server's default limits) goes out in parts, at most one part a tick; a tick where the send rate limit holds the next part back carries the cursor or cover instead, so no part leaves between ticks and no tick goes empty. Session length shows either way. When someone leaves the room, typing not yet sent is dropped: up to 400 ms held for the next tick, plus anything still queued because the connection was down or a key had not arrived. Steady costs about 1.4 KB a second of upload |
 | Session duration | Connection lifetime | None |
 | Room TTL | The server enforces it, so it must know it | None. It is a scheduling parameter, not a secret |
 | A named room's name | It is the routing address | None, by construction. This is the entire trade; it is why named rooms are a separate class with a separate promise |
@@ -539,6 +539,75 @@ Someone who later reads a participant's history or sync account can open any
 room whose clicked link was recorded there and is still alive. The README's
 "If your safety depends on it" says to paste links into Join, and to make
 rooms for people at risk with Highest security.
+
+A shared room's passphrase is what stands between someone holding the room's
+salt and verifier (A2, A6) and its keys, since they can guess offline at
+whatever rate they can afford. The page holds a new passphrase to an estimate
+of 50 bits, when a room is made and when a removal or a passphrase change
+chooses a new one, and every member's tab checks a new passphrase it receives
+in a removal commit against the same estimate (`web/src/crypto/passphrase.ts`).
+The estimate is a heuristic, not a measurement, and it errs low. It reads
+full-width and other compatibility forms as the ordinary characters (Unicode
+NFKC), for the estimate only, and keeps the lower of that score and the score
+of the passphrase as typed, since NFKC also expands some single characters
+into many; the key is derived from the passphrase exactly as typed. It splits the passphrase into words at spaces and hyphens. A word
+from the 2048-word list Generate draws from is worth 11 bits, so five
+different ones, which is what Generate makes, score 55 and always pass. A word
+repeated counts once. A word of letters in one case, or with only its first
+letter a capital, is taken to be a dictionary word: nothing under three
+letters, 8 bits at three letters, 10 from four to twelve. Longer than that, it
+is taken to be words typed without spaces: Generate's words where it is made
+of them, and otherwise 1.5 bits a letter, about what English text carries.
+Anything else is described as the cheapest run of pieces it can find, each
+priced by what it is: a random character from the classes the passphrase
+uses, a known word (the Generate list, a short list of about 115 common
+password words, number words) with its capitals and l33t spellings
+(P@ssw0rd), a run up or down the alphabet or the digits (abc, 321), a walk
+along a QWERTY keyboard (qwerty, 1qaz2wsx), two such walks woven together
+(q1w2e3r4), digits and years, or a piece repeated end to end. A word that only
+extends an earlier one (abc abcd abcde) is worth what its new characters add,
+and a word that is the start of an earlier one is worth almost nothing. The
+passphrase is then scored a second time with its words pulled apart: marks
+and underscores become spaces, words written together in capitals (TheCatSat)
+are split, and so are words of three letters or more from the digits next to
+them (Butterfly2024). That second score adds 5 bits for the way of joining,
+about one choice in thirty-two, plus a symbol's worth for every other mark,
+and the lower of the two scores counts. It is used only when the pieces look
+like a phrase: every piece a word or digits, with at least one word of three
+letters or more, apart from one stray piece, which is priced as random
+characters and may be a single character beside one word or up to three
+beside two. Here a word is a common word of one or two letters, or three
+letters or more in one case or with a capital first, with a vowel (a, e, i,
+o, u or y) and, beyond eight letters, one vowel in five. Without a dictionary
+that test cannot tell random letters from words, so a random password of
+capitals, small letters, digits and symbols almost always keeps its first
+score, but one of small letters and digits alone often comes apart into
+"words" and digits and scores lower: measured over 4,000 each, 89.8% of
+16-character and 95.7% of 20-character ones pass, against 99.8% and 100% for
+the same lengths with capitals added.
+
+What it still cannot see:
+
+- It has no full dictionary. A well-known phrase of ordinary words ("the
+  quick brown fox jumps over the lazy dog") is scored as if each word had been
+  chosen freely, and a phrase typed without spaces passes from about 34
+  letters whatever its words.
+- A phrase whose pieces do not all look like words is scored as random
+  characters: more than one stray piece, a stray piece longer than three
+  characters, a name in mixed case (McDonald, iPhone), an abbreviation beside
+  only one word (Chelsea_FC_2024), or digits between every word
+  (the1cat2sat3on4the5mat).
+- A l33t spelling of a word on neither list (L1v3rp00l) is scored as random
+  characters, and so are letters from another script that only look like
+  Latin ones (a Cyrillic a in Pаssw0rd), which NFKC does not fold.
+- Digits that are well known (3141592653) are scored as random digits.
+
+In the other direction, a random string of letters in one case needs at least
+34 letters to pass, because up to twelve it is taken for one word and beyond
+that for words typed together. It judges at most 64 words, 256 characters of
+one word and 4,096 of the whole. A passphrase it passes can still be weaker
+than it scores, and Generate is the way to get one that is as strong as it
+scores.
 
 Delivery acknowledgements come from the server and are not authenticated. A
 client stops resending an edit once the server says it stored it, so a hostile

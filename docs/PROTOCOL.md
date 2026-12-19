@@ -805,7 +805,9 @@ the policy needed (the roster the request froze, without every entry holding
 the target's signing key), each with a valid signature; its own wrap opens; the
 way in is of the room's kind, a link for a room entered by link and a
 passphrase for a shared name; a passphrase clears the create form's strength
-check, can be typed back exactly as shown (composed form, single U+0020 spaces
+check (a heuristic estimate of at least 50 bits, `estimatePassphrase`, whose
+patterns the threat model lists; proposer and members run the same function),
+can be typed back exactly as shown (composed form, single U+0020 spaces
 and none at either end, no control, format, private-use, unassigned or
 separator characters, no unpaired surrogates), and runs through Argon2id, with the way in's salt, to the very secret the
 way in carries, since everything else below derives from that secret alone and
