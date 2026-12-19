@@ -254,16 +254,28 @@ section, so this file is not documentation of the release, it is part of it.
   since 23 November, and that check has to be green to mean anything. The
   bump brings `form_urlencoded` 1.2.3 with it, which the server does use to
   read query strings.
-- **The passphrase strength check gave credit for repetition.** A shared
-  room's passphrase has to reach 50 bits by the check's estimate. It counted
-  every word of letters as 11 bits, so one short word typed five times passed,
-  and a phrase with any other character was scored as if each character were
-  new, so a repeated pattern passed too. Now a word counts once however often
-  it appears and only from three letters up, a pattern repeated end to end
-  counts once, and a character that appears again adds almost nothing.
-  Generate draws five different words, so what it makes always passes. The
-  check runs when a room is made and when a new passphrase is chosen for it,
-  so a passphrase a room already uses keeps working.
+- **The passphrase strength check gave credit for repetition and for
+  obvious patterns.** A shared room's passphrase has to reach 50 bits by the
+  check's estimate. From 0.2.0-rc.2 through 0.5.5 it counted every word of
+  letters as 11 bits, as if each had been drawn from the 2048-word list
+  Generate uses, so one short word typed five times passed, and so did
+  "aaa aaaa aaaaa aaaaaa aaaaaaa", "qwe rty uio asd fgh" and "one two three
+  four five". A phrase with any other character was scored as if every
+  character were new and random, so a repeated pattern passed, and so did
+  "P@ssw0rd!", "Summer2024!" and "1qaz2wsx3edc". Now only a word from
+  Generate's list is worth 11 bits, and a word counts once however often it
+  appears. Any other word of letters counts as a dictionary word someone
+  chose, 8 bits at three letters and 10 at four or more. The check also knows
+  a set of patterns and gives each of them little: a piece repeated end to
+  end, runs of one letter, runs like "abc" or "321", walks along the keyboard,
+  a word that only extends another one in the phrase, number words, years, and
+  a short list of common password words with capitals, l33t spellings and
+  digits or symbols around them. It's still an estimate without a full
+  dictionary, and the threat model lists what it can't see. Generate draws
+  five different words from its list, so what it makes always scores 55 and
+  passes. The check runs when a room is made, and in this release also when a
+  new passphrase is chosen for a room and when each member checks that new
+  passphrase, so a passphrase a room already uses keeps working.
 - **serde_json 1.0.157 and ed25519-dalek 3, clear of four advisories
   published in December 2026.** RUSTSEC-2026-0650 lets a crafted document
   overflow the stack when it is parsed into a `serde_json::Value`. The server

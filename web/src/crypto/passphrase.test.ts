@@ -26,7 +26,7 @@ describe("passphrase strength floor (spec §3.9.2)", () => {
   });
 
   it("three diceware words still clear the floor (33+ bits? no: 33 bits refuses)", () => {
-    const three = estimatePassphrase("harbor thistle quartz");
+    const three = estimatePassphrase("cupcake gout ozone");
     expect(three.dicewareWords).toBe(3);
     expect(three.ok).toBe(false);
   });
@@ -45,11 +45,12 @@ describe("what the estimate credits", () => {
       expect(estimatePassphrase(p).ok, p).toBe(false);
     }
     expect(estimatePassphrase("Xk9#mP2$qL").ok).toBe(true);
-    expect(estimatePassphrase("hello world 2024!").ok).toBe(true);
   });
 
-  it("reports only the words it counted", () => {
-    expect(estimatePassphrase("go to the big red barn now").dicewareWords).toBe(5);
+  it("reports words from the Generate list, counted once, and only when every word is one", () => {
+    expect(estimatePassphrase("bulk cloak cupcake bulk disengage emptier").dicewareWords).toBe(5);
+    expect(estimatePassphrase("bulk cloak cupcake disengage meadow").dicewareWords).toBe(0);
+    expect(estimatePassphrase("go to the big red barn now").dicewareWords).toBe(0);
   });
 
   it("credits a repeated pattern once", () => {
@@ -59,11 +60,88 @@ describe("what the estimate credits", () => {
   });
 
   it("still accepts what Generate makes, every time", () => {
-    for (let i = 0; i < 2000; i++) {
+    for (let i = 0; i < 20000; i++) {
       const p = generateDicewarePassphrase(5);
       expect(new Set(p.split(" ")).size).toBe(5);
       expect(estimatePassphrase(p).ok).toBe(true);
     }
+  });
+});
+
+describe("patterns the estimate knows (second look at the strength check)", () => {
+  // Every one of these scored 55 bits or more and passed, at room creation
+  // and at a member's check of a new passphrase in a removal commit.
+  const reported = [
+    "aaa aaaa aaaaa aaaaaa aaaaaaa",
+    "aaa-aaaa-aaaaa-aaaaaa-aaaaaaa",
+    "abc abcd abcde abcdef abcdefg",
+    "qwe qwer qwert qwerty qwertyu",
+    "qwe rty uio asd fgh",
+    "aaa bbb ccc ddd eee",
+    "one two three four five",
+    "P@ssw0rd!",
+    "Summer2024!",
+    "Tr0ub4dor&3",
+    "Qwerty123!",
+    "1qaz2wsx3edc",
+    "December2026",
+  ];
+
+  it("refuses every patterned or common passphrase the review found passing", () => {
+    for (const p of reported) expect(estimatePassphrase(p).ok, p).toBe(false);
+  });
+
+  it("refuses the same patterns in other shapes", () => {
+    for (const p of [
+      "abc def ghi jkl mno pqr",
+      "zyx wvu tsr qpo nml",
+      "123 1234 12345 123456 1234567",
+      "zxcvbnm asdfghjkl qwertyuiop",
+      "!QAZ@WSX#EDC$RFV",
+      "1qaz 2wsx 3edc 4rfv 5tgb",
+      "one two three four five six seven",
+      "twenty thirty forty fifty sixty seventy",
+      "P@55w0rd2024!",
+      "Dragon1987$",
+      "iloveyou iloveyou2024",
+      "Monday Tuesday Wednesday Thursday",
+      "summer winter autumn spring",
+      "hello world 2024!",
+      "lantern lanterns lanternss lanternsss",
+      "abcabcabcabcabcabc!",
+      "xyzzy xyzzyx xyzzyxy xyzzyxyz",
+    ]) {
+      expect(estimatePassphrase(p).ok, p).toBe(false);
+    }
+  });
+
+  it("still accepts random passwords and long phrases of real words", () => {
+    for (const p of [
+      "Xk9#mP2$qL",
+      "kT9vQ2mXpL7wR4nB8sYz",
+      "j8#Lq2!vRt6^Zp0w",
+      "violet harbour copper lantern meadow quartz",
+      "correct-horse-battery-staple-42!",
+      "bulk cloak cupcake disengage emptier",
+      "Bulk-Cloak-Cupcake-Disengage-Emptier",
+    ]) {
+      expect(estimatePassphrase(p).ok, p).toBe(true);
+    }
+  });
+
+  it("keeps a whole Generate passphrase at 55 bits however its words happen to look", () => {
+    for (let i = 0; i < 2000; i++) {
+      expect(estimatePassphrase(generateDicewarePassphrase(5)).bits).toBe(55);
+    }
+  });
+
+  it("answers quickly for very long input", () => {
+    const t0 = performance.now();
+    estimatePassphrase("a".repeat(5000) + "b");
+    estimatePassphrase("Xk9#mP2$qL".repeat(500));
+    estimatePassphrase(Array.from({ length: 400 }, (_, i) => `w${i}x`).join(" "));
+    expect(performance.now() - t0).toBeLessThan(500);
+    expect(estimatePassphrase("a".repeat(5000) + "b").ok).toBe(false);
   });
 });
 

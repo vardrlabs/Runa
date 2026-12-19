@@ -540,6 +540,30 @@ room whose clicked link was recorded there and is still alive. The README's
 "If your safety depends on it" says to paste links into Join, and to make
 rooms for people at risk with Highest security.
 
+A shared room's passphrase is what stands between someone holding the room's
+salt and verifier (A2, A6) and its keys, since they can guess offline at
+whatever rate they can afford. The page holds a new passphrase to an estimate
+of 50 bits, when a room is made and when a removal or a passphrase change
+chooses a new one, and every member's tab checks a new passphrase it receives
+in a removal commit against the same estimate (`web/src/crypto/passphrase.ts`).
+The estimate is a heuristic, not a measurement. A word from the 2048-word list
+Generate draws from is worth 11 bits, so five different ones, which is what
+Generate makes, score 55 and always pass. Any other word of letters is taken
+to be a dictionary word, worth 8 bits at three letters and 10 at four or more.
+Anything else is scored as random characters from the classes the passphrase
+uses. It knows these patterns and gives them little: a word repeated, a piece
+repeated end to end, runs of one letter, runs up or down the alphabet or the
+digits (abc, 321), walks along a QWERTY keyboard, including ones cut into words
+(qwe rty, 1qaz2wsx), a word that only extends another in the same phrase (abc
+abcd abcde), number words (one two three), digits and years, and a short list
+of common password words with capitals, l33t spellings (P@ssw0rd) and digits
+or symbols around them (Summer2024!). It has no full dictionary, so it scores a
+well-known phrase of ordinary words as if each word had been chosen freely, and
+a l33t spelling of a word that is on neither list as random characters. It
+judges at most 256 characters of one word and 4,096 of the whole. A passphrase
+it passes can still be weaker than it scores, and Generate is the way to get
+one that is as strong as it scores.
+
 Delivery acknowledgements come from the server and are not authenticated. A
 client stops resending an edit once the server says it stored it, so a hostile
 server can confirm an edit and then throw it away. That is the same power as
