@@ -1036,7 +1036,7 @@ function JoinableRoom(props: RoomProps) {
             {!stranded && (
             <button
               aria-pressed={steady}
-              title="Constant-rate transmission: closes the typing-cadence channel at a bandwidth cost"
+              title="Sends one padded frame every 400 ms, so your keystroke timing and cursor moves don't show on the network. The server, and anyone watching its replies to you, can still tell which ticks carried an edit, and a large paste still shows its size."
               onClick={() => {
                 const next = !steady;
                 setSteady(next);
