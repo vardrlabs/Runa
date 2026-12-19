@@ -1917,6 +1917,15 @@ impl RoomRegistry {
         room.restored_from.store(issued, Ordering::SeqCst);
         match self.rooms.entry(id) {
             dashmap::mapref::entry::Entry::Vacant(slot) => {
+                // Checked again under the entry. The check above ran with no
+                // guard held, and since then another member's ticket may have
+                // brought the room back and it may have been purged:
+                // `remove_exact` writes the tombstone under this same entry,
+                // so it is either here now or the room is still live. Lock
+                // order: `rooms`, then `retired`, as in `remove_exact`.
+                if self.retired.get(&id).is_some_and(|t| t.restored_from == 0 || issued <= t.restored_from) {
+                    return Err(RestoreError::Retired);
+                }
                 if let Some(n) = name {
                     match self.names.entry(n.to_string()) {
                         // Still leading to this id, with no room under it:
@@ -2043,9 +2052,10 @@ impl RoomRegistry {
         // room that is not ours to end (a newer ticket replaced it, or it is
         // already gone) leaves `retired` and `names` untouched. Lock order:
         // `rooms`, then `retired` or `names`, as in `restore`; nothing takes
-        // either of them and then `rooms` (`restore` reads `retired` with no
-        // `rooms` guard held, `create_named` claims a name with no `rooms`
-        // guard held, and `sweep_candidates` takes them in turn).
+        // either of them and then `rooms` (`restore` first reads `retired`
+        // with no `rooms` guard held and checks it again under its `rooms`
+        // entry, `create_named` claims a name with no `rooms` guard held, and
+        // `sweep_candidates` takes them in turn).
         let removed = match self.rooms.entry(*id) {
             dashmap::mapref::entry::Entry::Occupied(e) if std::sync::Arc::ptr_eq(e.get(), room) => {
                 self.retired.insert(*id, Tombstone { at, restored_from: room.restored_from() });
@@ -3617,6 +3627,47 @@ mod newest_ticket_tests {
             }
         }
         assert_eq!(revived, 0, "a room removed while its own ticket was presented came back {revived} times");
+    }
+
+    /// Two members present the same ticket while the room is not live. The
+    /// first brings it back and it is purged at once; the second, which found
+    /// the id in neither map before any of that, must not then bring it back
+    /// over its tombstone. Afterwards the id is live or tombstoned, never
+    /// both.
+    #[test]
+    fn a_restore_that_checked_before_a_purge_does_not_land_after_it() {
+        let reg = std::sync::Arc::new(RoomRegistry::with_capacity(4096));
+        let mut revived = 0;
+        for i in 0..20_000u32 {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            id[15] = 0xEE;
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let first = {
+                let (reg, barrier) = (reg.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    if let RestoreOutcome::Restored(room) = restore(&reg, id, [1u8; 32], 1_000) {
+                        assert!(reg.remove_exact(&room).is_some());
+                    }
+                })
+            };
+            barrier.wait();
+            let _ = reg.restore(
+                id, None, unix_now(), Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, 0, false, [1u8; 32],
+                65536, 3, 1, test_salt(), None, 1 << 20, 5, 8, 0, 0, 1_000,
+            );
+            first.join().unwrap();
+            if let Some(room) = reg.get(&id) {
+                if reg.retired_contains(&id) {
+                    revived += 1;
+                }
+                // Live by the second ticket alone, which is fine; end it so
+                // the live-room cap never fills.
+                reg.remove_exact(&room);
+            }
+        }
+        assert_eq!(revived, 0, "a purged room came back over its own tombstone {revived} times");
     }
 
     /// A tombstone refuses its ticket for as long as a ticket could still be
