@@ -344,6 +344,43 @@ describe("RunaDoc held for Steady mode (audit C1)", () => {
     doc.destroy();
   });
 
+  it("counts the entries the room stored toward a snapshot while held, never keystrokes", () => {
+    const { transport } = makeTransport();
+    const opts = { transport, snapshotIntervalMs: 60_000, snapshotCountThreshold: 2000 };
+    // The same 2001 characters, typed one at a time and pasted at once.
+    const typed = new RunaDoc(opts);
+    typed.hold(512);
+    for (let i = 0; i < 2001; i++) typed.ydoc.transact(() => typed.text.insert(typed.text.length, "x"), "local");
+    const pasted = new RunaDoc(opts);
+    pasted.hold(512);
+    pasted.ydoc.transact(() => pasted.text.insert(0, "x".repeat(2001)), "local");
+    expect(typed.shouldSnapshot(1n)).toBe(pasted.shouldSnapshot(1n));
+    expect(typed.shouldSnapshot(1n)).toBe(false);
+    // Keystrokes typed while held do not come due once Steady is off.
+    typed.release();
+    expect(typed.shouldSnapshot(1n)).toBe(false);
+    // What the room stored while held does count: one entry per tick that
+    // carried an edit, or per part of a large one, as the wire shows.
+    pasted.noteStored(2000);
+    expect(pasted.shouldSnapshot(1n)).toBe(false);
+    pasted.noteStored(1);
+    expect(pasted.shouldSnapshot(1n)).toBe(true);
+    expect(pasted.storedCount).toBe(2001);
+    typed.destroy();
+    pasted.destroy();
+  });
+
+  it("still counts local edits toward a snapshot with Steady off", () => {
+    const { transport } = makeTransport();
+    const doc = new RunaDoc({ transport, snapshotIntervalMs: 60_000, snapshotCountThreshold: 2000, coalescingMs: 60_000 });
+    for (let i = 0; i < 2001; i++) doc.ydoc.transact(() => doc.text.insert(doc.text.length, "x"), "local");
+    expect(doc.shouldSnapshot(1n)).toBe(true);
+    // Stored entries are not counted twice.
+    doc.noteStored(5);
+    expect(doc.storedCount).toBe(5);
+    doc.destroy();
+  });
+
   it("sends what it held at once on release, and coalesces as before afterwards", async () => {
     const { transport, sent } = makeTransport();
     const doc = new RunaDoc({ transport, coalescingMs: 5 });

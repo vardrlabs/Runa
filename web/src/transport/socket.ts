@@ -1178,13 +1178,17 @@ export class RunaSocket {
     return this.outbox.some((i) => !i.refused && i.sent < (i.parts ? i.parts.length : 1));
   }
 
-  /// Send the next queued document frame, if the connection can take it.
-  /// With Steady on, everything still unsent is merged into one first, so a
-  /// backlog (from a key handover, say) goes out whole at the next tick
-  /// instead of one item per tick behind the edits still being typed.
-  async sendQueuedOne(): Promise<void> {
+  /// Send the next queued document frame, if the connection can take it,
+  /// and say whether one went out. With Steady on, everything still unsent is
+  /// merged into one first, so a backlog (from a key handover, say) goes out
+  /// whole at the next tick instead of one item per tick behind the edits
+  /// still being typed. With Steady on it also never waits for the rate
+  /// limit: a part of a large update that the limit holds back waits for a
+  /// later tick, and this tick carries something else. Waiting here sent the
+  /// part between ticks and left the tick, or the next ones, with no frame.
+  async sendQueuedOne(): Promise<boolean> {
     if (this.steadyMin !== null && !this.pumping) this.compactUnsent();
-    await this.pump(1);
+    return (await this.pump(1, this.steadyMin !== null)) > 0;
   }
 
   /// Merge every queued item that has never gone out on this connection into
@@ -1240,10 +1244,12 @@ export class RunaSocket {
   /// Send queued frames, one at a time and in order, for as long as the
   /// connection is joined. Order matters twice over: acks are matched to
   /// frames by position, and a part must not overtake the parts before it.
-  private async pump(limit = Infinity): Promise<void> {
-    if (this.pumping) return;
+  /// Returns how many frames it sent. With `noWait`, it stops instead of
+  /// waiting for the rate limit.
+  private async pump(limit = Infinity, noWait = false): Promise<number> {
+    if (this.pumping) return 0;
     // Steady mode sends only what its tick asks for.
-    if (this.steadyMin !== null && limit === Infinity) return;
+    if (this.steadyMin !== null && limit === Infinity) return 0;
     this.pumping = true;
     let sentNow = 0;
     try {
@@ -1251,16 +1257,20 @@ export class RunaSocket {
       // drain that was already running.
       while (sentNow < limit && this.canSendDocuments() && !(limit === Infinity && this.steadyMin !== null)) {
         const item = this.outbox.find((i) => !i.refused && i.sent < this.framesFor(i).length);
-        if (!item) return;
+        if (!item) return sentNow;
         const plaintext = this.framesFor(item)[item.sent];
         const gen = this.generation;
-        await this.pace(plaintext.length + DOC_FRAME_OVERHEAD);
+        if (noWait) {
+          if (!this.tryPace(plaintext.length + DOC_FRAME_OVERHEAD)) return sentNow;
+        } else {
+          await this.pace(plaintext.length + DOC_FRAME_OVERHEAD);
+        }
         if (gen !== this.generation || item.refused || !this.outbox.includes(item)) continue;
-        if (!this.canSendDocuments()) return;
+        if (!this.canSendDocuments()) return sentNow;
         const header = this.ownHeader(FT.DOC_UPDATE);
         const envelope = await this.cipher.encrypt(header, plaintext);
         if (gen !== this.generation) continue;
-        if (!this.rawSend(concatBytes(header, envelope))) return;
+        if (!this.rawSend(concatBytes(header, envelope))) return sentNow;
         sentNow += 1;
         item.sent += 1;
         if (this.acksEnabled) {
@@ -1277,6 +1287,7 @@ export class RunaSocket {
       // the rest now rather than at the next update.
       if (limit !== Infinity && this.steadyMin === null && this.hasQueued) void this.pump();
     }
+    return sentNow;
   }
 
   /// Hold to half of the rate the server enforces. The rest is headroom for
@@ -1284,23 +1295,32 @@ export class RunaSocket {
   private async pace(bytes: number): Promise<void> {
     const frameRate = this.limits.framesPerSec / 2;
     const byteRate = this.limits.bytesPerSec / 2;
-    const frameCap = this.limits.framesPerSec;
-    const byteCap = Math.max(bytes, this.limits.bytesPerSec);
     for (;;) {
-      const now = performance.now();
-      const dt = Math.max(0, now - this.bucket.at) / 1000;
-      this.bucket.at = now;
-      this.bucket.frames = Math.min(frameCap, this.bucket.frames + dt * frameRate);
-      this.bucket.bytes = Math.min(byteCap, this.bucket.bytes + dt * byteRate);
-      if (this.bucket.frames >= 1 && this.bucket.bytes >= bytes) {
-        this.bucket.frames -= 1;
-        this.bucket.bytes -= bytes;
-        return;
-      }
+      if (this.tryPace(bytes)) return;
       const waitFrames = this.bucket.frames >= 1 ? 0 : (1 - this.bucket.frames) / frameRate;
       const waitBytes = this.bucket.bytes >= bytes ? 0 : (bytes - this.bucket.bytes) / byteRate;
       await new Promise((r) => setTimeout(r, Math.max(1, Math.ceil(Math.max(waitFrames, waitBytes) * 1000))));
     }
+  }
+
+  /// Take room for one frame of `bytes` from the rate bucket if it has it
+  /// now, without waiting. Says whether it did.
+  private tryPace(bytes: number): boolean {
+    const frameRate = this.limits.framesPerSec / 2;
+    const byteRate = this.limits.bytesPerSec / 2;
+    const frameCap = this.limits.framesPerSec;
+    const byteCap = Math.max(bytes, this.limits.bytesPerSec);
+    const now = performance.now();
+    const dt = Math.max(0, now - this.bucket.at) / 1000;
+    this.bucket.at = now;
+    this.bucket.frames = Math.min(frameCap, this.bucket.frames + dt * frameRate);
+    this.bucket.bytes = Math.min(byteCap, this.bucket.bytes + dt * byteRate);
+    if (this.bucket.frames >= 1 && this.bucket.bytes >= bytes) {
+      this.bucket.frames -= 1;
+      this.bucket.bytes -= bytes;
+      return true;
+    }
+    return false;
   }
 
   private startLiveness(): void {

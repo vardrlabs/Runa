@@ -23,8 +23,11 @@ export const PRESENCE_MAX_WAIT_MS = 2000;
 export interface SteadyLinks {
   /// Whether the document holds an edit not yet handed to the transport.
   editWaiting(): boolean;
-  /// Hand the held edit to the transport (RunaDoc.flush while held).
-  sendEdit(): Promise<void>;
+  /// Hand the held edit to the transport (RunaDoc.flush while held) and send
+  /// the next queued document frame. Resolves to whether a frame went out:
+  /// one can be held back for a later tick, a part of a large update by the
+  /// rate limit, say.
+  sendEdit(): Promise<boolean>;
   sendAwareness(plaintext: Uint8Array): Promise<void>;
 }
 
@@ -68,8 +71,19 @@ export class SteadySlots {
     const overdue = this.presence !== null && Date.now() - this.presenceSince >= PRESENCE_MAX_WAIT_MS;
     let send: Promise<void>;
     if (!overdue && this.links.editWaiting()) {
-      send = this.links.sendEdit();
-    } else if (this.presence) {
+      // A tick whose edit frame is held back still sends one frame, the
+      // cursor or cover, so no tick goes empty.
+      send = this.links.sendEdit().then((sent) => (sent ? undefined : this.sendOther()));
+    } else {
+      send = this.sendOther();
+    }
+    send.catch(() => {});
+  }
+
+  /// The latest cursor if it moved, otherwise cover.
+  private sendOther(): Promise<void> {
+    let send: Promise<void>;
+    if (this.presence) {
       const pt = this.presence;
       this.presence = null;
       let padded: Uint8Array;
@@ -86,6 +100,6 @@ export class SteadySlots {
       // log budget. Receivers fail to parse it as presence and drop it.
       send = this.links.sendAwareness(wrapWithLengthAndPad(new Uint8Array(0), 256, this.minBytes));
     }
-    send.catch(() => {});
+    return send;
   }
 }

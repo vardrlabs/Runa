@@ -695,7 +695,7 @@ export class Session {
   /// stored rather than what was typed: several queued edits can go out as one
   /// merged update, and one large edit as several parts.
   noteUpdatesStored(count: number): void {
-    this.doc.storedCount += count;
+    this.doc.noteStored(count);
   }
 
   /// A join refused as "no such room" while holding a restart ticket is the
@@ -1392,7 +1392,7 @@ export class Session {
       editWaiting: () => this.doc.hasPending || this.socket.hasQueued,
       sendEdit: async () => {
         await this.doc.flush();
-        await this.socket.sendQueuedOne();
+        return this.socket.sendQueuedOne();
       },
       sendAwareness: (pt) => this.socket.sendAwareness(pt),
     });

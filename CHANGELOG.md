@@ -167,10 +167,17 @@ section, so this file is not documentation of the release, it is part of it.
   type to know what to store, so it learns when someone wrote, to the nearest
   400 ms, and someone watching the connection both ways can tell the same from
   the server's acknowledgements. Any update larger than about 508 bytes, a big
-  paste or a merged backlog, still goes out larger, so its size shows. If you
-  leave the room, typing that hasn't gone out yet is dropped: up to 400 ms
-  waiting for its tick, plus anything still queued because the connection was
-  down or a key hadn't arrived. Tabs on 0.5.4 and earlier read the padded
+  paste or a merged backlog, still goes out larger, so its size shows. One
+  over about 1 MiB goes out in parts, one part at a tick, and a tick where the
+  send rate limit holds the next part back carries the cursor or cover. Before
+  I fixed that, a part could wait out the limit and leave between ticks, with
+  the ticks it waited through sending nothing. The member who takes the
+  room's snapshots also used to take one early after about 2,000 keystrokes,
+  and the timing of that snapshot gave the count away. With Steady on it now
+  counts the edits the room stored, which anyone watching sees go out anyway.
+  If you leave the room, typing that hasn't gone out yet is dropped: up to 400
+  ms waiting for its tick, plus anything still queued because the connection
+  was down or a key hadn't arrived. Tabs on 0.5.4 and earlier read the padded
   frames as usual. The threat model and the button's tooltip now say exactly
   this.
 - **A few tens of kilobytes of markdown could freeze everyone's tab.** Some

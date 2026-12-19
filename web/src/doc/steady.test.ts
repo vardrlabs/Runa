@@ -10,7 +10,7 @@ import { RunaDoc, mergeWrapped, unwrapLengthPrefix, wrapWithLengthAndPad } from 
 import { AwarenessHub, padPresence } from "./awareness";
 import { PRESENCE_MAX_WAIT_MS, STEADY_INTERVAL_MS, STEADY_MIN_BYTES, SteadySlots } from "./steady";
 import { FT, HEADER_LEN, buildJsonFrame } from "../transport/frame";
-import { RunaSocket, toB64, type SocketEvents } from "../transport/socket";
+import { RunaSocket, readPart, toB64, type SocketEvents } from "../transport/socket";
 
 // Captured before any test fakes the clock, to let real crypto finish.
 const realSetTimeout = globalThis.setTimeout;
@@ -35,6 +35,7 @@ describe("SteadySlots: one frame per tick", () => {
       sendEdit: async () => {
         edits = 0;
         out.push({ at: Date.now(), kind: "edit" });
+        return true;
       },
       sendAwareness: async (pt) => {
         out.push({ at: Date.now(), kind: pt[0] === 0x7b ? "presence" : "cover", bytes: pt });
@@ -109,12 +110,34 @@ describe("SteadySlots: one frame per tick", () => {
     expect(slots.stop()).toBeNull();
   });
 
+  it("sends the cursor, or else cover, in a tick whose edit frame is held back", async () => {
+    vi.useFakeTimers(FAKE);
+    const out: string[] = [];
+    let held = true;
+    const slots = new SteadySlots({
+      editWaiting: () => true,
+      sendEdit: async () => {
+        if (held) return false;
+        out.push("edit");
+        return true;
+      },
+      sendAwareness: async (pt) => void out.push(pt[0] === 0x7b ? "presence" : "cover"),
+    });
+    slots.start();
+    slots.offerPresence(enc(JSON.stringify({ h: "a", c: 1 })));
+    await vi.advanceTimersByTimeAsync(STEADY_INTERVAL_MS * 2);
+    held = false;
+    await vi.advanceTimersByTimeAsync(STEADY_INTERVAL_MS);
+    expect(out).toEqual(["presence", "cover", "edit"]);
+    slots.stop();
+  });
+
   it("keeps ticking when a send fails", async () => {
     vi.useFakeTimers(FAKE);
     let n = 0;
     const slots = new SteadySlots({
       editWaiting: () => false,
-      sendEdit: async () => {},
+      sendEdit: async () => false,
       sendAwareness: async () => {
         n += 1;
         throw new Error("keys dropped");
@@ -251,7 +274,7 @@ describe("Steady on the wire", () => {
         editWaiting: () => doc.hasPending || socket.hasQueued,
         sendEdit: async () => {
           await doc.flush();
-          await socket.sendQueuedOne();
+          return socket.sendQueuedOne();
         },
         sendAwareness: (pt) => socket.sendAwareness(pt),
       });
@@ -555,6 +578,45 @@ describe("Steady on the wire", () => {
     expect(receiver.getText("content").toString()).toBe(typed);
     w.teardown();
   });
+
+  it("sends an update too large for one frame a part per tick, on the grid, with cover while the rate limit waits", async () => {
+    // The pacing clock reads performance.now(), so it runs on the fake clock
+    // too: the 1 MiB-a-second limit then holds the parts back as it would.
+    vi.useFakeTimers({ toFake: [...(FAKE!.toFake ?? []), "performance"] });
+    const w = await wire();
+    const t0 = Date.now();
+    w.steadyOn();
+    await run(150);
+    // About 2.5 MB: five parts of half the per-second byte limit.
+    let big = "";
+    for (let i = 0; big.length < 2_500_000; i++) big += `${i.toString(36)} `;
+    w.doc.ydoc.transact(() => w.doc.text.insert(0, big), "local");
+    await run(8000, 20);
+    const end = Date.now() - t0;
+    const seen = w.activity();
+    const updates = seen.filter((f) => f.bytes[3] === FT.DOC_UPDATE);
+    expect(updates.length).toBeGreaterThanOrEqual(5);
+    // Every frame of typing activity, parts included, leaves on a tick, and
+    // every tick sends exactly one.
+    const slots = seen.map((f) => Math.floor((f.at - t0) / STEADY_INTERVAL_MS));
+    for (const f of seen) expect((f.at - t0) % STEADY_INTERVAL_MS, `frame at ${f.at - t0}`).toBeLessThan(20);
+    expect(new Set(slots).size).toBe(slots.length);
+    expect(seen).toHaveLength(Math.floor(end / STEADY_INTERVAL_MS));
+    // The receiver puts the parts back together.
+    const parts = await Promise.all(updates.map((u) => w.open(u.bytes)));
+    const read = parts.map((pt) => readPart(pt)!).sort((a, b) => a.index - b.index);
+    expect(read.every((r, i) => r.index === i && r.total === read.length)).toBe(true);
+    const whole = new Uint8Array(read.reduce((n, r) => n + r.data.length, 0));
+    let at = 0;
+    for (const r of read) {
+      whole.set(r.data, at);
+      at += r.data.length;
+    }
+    const receiver = new Y.Doc();
+    Y.applyUpdate(receiver, unwrapLengthPrefix(whole));
+    expect(receiver.getText("content").toString()).toBe(big);
+    w.teardown();
+  }, 60_000);
 
   it("stops a drain already running when Steady is turned on", async () => {
     vi.useFakeTimers(FAKE);
