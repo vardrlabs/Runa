@@ -7,8 +7,9 @@
 //! a key-agreement key), leaves, removal requests and cancels, steps, restart
 //! tickets being handed out, an arbitrary clock (`runar::room::fuzz_clock`)
 //! and commits whose header epoch, root, sender, voters, voter keys, target
-//! and new way in all come from the input, the way in sometimes being the
-//! room's current one.
+//! and new way in all come from the input: the way in sometimes being the
+//! room's current one, the target sometimes named under a key it does not
+//! hold, and a voter sometimes one who has left.
 //!
 //! What it asserts, against a model of the room's way in and its requests:
 //! - SameWayIn: a commit that keeps the room's current verifier never
@@ -96,6 +97,7 @@ fuzz_target!(|data: &[u8]| {
     let mut handed = false;
     let mut next_seq = 1u64;
     let mut peers: Vec<Peer> = Vec::new();
+    let mut gone: Vec<Id> = Vec::new();
     // Each sender's latest request: when, and the next join's sequence then.
     let mut requests: HashMap<Id, (Duration, u64)> = HashMap::new();
     let frame = Bytes::from(vec![0u8; 40]);
@@ -136,6 +138,7 @@ fuzz_target!(|data: &[u8]| {
                 if !peers.is_empty() {
                     let p = peers.swap_remove(usize::from(arg) % peers.len());
                     room.remove_peer(&p.id);
+                    gone.push(p.id);
                     requests.remove(&p.id);
                 }
             }
@@ -214,14 +217,26 @@ fuzz_target!(|data: &[u8]| {
                     }
                 }
                 let target = match (shape >> 3) & 3 {
-                    0 | 1 => None,
+                    0 => None,
+                    1 => {
+                        // Named, under a key it does not hold.
+                        let p = &peers[usize::from(mask) % peers.len()];
+                        Some(Target { peer_id: p.id, key_digest: key_digest(&KEYS[(p.key + 1) % 3]) })
+                    }
                     2 => {
                         let p = &peers[usize::from(mask) % peers.len()];
                         Some(Target { peer_id: p.id, key_digest: key_digest(&KEYS[p.key]) })
                     }
                     _ => Some(Target { peer_id: [0xdd; 16], key_digest: key_digest(&KEYS[usize::from(mask % 3)]) }),
                 };
-                let new_auth = usize::from(input.byte() % 4);
+                let auth_byte = input.byte();
+                let new_auth = usize::from(auth_byte % 4);
+                // A voter who has left since.
+                if auth_byte & 0x80 != 0 {
+                    if let Some(g) = gone.last() {
+                        voters.push((*g, KEYS[0].to_vec()));
+                    }
+                }
                 let verifier = hash_auth_key(&AUTH[new_auth]);
                 let same_way_in = new_auth == way_in;
                 let voter_ids: Vec<Id> = voters.iter().map(|(v, _)| *v).collect();
