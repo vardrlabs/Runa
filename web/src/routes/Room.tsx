@@ -5,7 +5,7 @@ import * as monacoModule from "monaco-editor";
 import type { editor as MonacoEditor } from "monaco-editor";
 import { clipboardReadAsksEveryTime, openBrowserMenuOnRightClick } from "../ui/contextmenu";
 import { silenceReadOnlyMessage } from "../ui/readonlymessage";
-import { createLinkFollower, type LinkHost } from "../ui/follow-link";
+import { createLinkFollower, editorLinkHref, type LinkHost } from "../ui/follow-link";
 
 loader.config({ monaco: monacoModule });
 
@@ -45,7 +45,10 @@ function routeEditorLinks(): void {
   if (editorLinksRouted) return;
   editorLinksRouted = true;
   monacoModule.editor.registerLinkOpener({
-    open: (resource) => !followLink(resource.toString(), linkHost(null)),
+    open: (resource) => {
+      const href = editorLinkHref(resource);
+      return href === null || !followLink(href, linkHost(null));
+    },
   });
 }
 

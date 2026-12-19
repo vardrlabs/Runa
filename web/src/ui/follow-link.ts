@@ -81,3 +81,40 @@ export function createLinkFollower(): LinkFollower {
     return false;
   };
 }
+
+/// The parts of a Monaco `Uri` that `editorLinkHref` reads.
+export interface EditorLinkUri {
+  scheme: string;
+  authority: string;
+  path: string;
+  query: string;
+  fragment: string;
+}
+
+/// The address of a link Cmd/Ctrl-clicked in the editor, as the follower
+/// takes it.
+///
+/// Monaco's `Uri.toString()` percent-encodes every = and & in the query and
+/// the fragment, so a search link lost its parameters and a room link's
+/// `#k=...&s=...` reached the new tab as `#k%3D...`, which it cannot read.
+/// Monaco's own opener uses `encodeURI(uri.toString(true))`, but that leaves
+/// an escaped # or ? in the path as `%23` and then escapes the % again. This
+/// builds the address from the decoded parts instead, escaping each once:
+/// what `encodeURI` escapes, plus the # and ? that would otherwise end the
+/// path or the query early. The authority is left as it is: the URL parser
+/// reads it, and `encodeURI` would break an IPv6 host. Returns null for a
+/// part `encodeURI` refuses (a lone surrogate): such a link opens nothing.
+export function editorLinkHref(uri: EditorLinkUri): string | null {
+  const escapeIn = (part: string, special: RegExp) =>
+    encodeURI(part).replace(special, (c) => encodeURIComponent(c));
+  try {
+    let href = uri.scheme ? `${uri.scheme}:` : "";
+    if (uri.authority) href += `//${uri.authority}`;
+    href += escapeIn(uri.path, /[#?]/g);
+    if (uri.query) href += `?${escapeIn(uri.query, /#/g)}`;
+    if (uri.fragment) href += `#${encodeURI(uri.fragment)}`;
+    return href;
+  } catch {
+    return null;
+  }
+}
