@@ -1,3 +1,5 @@
+import type { PreviewOutcome } from "../render/preview";
+
 const CONFIRM_COPY =
   "This writes an unencrypted file to your computer. RÚNA cannot shred that copy.";
 
@@ -63,37 +65,108 @@ async function loadPaged(): Promise<PagedModule> {
   return pagedLoader;
 }
 
-export async function exportPdf(density: ExportDensity = "normal"): Promise<void> {
+/// Said instead of printing when the text in the editor could not be drawn.
+export const PDF_REFUSED_COPY =
+  "This version of the document couldn't be drawn, so there is no PDF of it. Markdown export writes what is in the editor now.";
+
+/// Said while the export draws and lays out the pages.
+export const PREPARING_PDF_COPY = "Preparing the PDF...";
+
+/// Said instead of printing when the preview's worker never loaded: the
+/// document is not the reason.
+export const NOT_LOADED_PDF_COPY =
+  "The part of RÚNA that draws documents hasn't loaded, so there is no PDF yet. Try again in a moment. Markdown export writes what is in the editor now.";
+
+let exportRunning = false;
+
+/// Said instead of printing a document that draws to nothing.
+export const EMPTY_PDF_COPY = "This document is empty, so there is nothing to put in a PDF.";
+
+/// Prints the text in the editor at the click (`source`), drawn by `draw`:
+/// the preview's own worker, budget, size cap and sanitiser
+/// (`PreviewRenderer.snapshot`), not what the preview happens to show.
+///
+/// The PDF used to be printed from the preview, so it was exact only once the
+/// preview had caught up with the editor: never while someone kept typing,
+/// and never once the preview had stalled, which any member can bring about
+/// at a moment they choose by appending a slow tail. Every edit since would
+/// have been missing from the PDF with nothing to say so. Now the export
+/// draws the text itself, prints that render and nothing else, and when the
+/// text can't be drawn it prints nothing and says why.
+export async function exportPdf(
+  density: ExportDensity,
+  source: string,
+  draw: (source: string) => Promise<PreviewOutcome>,
+): Promise<void> {
+  // One export at a time. The page is hidden while one runs, so a second
+  // click can't land on an Export button; this covers any other way in.
+  if (exportRunning) return;
   if (!confirmedThisSession && !window.confirm(CONFIRM_COPY)) return;
   confirmedThisSession = true;
+  exportRunning = true;
 
-  const sourceHtml = document.querySelector(".preview-body")?.innerHTML ?? "";
-  if (!sourceHtml) {
-    window.print();
-    return;
-  }
-
+  // The render can take a moment (up to the time budget, after any render
+  // already in flight), and with the page still on screen a second click
+  // started a second export: both laid out their pages, the first PDF held
+  // the document twice, and the second printed the page itself. So the page
+  // goes away at once, with a line saying what is happening.
   document.body.classList.add("paged-mode");
+  const status = document.createElement("p");
+  status.className = "paged-status";
+  status.setAttribute("role", "status");
+  status.textContent = PREPARING_PDF_COPY;
+  document.body.append(status);
+
+  let host: HTMLElement | null = null;
+  let refusal: string | null = null;
   try {
-    const { Previewer: MaybePreviewer } = await loadPaged();
-    if (!MaybePreviewer) throw new Error("pagedjs Previewer unavailable");
-    const Previewer = MaybePreviewer;
-    const host = document.createElement("div");
-    host.id = "runa-paged-host";
-    document.body.append(host);
-
-    const previewer = new Previewer();
-    await previewer.preview(sourceHtml, [{ textContent: printCss(density) }], host);
-    await new Promise((r) => setTimeout(r, 250));
-
-    window.print();
-    await new Promise((r) => setTimeout(r, 400));
-    host.remove();
+    const outcome = await draw(source);
+    if (outcome.kind !== "rendered" || outcome.source !== source) {
+      refusal = outcome.kind === "not-started" ? NOT_LOADED_PDF_COPY : PDF_REFUSED_COPY;
+    } else if (!outcome.html) {
+      // Printing the page instead would print the preview, which may be behind.
+      refusal = EMPTY_PDF_COPY;
+    } else {
+      host = pagesHost();
+      document.body.append(host);
+      try {
+        const { Previewer } = await loadPaged();
+        if (!Previewer) throw new Error("pagedjs Previewer unavailable");
+        await new Previewer().preview(outcome.html, [{ textContent: printCss(density) }], host);
+        await new Promise((r) => setTimeout(r, 250));
+      } catch {
+        // The layout failed part way: what this export's own pages hold is
+        // still printed, never the page, which stays hidden.
+      }
+      status.remove();
+      window.print();
+      await new Promise((r) => setTimeout(r, 400));
+    }
   } catch {
-    window.print();
+    refusal = PDF_REFUSED_COPY;
   } finally {
+    // Also when the layout failed, which used to leave the pages, and their
+    // links, on the page for good.
+    status.remove();
+    host?.remove();
     document.body.classList.remove("paged-mode");
+    exportRunning = false;
   }
+  if (refusal !== null) window.alert(refusal);
+}
+
+/// The element one export lays its pages out in.
+function pagesHost(): HTMLElement {
+  const host = document.createElement("div");
+  host.id = "runa-paged-host";
+  // The pages carry a second copy of the document's links, outside the
+  // preview and its link handler (`ui/follow-link.ts`), and they are on
+  // screen while pagedjs lays them out and for a moment after the print
+  // dialog closes. Inert, nothing in them can be clicked or focused, so a
+  // link there cannot move the room's tab or skip the question about
+  // another site. Printing is unaffected.
+  host.setAttribute("inert", "");
+  return host;
 }
 
 export function defaultFilename(): string {

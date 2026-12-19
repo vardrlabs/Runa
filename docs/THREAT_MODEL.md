@@ -50,12 +50,20 @@ What can be done, and what RÚNA does:
 - Zero third-party script origins. No CDN, no analytics, no hosted fonts.
 - Strict CSP with `script-src 'self' 'wasm-unsafe-eval'`: scripts only from
   this origin, WebAssembly allowed to compile because Argon2id needs it, `eval`
-  still forbidden, and Subresource Integrity on every asset.
+  still forbidden, and Subresource Integrity on every script and stylesheet
+  the HTML names. **Honest limit:** what the page's own script loads later,
+  the two worker scripts (Monaco's and the preview's) and the chunks it
+  imports on demand, comes from the same origin under the same CSP but
+  without an integrity check: browsers offer none for a worker, and this
+  build does not use import-map integrity for the chunks. A server that can
+  change those files can change the HTML too, so this adds nothing to what
+  the limit above already concedes.
 - Trusted Types enforced, with the policy allow-list naming only `default` and
   the nine policies monaco-editor creates. **Honest limit:** the `default`
   policy's `createHTML` is a pass-through compatibility shim for Monaco's own
   DOM writes. It is not a sanitiser. The control that protects document
-  content is `rehype-sanitize` in `web/src/render/pipeline.ts`. What the
+  content is `rehype-sanitize` in `web/src/render/pipeline.ts`, which runs
+  inside the preview's worker, so only sanitised HTML reaches the page. What the
   `default` policy does enforce is `createScriptURL`, which is restricted to
   same-origin URLs.
 - Reproducible builds, with the SHA-256 of the release bundle published in the
@@ -438,6 +446,43 @@ memory regardless; JavaScript strings are immutable and cannot be individually
 zeroized, which is why client wipe ends in realm destruction via hard
 navigation. `zeroize` narrows a window; it does not close a door.
 
+A hostile member can write a document that is expensive to draw. Parsing
+markdown takes time that grows with the square of the input for some shapes
+(long runs of emphasis markers, large tables, lazy block quotes, deep
+lists), and up to 0.5.4 the preview drew the whole document on the page's
+thread after every change, so 50 KB froze every member's tab for about 7
+seconds and 100 KB for about 40, on every later edit and every join. A
+frozen tab could not answer a vote either, including a vote to remove the
+member who wrote it. The preview now draws in a Web Worker
+(`web/src/render/worker.ts`) with a budget of 1.5 seconds; past that the
+worker is stopped and replaced, the last good render stays on screen with a
+note saying the document is too complex to preview, and the editor, the
+dialogs and the votes keep working. The budget limits the work, not the
+size of the answer: 40 KB of markdown that uses one long link address two
+thousand times came to 100 MB of HTML inside it, for every member to hold
+and lay out on every edit. So the worker sends back no HTML past 16 million
+characters (a little over twice the most an honest document produced inside
+the budget in my measurements: 7 million, from 1 MB of highlighted code),
+and the preview keeps the last good render with a note saying the document
+is too large to preview. What remains is that such a document cannot be
+previewed or exported to PDF in its current form, and each change to it
+costs a worker 1.5 seconds of CPU on every member's machine. The preview
+asks for a render once edits pause for 150 ms, and at least once a second
+while they don't; a render already under way finishes first, so on a
+document close to the budget the preview moves about every 1.5 seconds. A
+member who keeps typing can no longer hold everyone's preview behind for as
+long as they type. The PDF is not printed from the preview, which can be
+behind the editor: at the click the export takes the editor's text and has
+the preview's worker draw it, under the same budget, size cap and
+sanitiser, as a render tagged for the export alone
+(`PreviewRenderer.snapshot`), and prints that render and nothing else. If
+the text can't be drawn (too complex for the budget, too large, or the
+worker failed), the export prints nothing and says why: otherwise a member
+could freeze everyone's preview at a moment they choose and keep every
+later edit, by anyone, out of every PDF without a word. Markdown export
+writes the editor's text and is not affected. The worker holds a copy of
+the text; it is stopped in the wipe and dies with the page.
+
 The unlisted room key travels in the URL fragment. A fragment is never sent
 to the server, but browsers write the full URL into their history, and a
 browser with sync on copies that history to its vendor. So the client keeps
@@ -457,6 +502,23 @@ the key out of the address bar (`web/src/keyhandoff.ts`):
   in or synced with history, and goes with the tab; a browser's session
   restore may keep it on disk until then. A *highest-security* room keeps it
   in memory only, and a refresh forgets it.
+- A link written into the document cannot move the room's tab. Every link
+  in the preview goes through one handler (`web/src/ui/follow-link.ts`): a
+  fragment link does nothing and never reaches the address (the sanitiser
+  allows no `id`, so a footnote's link points at nothing either), a path on
+  this server opens in a new tab without an opener after a question that
+  names the path, and another site opens in a new tab without an opener or
+  a referrer after the question the page asks once. A Cmd- or Ctrl-click on
+  a link in the editor goes through the same handler, with its address
+  exactly as written. The pages the PDF
+  export lays out on screen hold a second copy of the links, outside that
+  handler, so they are inert: nothing in them can be clicked or focused.
+  Behind that, a key in the address is taken when the page opens, or later
+  only by a tab that holds no key for that room; a tab that holds one
+  clears any later key from the address, ignores it, and puts an everyday
+  room's saved key back on the new history entry. Up to 0.5.4 a fragment
+  link in the document could replace the tab's key this way, and a path
+  link could take the tab into another room.
 
 A shared room has no key in its address, but its address *is* its name, and
 the name in someone's history says which room they were in. Opened from

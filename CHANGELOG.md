@@ -159,6 +159,61 @@ section, so this file is not documentation of the release, it is part of it.
   down or a key hadn't arrived. Tabs on 0.5.4 and earlier read the padded
   frames as usual. The threat model and the button's tooltip now say exactly
   this.
+- **A few tens of kilobytes of markdown could freeze everyone's tab.** Some
+  shapes of markdown take time that grows with the square of their length to
+  parse: long runs of `*_`, big tables, lazy block quotes, deep lists. The
+  preview drew the whole document on the page's own thread 150 ms after every
+  change, with no limit, so any member could paste text that froze every
+  other member's tab: 50 KB for about 7 seconds, 100 KB for about 40, and
+  again on every later edit by anyone and on every join. A frozen tab can't
+  answer a vote, so this also stopped people from removing the member doing
+  it. Nothing was read or changed. The preview now draws in a Web Worker, with
+  the same pipeline and the same sanitiser running inside it, so only
+  sanitised HTML comes back to the page. A render that takes longer than 1.5
+  seconds is stopped and the worker replaced; the preview keeps the last
+  version it could draw and says the document has become too complex to
+  preview, and the editor and the votes keep working. The time limit bounds
+  the work but not the HTML that comes back, and 40 KB of markdown can come to
+  100 MB of HTML in about a second, so past 16 million characters the preview
+  also keeps the last version and says the document is too large to preview.
+  A worker that doesn't load in time, on a slow network or a busy phone, is
+  tried again after 2, 8 and 30 seconds, and then the preview offers a button
+  to try again, rather than waiting for someone to edit. The preview used to
+  draw only once edits paused for 150 ms, so while anyone kept typing it
+  didn't draw at all; now, while edits keep arriving, it also asks for a
+  render at least once a second. A render already under way finishes first, so
+  on a document that takes close to the 1.5 second limit to draw, the preview
+  moves about every 1.5 seconds. The PDF export no longer prints what the
+  preview shows, which can be behind the editor: at the click it draws the
+  text in the editor through the same worker, with the same time limit, size
+  limit and sanitiser, and prints that render. When the text can't be drawn,
+  because it is too complex or too large or the worker failed, the export says
+  so and prints nothing, because a PDF of an older version would quietly leave
+  out every later edit; Markdown export still writes what is in the editor. In
+  two Chromium tabs on my machine the longest stall on the other member's tab
+  went from 7.3 seconds to under 100 ms for 50 KB. The pipeline has drawn on
+  the page's thread since 0.2.0.
+- **A link in the document could act on the room's tab.** The preview stopped
+  only links to other sites. A link to a fragment, such as
+  `[Open the appendix](#k=...)`, was a navigation within the page, and the page
+  read a key out of the address again: the writer's key replaced the one the tab
+  held, and the key an everyday room keeps for a refresh was dropped, so the
+  next refresh said the link was missing its key. A link to a path on this
+  server, such as another room's link, took the tab out of the room without
+  asking. Any member could write either, and it took one click by someone else.
+  Nothing was read or sent anywhere, and the open session carried on with the
+  right key. Now every link in the preview goes through one place: a fragment
+  link does nothing and never touches the address, a path on this server opens
+  in a new tab after a question that names it, and another site opens in a new
+  tab after the question the page has always asked. A Cmd- or Ctrl-click on a
+  link in the editor used to skip that question, and it goes through the same
+  place now, with its address exactly as written. The pages the PDF export lays out on screen, for the few seconds
+  before and after the print dialog, held a second copy of the links that
+  skipped all of this, and nothing in them can be clicked now. As a second line,
+  once a tab holds a room's key, a key that turns up in its address later is
+  cleared and ignored, and the key an everyday room saved is put back. The
+  fragment case affected 0.5.0 through 0.5.4; the path case every release since
+  0.2.0.
 - **The limits on how fast one connection may send never limited.** Each
   connection is meant to be held to 100 frames and 1 MiB a second, with a burst
   of twice that, and closed with 4002 when it goes past. From 0.2.0 through

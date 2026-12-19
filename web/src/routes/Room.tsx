@@ -5,8 +5,37 @@ import * as monacoModule from "monaco-editor";
 import type { editor as MonacoEditor } from "monaco-editor";
 import { clipboardReadAsksEveryTime, openBrowserMenuOnRightClick } from "../ui/contextmenu";
 import { silenceReadOnlyMessage } from "../ui/readonlymessage";
+import { createLinkFollower, type LinkHost } from "../ui/follow-link";
+import { routeEditorLinks } from "../ui/editor-links";
 
 loader.config({ monaco: monacoModule });
+
+/// Every link a member wrote, in the preview or Cmd/Ctrl-clicked in the
+/// editor, goes through the same rules (`ui/follow-link.ts`), and the room
+/// tab never navigates because of one. One follower per page, so the question
+/// about other sites is asked once per page, wherever the link was clicked.
+const followLink = createLinkFollower();
+
+function linkHost(): LinkHost {
+  return {
+    here: window.location.href,
+    confirm: (message) => window.confirm(message),
+    openNewTab: (url) => {
+      window.open(url, "_blank", "noopener,noreferrer");
+    },
+  };
+}
+
+// Monaco opens a Cmd/Ctrl-clicked link itself, straight into a new window,
+// without the question the preview asks. Routed through the follower it gets
+// the same rules (`ui/editor-links.ts`). Routed once, when the first editor
+// exists, so Monaco's services are not started before the editor is.
+let editorLinksRouted = false;
+function routeEditorLinksOnce(): void {
+  if (editorLinksRouted) return;
+  editorLinksRouted = true;
+  routeEditorLinks(followLink, linkHost);
+}
 
 self.MonacoEnvironment = {
   getWorker() {
@@ -20,7 +49,8 @@ import {
   passphraseMaterial,
 } from "../keys-session";
 import { Api } from "../api";
-import { renderMarkdown, isExternalHref } from "../render/pipeline";
+import { PreviewRenderer, createPreviewWorker, type PreviewOutcome } from "../render/preview";
+import { debounceWithCeiling, type Debouncer } from "../render/debounce";
 import { type TemperState } from "../ui/temper";
 import { QuorumDial, useAccent } from "../ui/dial";
 import { ShredModal } from "../ui/ShredModal";
@@ -72,7 +102,6 @@ type Stranded = "removed" | "left-out";
 
 let extNoticeShown = false;
 let highestNoticeShown = false;
-let externalConfirmed = false;
 
 export function Room(props: RoomProps) {
   if (props.roomIdHex && props.fragment === undefined) {
@@ -90,6 +119,10 @@ function JoinableRoom(props: RoomProps) {
   const sessionRef = useRef<Session | null>(null);
   const [markdown, setMarkdown] = useState("");
   const [html, setHtml] = useState("");
+  // Why the preview is showing an older render, if it is.
+  const [previewStalled, setPreviewStalled] = useState<Exclude<PreviewOutcome, { kind: "rendered" }> | null>(null);
+  const rendererRef = useRef<PreviewRenderer | null>(null);
+  const previewDebounceRef = useRef<Debouncer<string> | null>(null);
   const [peerCount, setPeerCount] = useState(0);
   // What the status bar shows. Kept separate from peerCount, which is the
   // roster size and feeds the shred consensus bar.
@@ -510,22 +543,53 @@ function JoinableRoom(props: RoomProps) {
     };
   }, [props.name]);
 
+  // The preview renders in a worker with a time budget (render/preview.ts).
+  // On the page's thread, a few tens of kilobytes of hostile markdown froze
+  // every member's tab for seconds, on every edit, and again on every join.
+  useEffect(() => {
+    const renderer = new PreviewRenderer(createPreviewWorker, (outcome) => {
+      if (outcome.kind === "rendered") {
+        setHtml(outcome.html);
+        setPreviewStalled(null);
+      } else {
+        // The last good render stays on screen, with a note saying why.
+        setPreviewStalled(outcome);
+      }
+    });
+    rendererRef.current = renderer;
+    // It asks for a render 150 ms after edits pause, and at least once a
+    // second while they don't: a plain pause never ended while someone kept
+    // typing, and the preview stayed behind for as long as they did
+    // (render/debounce.ts).
+    // A second is far above an honest render (tens of milliseconds) and below
+    // the 1.5 s budget, and renders run one at a time with only the newest
+    // text waiting, so this never queues work in the worker.
+    const debouncer = debounceWithCeiling(150, 1000, (text: string) => renderer.render(text));
+    previewDebounceRef.current = debouncer;
+    return () => {
+      debouncer.cancel();
+      renderer.dispose();
+      if (rendererRef.current === renderer) rendererRef.current = null;
+      if (previewDebounceRef.current === debouncer) previewDebounceRef.current = null;
+    };
+  }, []);
+
   useEffect(() => {
     if (!markdown) {
-      setHtml("");
+      previewDebounceRef.current?.cancel();
+      rendererRef.current?.render("");
       return;
     }
-    let cancelled = false;
-    const id = setTimeout(() => {
-      void renderMarkdown(markdown).then(({ html }) => {
-        if (!cancelled) setHtml(html);
-      });
-    }, 150);
-    return () => {
-      cancelled = true;
-      clearTimeout(id);
-    };
+    previewDebounceRef.current?.push(markdown);
   }, [markdown]);
+
+  // The PDF is drawn from the editor's text at the click, by the preview's
+  // own worker (`exportPdf`), never from what the preview shows. The text is
+  // read from the editor itself: `markdown` follows it a moment behind.
+  const printPdf = (density: ExportDensity) =>
+    exportPdf(density, editorRef.current?.getModel()?.getValue() ?? markdown, (source) =>
+      rendererRef.current ? rendererRef.current.snapshot(source) : Promise.resolve({ kind: "failed" }),
+    );
 
   const onEditorMount = useCallback(
     async (editor: MonacoEditor.IStandaloneCodeEditor) => {
@@ -533,6 +597,7 @@ function JoinableRoom(props: RoomProps) {
       // message breaks the page's Trusted Types policy, and the banner or the
       // burn countdown already says why typing does nothing.
       silenceReadOnlyMessage(editor);
+      routeEditorLinksOnce();
       const model = editor.getModel();
       if (!model || !sessionRef.current) return;
       editorRef.current = editor;
@@ -541,6 +606,7 @@ function JoinableRoom(props: RoomProps) {
         editor,
         model,
         previewEl: previewPaneRef.current,
+        stopPreviewWorker: () => rendererRef.current?.dispose(),
       });
       editorAdapterRef.current = {
         scrollTop: (line) => editor.setScrollTop(Math.max(0, (line - 1) * editor.getOption(monacoMod.editor.EditorOption.lineHeight))),
@@ -882,7 +948,7 @@ function JoinableRoom(props: RoomProps) {
           {ladder.kind !== "burn" && (
             <>
               <button onClick={() => sessionRef.current?.extendExpiry(1800)}>Extend +30m</button>
-              <button onClick={() => void exportPdf()}>Export</button>
+              <button onClick={() => void printPdf("normal")}>Export</button>
               <button className="danger" onClick={startShred}>
                 Shred now
               </button>
@@ -1130,21 +1196,40 @@ function JoinableRoom(props: RoomProps) {
           className="pane-preview"
           ref={previewPaneRef}
           onClickCapture={(e) => {
-            const anchor = (e.target as HTMLElement).closest("a");
-            if (!anchor) return;
-            const href = anchor.getAttribute("href") ?? "";
-            if (!isExternalHref(href)) return;
-            if (externalConfirmed) return;
-            e.preventDefault();
-            if (window.confirm("This leaves RÚNA and tells that site you were here.")) {
-              externalConfirmed = true;
-              window.open(href, "_blank", "noopener,noreferrer");
-            }
+            // Every link, not only those to other sites: a fragment or a path
+            // on this server would otherwise move this tab (see follow-link).
+            const anchor = e.target instanceof Element ? e.target.closest("a") : null;
+            if (!anchor || !e.currentTarget.contains(anchor)) return;
+            const href = anchor.getAttribute("href");
+            if (href === null) return;
+            if (!followLink(href, linkHost())) e.preventDefault();
           }}
         >
+          {previewStalled && (
+            <p className="hint" role="status">
+              {stallText(previewStalled)}
+              {previewStalled.kind === "not-started" && !previewStalled.retrying && (
+                <>
+                  {" "}
+                  <button
+                    onClick={() => {
+                      // A fresh worker for the text in the editor now; an
+                      // everyday reload would also work, but a
+                      // highest-security room forgets its key on reload.
+                      setPreviewStalled({ kind: "not-started", retrying: true });
+                      rendererRef.current?.render(editorRef.current?.getModel()?.getValue() ?? markdown);
+                    }}
+                  >
+                    Try again
+                  </button>
+                </>
+              )}
+            </p>
+          )}
           <div
             className="preview-body"
-            // Sanitised output only: pipeline.ts runs rehype-sanitize LAST.
+            // Sanitised output only: the preview worker runs the whole of
+            // pipeline.ts, rehype-sanitize included, before anything comes back.
             dangerouslySetInnerHTML={{ __html: html }}
           />
         </div>
@@ -1250,7 +1335,7 @@ function JoinableRoom(props: RoomProps) {
           }}
           onPdf={(density) => {
             setExportOpen(false);
-            void exportPdf(density);
+            void printPdf(density);
           }}
         />
       )}
@@ -1282,6 +1367,22 @@ function Purged() {
     window.location.replace("/gone.html");
   }, []);
   return null;
+}
+
+/// Why the preview is showing an older render, said in its pane.
+function stallText(stall: Exclude<PreviewOutcome, { kind: "rendered" }>): string {
+  switch (stall.kind) {
+    case "too-complex":
+      return "This document has become too complex to preview in time, so the preview shows the last version it could draw. Markdown export still works.";
+    case "too-large":
+      return "This document has become too large to preview, so the preview shows the last version it could draw. Markdown export still works.";
+    case "not-started":
+      return stall.retrying
+        ? "The preview hasn't loaded yet, so it may be behind the editor. It's trying again on its own."
+        : "The preview couldn't load, so it may be behind the editor. Markdown export still works.";
+    case "failed":
+      return "The preview couldn't draw this document, so it shows the last version it could draw. Markdown export still works.";
+  }
 }
 
 /// Export offered PDF at one fixed size and nothing else, so a long document
@@ -1327,7 +1428,9 @@ function ExportDialog({
             <button onClick={() => onPdf("normal")}>Normal</button>
             <button onClick={() => onPdf("roomy")}>Large</button>
           </div>
-          <p className="hint">Compact fits roughly twice as much on a page as Large.</p>
+          <p className="hint">
+            Compact fits roughly twice as much on a page as Large.
+          </p>
         </div>
         <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>
           <button onClick={onClose}>Cancel</button>
