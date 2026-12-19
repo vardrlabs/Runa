@@ -582,6 +582,13 @@ async fn run_connection(
     // fragments of an unfinished message.
     let idle = tokio::time::sleep(cfg.socket_idle_limit);
     tokio::pin!(idle);
+    // The idle timer is only looked at between writes, so a client that stops
+    // reading its socket would otherwise park this loop inside one write for
+    // good, holding its queue, its unfinished inbound message and its slot.
+    // A write gets as long as a connection may stay quiet: a full frame
+    // still goes out in time over a link of about 6 KB a second.
+    let write_limit = cfg.socket_idle_limit;
+    let mut write_stalled = false;
 
     loop {
         tokio::select! {
@@ -624,9 +631,17 @@ async fn run_connection(
                         // have.
                         let mut direct_write_failed = false;
                         for frame in direct.drain(..) {
-                            if sink.send(Message::Binary(frame)).await.is_err() {
-                                direct_write_failed = true;
-                                break;
+                            match timeout(write_limit, sink.send(Message::Binary(frame))).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => {
+                                    direct_write_failed = true;
+                                    break;
+                                }
+                                Err(_) => {
+                                    write_stalled = true;
+                                    direct_write_failed = true;
+                                    break;
+                                }
                             }
                         }
                         if direct_write_failed {
@@ -652,11 +667,16 @@ async fn run_connection(
                             None
                         };
                         let n = bytes.len();
-                        let sent = sink.send(Message::Binary(bytes)).await;
+                        let sent = timeout(write_limit, sink.send(Message::Binary(bytes))).await;
                         // Quota returns once the frame is off our hands.
                         queue_meter.release(n);
-                        if sent.is_err() {
-                            break;
+                        match sent {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => break,
+                            Err(_) => {
+                                write_stalled = true;
+                                break;
+                            }
                         }
                         if is_purge {
                             conn_ok = Err(WireCode::Purged);
@@ -683,13 +703,13 @@ async fn run_connection(
         }
     }
 
-    if let Err(code) = conn_ok {
-        let _ = sink
-            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                code: u16::from(code),
-                reason: "".into(),
-            })))
-            .await;
+    // A client that is not reading would not take the close frame either.
+    if let (Err(code), false) = (conn_ok, write_stalled) {
+        let close = sink.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+            code: u16::from(code),
+            reason: "".into(),
+        })));
+        let _ = timeout(write_limit, close).await;
     }
 
     room.remove_peer(&peer_id);
@@ -1113,8 +1133,9 @@ async fn replay(room: &Room, sender: [u8; 16], tx: &crate::runar::room::PeerTx, 
         // Read before this check, so nothing in `step` was written after a
         // commit that removed the sender: if the commit had happened first,
         // the sender would not be live here. The log guard is already
-        // dropped, as the lock order requires.
-        if !matches!(step, ReplayStep::Done | ReplayStep::Wait) && room.sender_for(&sender).is_none() {
+        // dropped, as the lock order requires. Checked while waiting too, so
+        // a member who has left does not have its queue held open here.
+        if !matches!(step, ReplayStep::Done) && room.sender_for(&sender).is_none() {
             return;
         }
         let progressed = match step {
@@ -1587,6 +1608,19 @@ mod replay_tests {
         assert!(got.len() <= 4, "{} frames sent after the member left", got.len());
         let ended = tokio::time::timeout(Duration::from_millis(500), reader.rx.recv()).await;
         assert!(matches!(ended, Ok(None)), "something still holds the departed member's queue");
+    }
+
+    #[tokio::test]
+    async fn a_replay_waiting_on_a_full_queue_lets_a_departed_members_queue_go() {
+        // Nothing drains the queue here, so the replay is waiting for room
+        // when the member leaves. It used to look again only once it had
+        // something to send, holding the queue open for up to 12 s.
+        let r = room();
+        let (_writer, _kept) = written(&r, 16);
+        let reader = replaying(&r, 3 * (ENTRY + 64)).await;
+        r.remove_peer(&reader.id);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(reader.rx.sender_strong_count(), 0, "something still holds the departed member's queue");
     }
 
     #[tokio::test]

@@ -130,7 +130,11 @@ section, so this file is not documentation of the release, it is part of it.
   30 MiB. Now the websocket layer takes a message only a little larger than
   the frame limit, so the same 60 connections hold 70 MiB and 134 MiB. A
   joined connection that finishes no message for three minutes is closed with
-  the new code 4015; the page pings every 15 seconds, so it never sees that.
+  the new code 4015; the page sends a presence update every 10 seconds and
+  pings every 15, so it never sees that. A connection that stops reading its
+  socket used to leave the server waiting on one write for good, with the
+  idle timer never looked at; a write that takes longer than three minutes
+  now ends the connection too.
   The history for a late joiner is read from the log as fast as their
   connection takes it, so nothing is held outside the log while it waits, and
   if a snapshot compacts the log partway through, they're sent that snapshot
@@ -138,15 +142,20 @@ section, so this file is not documentation of the release, it is part of it.
   against the fix peaked at 51 MiB. Part of the old figure was connections the
   room had already dropped for a full queue: the replay kept them open and
   kept sending to them until it ran out. A replay now stops as soon as its
-  member has left the room.
-  The formula now counts the queue after its floor and two frames of inbound
-  per connection, and the server prints its own worst case at boot as
-  `worst_case_mib`. The old deploy values come to about 3.1 GB by it, so the
-  shipped ones are now 400 MB of history and 256 connections with a 2048 KB
-  queue, about 1645 MB, under `MemoryHigh=1700M`; a test fails if
-  `runa.env` and the unit's `MemoryHigh` drift apart. The Dockerfile's
-  defaults said they suited a 256 MB container and allowed about 1.8 GB; they
-  now come to about 493 MB and say they suit 512 MB. A server set up before
+  member has left the room, whether or not it is waiting for queue space.
+  The formula now counts the queue after its floor and three frames beside
+  it for each connection: two of unfinished inbound message, and the
+  websocket layer's write buffer, which it empties but never shrinks, so it
+  stays as large as the largest frame the connection has been sent (on the
+  harness, 60 readers each kept 1.03 MiB after one relayed 1 MiB frame).
+  The server prints its own worst case at boot as `worst_case_mib`. The old
+  deploy values come to about 3.6 GB by it, so the shipped ones are now 400
+  MB of history and 200 connections (50 from one address) with a 2048 KB
+  queue, about 1621 MB, under `MemoryHigh=1700M`; a test fails if `runa.env`
+  and the unit's `MemoryHigh` drift apart. The Dockerfile's defaults said
+  they suited a 256 MB container and allowed about 2 GB; they now come to
+  about 477 MB with 48 connections, and a test holds them to the 512 MB
+  container they say they suit. A server set up before
   this keeps its own `/etc/runa/runa.env` through a redeploy, so its values
   have to be changed by hand. All three have been in every release since
   0.2.0-rc.2.
@@ -166,10 +175,16 @@ section, so this file is not documentation of the release, it is part of it.
   half of the budget is set aside as a floor for each room
   (`RUNA_MAX_TOTAL_LOG_MB / 2 / RUNA_MAX_ROOMS`, 512 KiB at the defaults): a
   room always gets its floor, and only what it holds above that comes from
-  the half all rooms share. Filling the shared half no longer stops anyone
-  else's room from taking edits up to its floor. Rooms that hold a lot of
-  history between snapshots can still be refused while someone holds the
-  shared half, until their next snapshot. I didn't limit how many rooms one
+  the half all rooms share. At the shipped deploy values the floor is 400 KiB.
+  Filling the shared half no longer stops anyone else's room from taking
+  edits up to its floor, but it is still easy: the shared half is 200 MiB at
+  those values, which one address can fill in minutes. While it is full, a
+  room holding more than its floor between snapshots is refused edits until
+  its next snapshot, and a room whose document alone is larger than its
+  floor is refused edits for as long as the shared half stays full, since
+  each edit after a snapshot needs the shared half again. So this keeps
+  small rooms working and ends the stuck snapshot, and it does not make the
+  attack harmless for large documents. I didn't limit how many rooms one
   address may keep alive, because that would mean remembering addresses for
   the life of a room, and the server forgets them once its rate limits no
   longer need them. This has been in every release since 0.2.0-rc.2.

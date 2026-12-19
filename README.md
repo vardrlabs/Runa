@@ -663,7 +663,7 @@ at startup:
 resource ceiling: retained ciphertext will not exceed max_total_log_mib across
 all rooms, and clients cannot make the process hold more than worst_case_mib
 max_rooms=512 max_log_mib_per_room=32 max_total_log_mib=512 ...
-max_connections=1024 max_queue_kib_per_conn=4096 worst_case_mib=6933
+max_connections=1024 max_queue_kib_per_conn=4096 worst_case_mib=7965
 ```
 
 That last figure is the closed form below, worked out for the values the
@@ -677,11 +677,15 @@ with anything else needs.
 
 Half of that total is set aside so that every room can hold
 `RUNA_MAX_TOTAL_LOG_MB / 2 / RUNA_MAX_ROOMS` of history of its own, however
-full the rest is: 512 KiB at the defaults. History a room holds above that
-comes out of the other half, which all rooms share. So one client who fills
-the shared half with rooms of its own can't stop anyone else's room from
-taking edits up to its floor, and a snapshot that makes a room's history
-smaller is always accepted, however full the budget is.
+full the rest is: 512 KiB at the defaults, and 400 KiB at the values in
+`deploy/runa.env`. History a room holds above that comes out of the other
+half, which all rooms share. So one client who fills the shared half with
+rooms of its own can't stop anyone else's room from taking edits up to its
+floor, and a snapshot that makes a room's history smaller is always
+accepted, however full the budget is. It does not protect large documents:
+while someone holds the shared half, a room whose document alone is larger
+than its floor is refused edits, because every edit after a snapshot needs
+the shared half again.
 
 | Variable | Default | What it bounds |
 |---|---|---|
@@ -709,15 +713,15 @@ Sizing for a small shared VM — say 1 GB, with other services on it:
 
 ```sh
 RUNA_MAX_TOTAL_LOG_MB=128 RUNA_MAX_ROOMS=64 RUNA_MAX_PEERS=16 \
-RUNA_MAX_CONNECTIONS=128 RUNA_MAX_QUEUE_KB=2048 \
+RUNA_MAX_CONNECTIONS=96 RUNA_MAX_QUEUE_KB=2048 \
 RUNA_TRUSTED_PROXY=1 RUNA_BIND=127.0.0.1:3000 RUNA_DIST=web/dist \
   ./runa-server
 ```
 
-That works out to roughly `25 + 179 + 514 + 32 ≈ 750 MB` worst case. The
+That works out to roughly `25 + 179 + 482 + 32 ≈ 718 MB` worst case. The
 connection term dominates once `RUNA_MAX_FRAME` is 1 MiB, because each
-connection may hold a queue of at least two frames and up to two frames of a
-message it has not finished sending. Drop `RUNA_MAX_CONNECTIONS` rather than
+connection may hold a queue of at least two frames and three more frames of
+buffers in the websocket layer. Drop `RUNA_MAX_CONNECTIONS` rather than
 `RUNA_MAX_QUEUE_KB`: a queue setting under two frames is raised to two frames
 anyway.
 
@@ -726,7 +730,7 @@ The worst case has a closed form, which is the point of the last two:
 ```
 peak ≈ 25 MB baseline
      + 1.4 × RUNA_MAX_TOTAL_LOG_MB      (entry overhead and allocator slack)
-     + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB + 2 × RUNA_MAX_FRAME)
+     + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB + 3 × RUNA_MAX_FRAME)
      + ~32 MB rate-limiter tables, fully saturated
 ```
 
@@ -734,13 +738,17 @@ The 1.4 factor is because the budget counts frame bytes; each log entry also
 carries a 56-byte record and its own allocation. Frames queued for a peer that
 has stopped reading are *not* retained history, so nothing else accounts for
 them, hence the per-connection byte cap rather than a frame count. Use the
-queue size after its floor of two frames. The two frames beside it are what a
-connection can hold inbound before the server sees a message: the websocket
-layer assembles a fragmented message, and reserves the next fragment's buffer
-as soon as its header arrives, each up to a little over `RUNA_MAX_FRAME`. A
-joined connection that completes no message for three minutes is closed with
-4015, so nobody can sit on those bytes indefinitely without sending anything
-(the page pings every 15 seconds). A log replay for a member who has just
+queue size after its floor of two frames. Two of the three frames beside it
+are what a connection can hold inbound before the server sees a message: the
+websocket layer assembles a fragmented message, and reserves the next
+fragment's buffer as soon as its header arrives, each up to a little over
+`RUNA_MAX_FRAME`. The third is the websocket layer's write buffer, which it
+empties but never shrinks, so it stays as large as the largest frame the
+connection has been sent. A joined connection that completes no message for
+three minutes is closed with 4015, and so is one that has not taken a frame
+the server is writing to it within three minutes, so nobody can sit on those
+bytes indefinitely (the page sends a presence update every 10 seconds and
+pings every 15). A log replay for a member who has just
 joined reads the log as the queue drains, so it holds nothing beyond the
 queue.
 
