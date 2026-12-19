@@ -6,7 +6,8 @@
 FROM --platform=$BUILDPLATFORM node:22-slim AS web-build
 WORKDIR /web
 # Copy the manifests alone first so `npm ci` is cached independently of source.
-COPY web/package.json web/package-lock.json ./
+# .npmrc comes with them: it holds ignore-scripts, and `npm ci` must see it.
+COPY web/package.json web/package-lock.json web/.npmrc ./
 RUN npm ci
 COPY web ./
 RUN npm run build
