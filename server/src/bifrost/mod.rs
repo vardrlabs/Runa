@@ -652,7 +652,15 @@ async fn run_connection(
                         conn_ok = Err(WireCode::ProtocolError);
                         break;
                     }
-                    Some(Ok(_)) => {}
+                    // Control frames do not reset the idle deadline, and with the
+                    // inbound arm read first a steady stream of them could keep
+                    // the deadline arm from ever being polled, so look here too.
+                    Some(Ok(_)) => {
+                        if idle.is_elapsed() {
+                            conn_ok = Err(WireCode::Idle);
+                            break;
+                        }
+                    }
                     Some(Err(_)) | None => break,
                 }
             }
