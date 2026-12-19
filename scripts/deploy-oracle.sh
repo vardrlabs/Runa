@@ -215,7 +215,7 @@ if [ "$ONION" = "1" ]; then
       [ "$1" = "pow" ] && echo "HiddenServicePoWDefensesEnabled 1"
       # At most 64 streams at once on one circuit, and a circuit that asks for
       # more is torn down. RUNA closes a circuit's HTTP connections past
-      # RUNA_MAX_HTTP_CONNS_PER_IP (32); the rest is room for its websockets.
+      # RUNA_MAX_HTTP_CONNS_PER_IP (16); the rest is room for its websockets.
       echo "HiddenServiceMaxStreams 64"
       echo "HiddenServiceMaxStreamsCloseCircuit 1"
       true
@@ -298,14 +298,14 @@ $SSH "MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
         if (rooms == "")  rooms = 512
         if (queue == "")  queue = 4096
         if (frame == "")  frame = 1048576
-        if (http == "")   http = 128
+        if (http == "")   http = 64
         if (http < 8)     http = 8
         if (listeners == "") listeners = (onion == "1") ? 2 : 1
         fk = frame / 1024
         if (queue < 2 * fk) queue = 2 * fk
         tombs = 64 * rooms
         if (tombs < 65536) tombs = 65536
-        http_mb = listeners * http * 192 / 1024
+        http_mb = listeners * http * 320 / 1024
         worst = 57 + 1.4 * log_mb + conns * (queue + 3 * (fk + 8)) / 1024 + tombs * 160 / 1048576 + http_mb
         n = substr(high, 1, length(high) - 1) + 0
         if (substr(high, length(high)) == "G") n *= 1024

@@ -597,3 +597,166 @@ async fn an_honest_tor_connection_is_not_delayed_behind_silent_ones() {
     assert!(started.elapsed() < Duration::from_secs(1), "answered after {:?}", started.elapsed());
     drop(silent);
 }
+
+// ---- review fixes: steady readers on Linux, and a full listener ----------
+
+/// A web root with a file of `len` bytes named `name`.
+#[cfg(target_os = "linux")]
+fn dist_file(name: &str, len: usize) -> String {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("serve-dist");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(name);
+    if std::fs::metadata(&file).map(|m| m.len() as usize).ok() != Some(len) {
+        let tmp = dir.join(format!("{name}.{}", hex::encode(random::<8>())));
+        std::fs::write(&tmp, vec![b'y'; len]).unwrap();
+        std::fs::rename(&tmp, &file).unwrap();
+    }
+    dir.to_string_lossy().into_owned()
+}
+
+/// A reader at a steady 32 KiB every 100 ms, about 320 KB/s, against a 1.5 s
+/// write limit. On Linux a socket's writer is woken only once a third of its
+/// send buffer has drained, and on loopback that buffer grows to about
+/// 2.6 MB, so without a low-water mark on the unsent part this reader goes
+/// more than two seconds between writes that move a byte and is cut, though
+/// it never stops reading (measured: cut after about 600 KB). With the mark
+/// it waits well under a second each time.
+///
+/// Linux only, where RÚNA is deployed and CI runs: on macOS's loopback a
+/// reader this slow is cut now and then with or without the mark (the socket
+/// goes several hundred milliseconds without taking a byte while the reader
+/// keeps reading), which says nothing about the server.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_reader_at_a_steady_modest_rate_is_never_cut() {
+    const LEN: usize = 6 * 1024 * 1024;
+    let c = runa_server::config::Config {
+        dist_dir: dist_file("mid.bin", LEN),
+        http_write_stall: Duration::from_millis(1500),
+        ..cfg()
+    };
+    let addr = spawn(AppState::new(c)).await;
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET /mid.bin HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut got = 0usize;
+    let mut buf = vec![0u8; 32 * 1024];
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    'outer: loop {
+        tick.tick().await;
+        let mut this_tick = 0;
+        while this_tick < buf.len() {
+            match tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf[this_tick..])).await.unwrap() {
+                Ok(0) => {
+                    got += this_tick;
+                    break 'outer;
+                }
+                Ok(n) => this_tick += n,
+                Err(e) => panic!("cut off after {} bytes: {e}", got + this_tick),
+            }
+        }
+        got += this_tick;
+    }
+    assert!(got > LEN, "the whole file and its head arrived ({got} bytes)");
+}
+
+/// The onion listener with limits of the test's choosing.
+async fn spawn_onion_with(state: AppState, limits: HttpLimits) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = onion::router(build_router(state));
+    tokio::spawn(serve::serve(onion::TorListener::new(listener), app, limits, std::future::pending()));
+    addr
+}
+
+/// A small full onion listener: 8 connections, `per_client` for one circuit,
+/// connections quiet for `quiet` may be closed to make room.
+async fn small_onion(per_client: usize, quiet: Duration) -> SocketAddr {
+    let state = AppState::new(runa_server::config::Config {
+        http_header_timeout: Duration::from_secs(30),
+        dist_dir: big_dist().0,
+        ..cfg()
+    });
+    let limits = HttpLimits {
+        max_connections: 8,
+        max_per_client: per_client,
+        evict_quiet: quiet,
+        ..HttpLimits::from_config(&state.cfg)
+    };
+    spawn_onion_with(state, limits).await
+}
+
+/// A connection on circuit `n` that sends its PROXY line and nothing else.
+async fn silent_circuit(addr: SocketAddr, n: u32) -> TcpStream {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(format!("PROXY TCP6 fc00:dead:beef:4dad::{n:x} ::1 {} 80\r\n", 1000 + n).as_bytes())
+        .await
+        .unwrap();
+    s
+}
+
+async fn version_via_tor(addr: SocketAddr, circuit: &str) -> String {
+    via_tor(addr, circuit, "GET /version HTTP/1.1\r\nHost: x.onion\r\nConnection: close\r\n\r\n").await
+}
+
+#[tokio::test]
+async fn a_full_listener_makes_room_by_closing_a_connection_that_has_gone_quiet() {
+    let addr = small_onion(8, Duration::from_millis(300)).await;
+    let mut held = Vec::new();
+    for n in 1..=8 {
+        held.push(silent_circuit(addr, n).await);
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let res = version_via_tor(addr, "fc00:dead:beef:4dad::f1").await;
+    assert!(res.starts_with("HTTP/1.1 200"), "a newcomer is served by a full listener: {res:?}");
+    let mut closed = 0;
+    for s in &mut held {
+        if read_until_closed(s, Duration::from_millis(200)).await.1 {
+            closed += 1;
+        }
+    }
+    assert_eq!(closed, 1, "one quiet connection made room");
+}
+
+#[tokio::test]
+async fn downloads_nobody_reads_give_way_to_a_newcomer() {
+    let addr = small_onion(8, Duration::from_millis(300)).await;
+    let mut held = Vec::new();
+    for n in 1..=8 {
+        held.push(unread_download(addr, &format!("PROXY TCP6 fc00:dead:beef:4dad::{n:x} ::1 9 80\r\n"), "").await);
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let res = version_via_tor(addr, "fc00:dead:beef:4dad::f2").await;
+    assert!(res.starts_with("HTTP/1.1 200"), "{res:?}");
+    drop(held);
+}
+
+#[tokio::test]
+async fn a_full_listener_refuses_a_newcomer_while_every_connection_is_busy() {
+    let addr = small_onion(8, Duration::from_secs(30)).await;
+    let mut held = Vec::new();
+    for n in 1..=8 {
+        held.push(silent_circuit(addr, n).await);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let res = version_via_tor(addr, "fc00:dead:beef:4dad::f3").await;
+    assert!(res.is_empty(), "nobody has been quiet long enough to give way: {res:?}");
+    drop(held);
+}
+
+#[tokio::test]
+async fn a_client_at_its_share_cannot_make_room_for_itself() {
+    let addr = small_onion(2, Duration::from_millis(300)).await;
+    let mut held = Vec::new();
+    // Circuit 1 holds its share of two; six other circuits fill the rest.
+    held.push(silent_circuit(addr, 1).await);
+    held.push(silent_circuit(addr, 1).await);
+    for n in 2..=7 {
+        held.push(silent_circuit(addr, n).await);
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let mut more = silent_circuit(addr, 1).await;
+    assert!(read_until_closed(&mut more, Duration::from_millis(500)).await.1, "circuit 1 is at its share");
+    let res = version_via_tor(addr, "fc00:dead:beef:4dad::f4").await;
+    assert!(res.starts_with("HTTP/1.1 200"), "another circuit is served: {res:?}");
+    drop(held);
+}

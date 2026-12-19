@@ -700,9 +700,9 @@ the shared half again.
 | `RUNA_MAX_CONFIG_BLOB` | `4096` | Bytes of encrypted room config held for the room's life |
 | `RUNA_MAX_CONNECTIONS` | `1024` | Concurrent sockets, process-wide. The per-IP limit bounds one address; this bounds the sum |
 | `RUNA_MAX_CONNS_PER_IP` | `64` | Concurrent sockets one address may hold, at most a quarter of `RUNA_MAX_CONNECTIONS`. Offices and mobile carriers put many people behind one address |
-| `RUNA_MAX_HTTP_CONNECTIONS` | `128` | HTTP connections each listener serves at once, from accept until the answer is out or the connection becomes a websocket. Past it a new connection is closed at once. The onion listener has its own, so a flood on one listener leaves the other serving |
-| `RUNA_MAX_HTTP_CONNS_PER_IP` | `32` | HTTP connections one client may hold on a listener, at most a quarter of `RUNA_MAX_HTTP_CONNECTIONS`. A client is an address, a Tor circuit on the onion listener, or behind a trusted proxy a forwarded address, counted by its requests in flight |
-| `RUNA_HTTP_WRITE_STALL_SECS` | `30` | How long a write to an HTTP connection may wait with nothing going out before the connection is dropped. A slow reader that keeps reading is never cut. Between 5 and 600 |
+| `RUNA_MAX_HTTP_CONNECTIONS` | `64` | HTTP connections each listener serves at once, from accept until the connection closes or becomes a websocket (a kept-alive connection waiting for its next request counts). When it is full, a newcomer takes the place of the connection that has gone longest, at least 8 s, without moving a byte, or is closed if there is none. The onion listener has its own, so a flood on one listener leaves the other serving |
+| `RUNA_MAX_HTTP_CONNS_PER_IP` | `16` | HTTP connections one client may hold on a listener, at most a quarter of `RUNA_MAX_HTTP_CONNECTIONS`. A client is an address, a Tor circuit on the onion listener, or behind a trusted proxy a forwarded address, counted by its requests in flight |
+| `RUNA_HTTP_WRITE_STALL_SECS` | `30` | How long a write to an HTTP connection may wait with nothing going out before the connection is dropped. It counts time without progress, not the length of a download: with the 128 KiB low-water mark RÚNA sets on each socket, a reader at 10 KB/s or more moves a byte every few seconds. Between 5 and 600 |
 | `RUNA_SHUTDOWN_GRACE_SECS` | `60` | On SIGTERM, how long every open room is shown a countdown before the process stops. `0` stops at once |
 | `RUNA_RESTART_KEY` | unset | 64 hex characters. Lets open rooms carry over a restart: the stopping process hands each member a ticket signed with it, and the next process, holding the same key, takes the room back from their copies. Unset, a restart ends every room. A secret; both deploy scripts generate it once into a root-only file and never rotate it |
 | `RUNA_MAX_QUEUE_KB` | `4096` | Bytes one connection may have queued but not yet written to its socket, counting 64 bytes per frame on top of its length. Floored at twice `RUNA_MAX_FRAME`, so raising the frame cap raises this too, and a setting under 2048 at the default frame is really 2048. Presence and log replay may use half of it; the other half is kept for edits and the frames a member must not miss |
@@ -722,8 +722,8 @@ RUNA_TRUSTED_PROXY=1 RUNA_BIND=127.0.0.1:3000 RUNA_DIST=web/dist \
   ./runa-server
 ```
 
-That works out to roughly `25 + 179 + 482 + 32 + 24 ≈ 742 MB` worst case,
-the last term being 128 HTTP connections on the one listener. The
+That works out to roughly `25 + 179 + 482 + 32 + 20 ≈ 738 MB` worst case,
+the last term being 64 HTTP connections on the one listener. The
 connection term dominates once `RUNA_MAX_FRAME` is 1 MiB, because each
 connection may hold a queue of at least two frames and three more frames of
 buffers in the websocket layer. Drop `RUNA_MAX_CONNECTIONS` rather than
@@ -738,7 +738,7 @@ peak ≈ 25 MB baseline
      + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB + 3 × RUNA_MAX_FRAME)
      + ~32 MB rate-limiter tables, fully saturated
      + 160 B × max(64 × RUNA_MAX_ROOMS, 65,536)   (records of ended rooms)
-     + 192 KB × RUNA_MAX_HTTP_CONNECTIONS × listeners   (2 with RUNA_ONION_BIND)
+     + 320 KB × RUNA_MAX_HTTP_CONNECTIONS × listeners   (2 with RUNA_ONION_BIND)
 ```
 
 The 1.4 factor is because the budget counts frame bytes; each log entry also

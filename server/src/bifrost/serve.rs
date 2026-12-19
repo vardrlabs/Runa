@@ -21,11 +21,17 @@
 //!   connection. Without it a client that sent a request and never read the
 //!   answer held the connection, its descriptor and its buffers (and for a
 //!   static file a second descriptor) until the process exited, and enough of
-//!   them used up the descriptor table both listeners share;
+//!   them used up the descriptor table both listeners share. Each socket gets
+//!   a low-water mark on its unsent bytes (`limit_unsent`), so on Linux a
+//!   reader who is still reading shows progress every few seconds;
 //! - each listener serves at most `Config::max_http_connections` HTTP
 //!   connections at once, and one client at most
-//!   `Config::max_http_conns_per_ip` of them. Past either, a new connection
-//!   is closed at once. A client is its address where the listener sees it
+//!   `Config::max_http_conns_per_ip` of them. A client past its share is
+//!   closed at once. On a full listener a newcomer within its share takes the
+//!   place of the connection that has gone longest without moving a byte,
+//!   once that is `EVICT_QUIET`, and is closed if there is none, so clients
+//!   that hold connections they never use cannot keep a listener full. A
+//!   client is its address where the listener sees it
 //!   directly, its Tor circuit on the onion listener, and its forwarded
 //!   address behind a trusted proxy, where it is counted per request in
 //!   flight rather than per connection, since every connection comes from
@@ -59,7 +65,8 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -74,7 +81,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::bifrost::limits::ConnGuard;
 use crate::config::Config;
@@ -91,6 +98,15 @@ pub const MAX_HEAD_BYTES: usize = 16 * 1024;
 /// by something like a very slow download of a static file.
 pub const DRAIN_LIMIT: Duration = Duration::from_secs(10);
 
+/// How long a connection must have gone without reading or writing a byte
+/// before a full listener may close it to make room for a new one. Under the
+/// 10 s header timeout, so a connection that sends nothing can be made to
+/// give way before that timeout would close it anyway; over the gap an
+/// honest visitor reading at 20 KB/s leaves between writes (about 6.5 s on
+/// Linux with `limit_unsent`'s mark), so such a visitor is not picked, and
+/// the quietest connection goes first in any case.
+pub const EVICT_QUIET: Duration = Duration::from_secs(8);
+
 /// The per-connection limits `serve` applies.
 #[derive(Clone, Copy, Debug)]
 pub struct HttpLimits {
@@ -101,6 +117,7 @@ pub struct HttpLimits {
     pub max_connections: usize,
     pub max_per_client: usize,
     pub trusted_proxy: bool,
+    pub evict_quiet: Duration,
 }
 
 impl HttpLimits {
@@ -113,6 +130,7 @@ impl HttpLimits {
             max_connections: cfg.max_http_connections,
             max_per_client: cfg.max_http_conns_per_ip,
             trusted_proxy: cfg.trusted_proxy,
+            evict_quiet: EVICT_QUIET,
         }
     }
 
@@ -183,34 +201,40 @@ where
         clients: Arc::new(ConnGuard::new(limits.max_per_client, Duration::ZERO)),
         per_request: limits.trusted_proxy && L::MAY_BE_PROXIED,
         write_stall: limits.write_stall,
+        evict_quiet: limits.evict_quiet,
+        slots: Arc::new(Semaphore::new(limits.max_connections.clamp(1, Semaphore::MAX_PERMITS))),
+        contenders: Arc::new(Semaphore::new(CONTENDERS)),
+        live: Mutex::new(HashMap::new()),
+        next_id: AtomicU64::new(0),
+        origin: Instant::now(),
+        said_full: AtomicU64::new(0),
+        max_connections: limits.max_connections,
     });
-    let slots = Arc::new(Semaphore::new(limits.max_connections.clamp(1, Semaphore::MAX_PERMITS)));
-    let mut said_full: Option<Instant> = None;
 
     loop {
         let (io, peer) = tokio::select! {
             conn = listener.accept() => conn,
             _ = signal_tx.closed() => break,
         };
-        let Ok(slot) = slots.clone().try_acquire_owned() else {
-            // Full: closed at once, so a flood costs a descriptor for no time
-            // at all. Said once a minute at most, since a flood would fill the
-            // journal otherwise.
-            drop(io);
-            if said_full.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
-                said_full = Some(Instant::now());
-                tracing::warn!(
-                    max = limits.max_connections,
-                    "HTTP connection ceiling reached on a listener; closing new connections until some finish"
-                );
-            }
-            continue;
+        // A free place, or else a place among the few that may try to make
+        // room once they have said who they are. Past both, the connection
+        // is closed at once, so a flood costs a descriptor for no time.
+        let place = match shared.slots.clone().try_acquire_owned() {
+            Ok(slot) => Place::Free(slot),
+            Err(_) => match shared.contenders.clone().try_acquire_owned() {
+                Ok(waiting) => Place::Contending(waiting),
+                Err(_) => {
+                    drop(io);
+                    shared.say_full();
+                    continue;
+                }
+            },
         };
         tokio::spawn(serve_connection::<L>(
             shared.clone(),
             io,
             peer,
-            slot,
+            place,
             signal_tx.clone(),
             close_rx.clone(),
         ));
@@ -228,6 +252,22 @@ where
     }
 }
 
+/// Connections a full listener lets finish their handshake and look for a
+/// quiet connection to replace. Small: the onion handshake takes at most
+/// two seconds, and the clearnet one none.
+const CONTENDERS: usize = 16;
+
+/// How long a newcomer waits for the place a closed connection gives back.
+/// The closed connection's task lets go of it as soon as it runs.
+const ROOM_WAIT: Duration = Duration::from_secs(2);
+
+/// A connection's place on its listener.
+enum Place {
+    Free(OwnedSemaphorePermit),
+    /// The listener was full at accept: the connection must make room.
+    Contending(OwnedSemaphorePermit),
+}
+
 /// What every connection of one listener shares.
 struct Shared {
     builder: http1::Builder,
@@ -235,13 +275,76 @@ struct Shared {
     clients: Arc<ConnGuard>,
     per_request: bool,
     write_stall: Duration,
+    evict_quiet: Duration,
+    slots: Arc<Semaphore>,
+    contenders: Arc<Semaphore>,
+    /// Every connection being served, by id, for finding the quietest when
+    /// the listener is full. A std lock: it is never held across an await,
+    /// and only for a scan of at most `max_connections` entries.
+    live: Mutex<HashMap<u64, Arc<WriteProgress>>>,
+    next_id: AtomicU64,
+    /// Where every connection's clock starts, so their quiet times compare.
+    origin: Instant,
+    /// When the listener last said it was full, in ms after `origin` plus one.
+    said_full: AtomicU64,
+    max_connections: usize,
+}
+
+impl Shared {
+    /// Said once a minute at most, since a flood would fill the journal.
+    fn say_full(&self) {
+        let now = ms_since(self.origin);
+        let last = self.said_full.load(Ordering::Relaxed);
+        if (last == 0 || now.saturating_sub(last) >= 60_000)
+            && self.said_full.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            tracing::warn!(
+                max = self.max_connections,
+                "HTTP connection ceiling reached on a listener, with no connection quiet enough to give way; \
+                 closing new connections until some finish"
+            );
+        }
+    }
+
+    /// Close the connection that has gone longest without moving a byte,
+    /// if it has gone at least `evict_quiet`. True if one was asked to go.
+    fn make_room(&self) -> bool {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let quietest = live
+            .values()
+            .filter(|p| !p.evicted.load(Ordering::Relaxed))
+            .map(|p| (p.quiet_for(), p))
+            .filter(|(q, _)| *q >= self.evict_quiet)
+            .max_by_key(|(q, _)| *q);
+        match quietest {
+            Some((_, p)) => {
+                p.evicted.store(true, Ordering::Relaxed);
+                p.abort.store(true, Ordering::Relaxed);
+                p.wake.notify_one();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Takes a connection off the live list when its task ends.
+struct Listed<'a> {
+    shared: &'a Shared,
+    id: u64,
+}
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        self.shared.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
 }
 
 async fn serve_connection<L: Accept>(
     shared: Arc<Shared>,
     io: TcpStream,
     peer: SocketAddr,
-    _slot: OwnedSemaphorePermit,
+    place: Place,
     signal_tx: watch::Sender<()>,
     _close_rx: watch::Receiver<()>,
 ) {
@@ -266,6 +369,25 @@ async fn serve_connection<L: Accept>(
             }
         }
     };
+    // A full listener: a client within its share may take the place of a
+    // connection that has gone quiet. One that holds its share already was
+    // turned away above, so no client can push others out to grow past it.
+    let _slot = match place {
+        Place::Free(slot) => slot,
+        Place::Contending(waiting) => {
+            if !shared.make_room() {
+                drop(waiting);
+                shared.say_full();
+                return;
+            }
+            match tokio::time::timeout(ROOM_WAIT, shared.slots.clone().acquire_owned()).await {
+                Ok(Ok(slot)) => slot,
+                _ => return,
+            }
+        }
+    };
+
+    limit_unsent(&io);
 
     // The router as one tower service; each request gets the peer address
     // the way `into_make_service_with_connect_info` gave it before.
@@ -288,14 +410,20 @@ async fn serve_connection<L: Accept>(
             let res: Response<Body> = answer.await?;
             Ok::<_, Infallible>(match slot {
                 None => res,
-                // Held until the answer has been written out or the
-                // connection is gone.
+                // Held until hyper has taken the last of the body, or the
+                // connection is gone. The tail of a large answer may still
+                // be in hyper's and the kernel's buffers then; the
+                // connection itself is still counted against the listener.
                 Some(slot) => res.map(|body| Body::new(HeldBody { body, _slot: slot })),
             })
         })
     });
 
-    let progress = Arc::new(WriteProgress::new());
+    let progress = Arc::new(WriteProgress::new(shared.origin));
+    let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+    shared.live.lock().unwrap_or_else(|e| e.into_inner()).insert(id, progress.clone());
+    let _listed = Listed { shared: &shared, id };
+
     let io = Watched { io, progress: progress.clone() };
     let conn = shared.builder.serve_connection(TokioIo::new(io), service).with_upgrades();
     let write_stall = shared.write_stall;
@@ -304,6 +432,8 @@ async fn serve_connection<L: Accept>(
     let mut signal_closed = pin!(signal_tx.closed());
     let mut shutting_down = false;
     loop {
+        // The sleep is worked out again whenever a stall begins (the socket
+        // wakes this task then), so the limit is counted from the stall.
         let check_in = progress.stalled_for().map_or(write_stall, |d| write_stall.saturating_sub(d));
         tokio::select! {
             result = conn.as_mut() => {
@@ -316,6 +446,12 @@ async fn serve_connection<L: Accept>(
                 shutting_down = true;
                 conn.as_mut().graceful_shutdown();
             }
+            _ = progress.wake.notified() => {
+                if progress.evicted.load(Ordering::Relaxed) {
+                    tracing::debug!("http connection went quiet on a full listener; closing it to make room");
+                    break;
+                }
+            }
             _ = tokio::time::sleep(check_in) => {
                 if progress.stalled_for().is_some_and(|d| d >= write_stall) {
                     tracing::debug!("http connection wrote nothing for the write limit; closing");
@@ -325,6 +461,51 @@ async fn serve_connection<L: Accept>(
             }
         }
     }
+}
+
+/// How much of an answer the kernel may hold unsent for one HTTP socket.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const UNSENT_LOW_WATER: i32 = 128 * 1024;
+
+/// Sets `TCP_NOTSENT_LOWAT` on an HTTP socket. Linux reports a TCP socket
+/// writable only once a third of its send buffer has drained, and on
+/// loopback, where both production listeners face their relay (Caddy, the
+/// Tor daemon), the kernel sizes that buffer at about 2.6 MB. A visitor
+/// reading steadily at 20 KB/s then went more than 30 s between writes that
+/// moved a byte, and the write limit cut them. With the mark, a write is
+/// taken only while less than `UNSENT_LOW_WATER` is waiting to be sent, and
+/// the socket is writable again as soon as it is, so at 20 KB/s progress
+/// shows every six seconds or so, and the kernel holds at most about that
+/// much of an unread answer (the cgroup charges it to the service). Bytes
+/// already in flight are not limited, so throughput is not either. It stays
+/// on the socket after a websocket upgrade, which on loopback costs nothing.
+///
+/// Linux only: it is where RÚNA is deployed. macOS's loopback behaves
+/// differently (see `a_reader_at_a_steady_modest_rate_is_never_cut`), and
+/// macOS is a development platform here.
+#[allow(unsafe_code)]
+fn limit_unsent(io: &TcpStream) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let v: libc::c_int = UNSENT_LOW_WATER;
+        // SAFETY: setsockopt on a descriptor this function borrows open, with
+        // a pointer to a live c_int and its exact size; nothing is retained.
+        let rc = unsafe {
+            libc::setsockopt(
+                io.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NOTSENT_LOWAT,
+                (&v as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            tracing::debug!(error = %io::Error::last_os_error(), "could not set TCP_NOTSENT_LOWAT");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = io;
 }
 
 /// One client's share of a listener, given back on drop.
@@ -359,7 +540,8 @@ fn too_many_in_flight() -> Response<Body> {
 }
 
 /// A response body that holds its client's share until hyper drops it,
-/// which is when the answer is complete or the connection is gone.
+/// which is when hyper has taken the last of it (some may still be waiting in
+/// hyper's and the kernel's buffers) or the connection is gone.
 struct HeldBody {
     body: Body,
     _slot: ClientSlot,
@@ -385,45 +567,74 @@ impl HttpBody for HeldBody {
     }
 }
 
-/// When a write to a connection last made progress, as its IO reports it to
-/// the connection's task.
+/// What a connection's socket reports to its task, and to a full listener
+/// looking for a connection to close.
 struct WriteProgress {
     origin: Instant,
     /// Milliseconds after `origin`, plus one, since a write has been waiting
     /// with nothing written; zero while no write is waiting.
     stalled_since: AtomicU64,
+    /// Milliseconds after `origin`, plus one, of the last read or write that
+    /// moved a byte (or of the connection's start).
+    moved_at: AtomicU64,
     /// Set when the task gives up on the connection: the socket is then reset
     /// on drop rather than closed, so the kernel does not keep the unsent
     /// answer, and keep probing a client that is not reading, after the
     /// descriptor is gone.
     abort: AtomicBool,
+    /// Set by a full listener that chose this connection to make room.
+    evicted: AtomicBool,
+    /// Wakes the task when a stall begins or the connection is chosen.
+    wake: Notify,
+}
+
+fn ms_since(origin: Instant) -> u64 {
+    u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX - 1) + 1
 }
 
 impl WriteProgress {
-    fn new() -> Self {
-        WriteProgress { origin: Instant::now(), stalled_since: AtomicU64::new(0), abort: AtomicBool::new(false) }
+    fn new(origin: Instant) -> Self {
+        WriteProgress {
+            origin,
+            stalled_since: AtomicU64::new(0),
+            moved_at: AtomicU64::new(ms_since(origin)),
+            abort: AtomicBool::new(false),
+            evicted: AtomicBool::new(false),
+            wake: Notify::new(),
+        }
     }
 
-    fn now(&self) -> u64 {
-        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX - 1) + 1
-    }
-
-    fn note(&self, result: &Poll<io::Result<usize>>) {
+    fn note_write(&self, result: &Poll<io::Result<usize>>) {
         match result {
             Poll::Pending => {
-                let _ = self.stalled_since.compare_exchange(0, self.now(), Ordering::Relaxed, Ordering::Relaxed);
+                let now = ms_since(self.origin);
+                if self.stalled_since.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                    self.wake.notify_one();
+                }
             }
-            Poll::Ready(Ok(n)) if *n > 0 => self.stalled_since.store(0, Ordering::Relaxed),
+            Poll::Ready(Ok(n)) if *n > 0 => {
+                self.stalled_since.store(0, Ordering::Relaxed);
+                self.moved_at.store(ms_since(self.origin), Ordering::Relaxed);
+            }
             Poll::Ready(_) => {}
         }
+    }
+
+    fn note_read(&self) {
+        self.moved_at.store(ms_since(self.origin), Ordering::Relaxed);
     }
 
     /// How long a write has been waiting with nothing written, if one is.
     fn stalled_for(&self) -> Option<Duration> {
         match self.stalled_since.load(Ordering::Relaxed) {
             0 => None,
-            since => Some(Duration::from_millis(self.now().saturating_sub(since))),
+            since => Some(Duration::from_millis(ms_since(self.origin).saturating_sub(since))),
         }
+    }
+
+    /// How long since a byte moved either way.
+    fn quiet_for(&self) -> Duration {
+        Duration::from_millis(ms_since(self.origin).saturating_sub(self.moved_at.load(Ordering::Relaxed)))
     }
 }
 
@@ -445,14 +656,19 @@ impl Drop for Watched {
 
 impl AsyncRead for Watched {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.io).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.progress.note_read();
+        }
+        result
     }
 }
 
 impl AsyncWrite for Watched {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.io).poll_write(cx, buf);
-        self.progress.note(&result);
+        self.progress.note_write(&result);
         result
     }
 
@@ -462,7 +678,7 @@ impl AsyncWrite for Watched {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
-        self.progress.note(&result);
+        self.progress.note_write(&result);
         result
     }
 

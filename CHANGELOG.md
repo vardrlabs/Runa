@@ -105,18 +105,32 @@ section, so this file is not documentation of the release, it is part of it.
   open kept working. Every release had this, and through the onion listener
   Tor connects straight to RÚNA, so Caddy was no buffer there. Now a write
   that makes no progress for 30 seconds drops the connection
-  (`RUNA_HTTP_WRITE_STALL_SECS`); a slow reader who is still reading is never
-  cut, however long the download takes. Each listener also serves at most 128
-  HTTP connections at once (`RUNA_MAX_HTTP_CONNECTIONS`), and one client at
-  most 32 of them (`RUNA_MAX_HTTP_CONNS_PER_IP`), so a flood on one listener
-  leaves the other serving and stays far below the descriptor limit. On the
-  onion listener a client is a Tor circuit, and the deploy now has tor tear
-  down a circuit that opens more than 64 streams at once. Behind Caddy, where
-  every connection comes from Caddy, a client is its forwarded address and
-  gets a `429` past its share of requests in flight. The memory ceiling in
-  `deploy/runa.env`, `docs/DEPLOY.md` and the server's `worst_case_mib` now
-  counts these connections. The shipped values work out to about 1679 MB with
-  the onion service on, still under `MemoryHigh=1700M`.
+  (`RUNA_HTTP_WRITE_STALL_SECS`). It counts time without progress, not the
+  length of a download: RÚNA asks the kernel to wake it once about 128 KiB of
+  the answer has gone out, so a visitor fetching the editor bundle at 10 KB/s
+  shows progress every dozen seconds or so and isn't cut. Each listener also
+  serves at most 64 HTTP connections at once (`RUNA_MAX_HTTP_CONNECTIONS`),
+  and one client at most 16 of them (`RUNA_MAX_HTTP_CONNS_PER_IP`), so a flood
+  on one listener leaves the other serving and stays far below the descriptor
+  limit. When a listener is full, a newcomer takes the place of the connection
+  that has gone longest without moving a byte, once that is eight seconds, so
+  connections that send nothing or read nothing can't keep it full. A client
+  that keeps reading a little on every one of its connections can still hold
+  its share for as long as it keeps that up. On the onion listener a client
+  is a Tor circuit, and the deploy now has tor tear down a circuit that opens
+  more than 64 streams at once. Behind Caddy, where every connection comes
+  from Caddy, a client is its forwarded address and gets a `429` past its
+  share of requests in flight. The memory ceiling in `deploy/runa.env`,
+  `docs/DEPLOY.md` and the server's `worst_case_mib` now counts these
+  connections, the part of each unsent answer the kernel holds included. The
+  shipped values work out to about 1671 MB with the onion service on, still
+  under `MemoryHigh=1700M`.
+- **One client could be counted as holding fewer connections than it did.**
+  Releasing a connection's place and taking a new one for the same address at
+  the same moment could lose the new one from the count, so a busy client
+  could drift past its share of websockets (`RUNA_MAX_CONNS_PER_IP`). Every
+  release had this; I found it with a stress test, not in the wild. The count
+  is now updated in one step.
 - **One member with extra connections could knock other members off a room.**
   The server drops a member whose outgoing queue is full, because a member
   who misses an edit or a removal would silently fall out of step. Each

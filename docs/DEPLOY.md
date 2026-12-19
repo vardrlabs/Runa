@@ -112,7 +112,7 @@ peak ≈ 25 MB baseline
      + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB + 3 × RUNA_MAX_FRAME)
      + ~32 MB rate-limiter tables, fully saturated
      + 160 B × max(64 × RUNA_MAX_ROOMS, 65,536)   (records of ended rooms)
-     + 192 KB × RUNA_MAX_HTTP_CONNECTIONS × listeners   (HTTP connections)
+     + 320 KB × RUNA_MAX_HTTP_CONNECTIONS × listeners   (HTTP connections)
 ```
 
 Two things in the connection term are easy to miss. The queue is never less
@@ -141,14 +141,18 @@ The HTTP term is for connections that have not become websockets: page
 loads, `/api` requests, and a client that asked for something and is slow to
 take it, or never takes it. Each listener serves at most
 `RUNA_MAX_HTTP_CONNECTIONS` of them, so `listeners` is 2 with the onion
-service on and 1 without. The 192 KB is the most a held connection measured
-(a static download nobody reads: hyper's buffers and the file's 64 KiB read
-buffer). Like the websocket term, it leaves out the kernel's socket buffers.
+service on and 1 without. Of the 320 KB, 192 KB is the most a held connection
+measured in the process (a static download nobody reads: hyper's buffers and
+the file's 64 KiB read buffer), and 128 KB is the unsent part of the answer
+the kernel may hold for it, which the cgroup charges to the service. RÚNA
+holds that to about 128 KB a socket with `TCP_NOTSENT_LOWAT`; without it,
+128 held downloads on Linux pinned 313 MiB of socket memory. The websocket
+term still leaves out the kernel's buffers for websockets.
 
-The shipped values, 400 MB of history, 200 concurrent websockets and 128 HTTP
-connections on each of two listeners, work out to about 1679 MB, under
-`MemoryHigh=1700M` and the `MemoryMax=2G` cap, with a little room for what
-the formula does not model.
+The shipped values, 400 MB of history, 200 concurrent websockets and 64 HTTP
+connections on each of two listeners, work out to about 1671 MB, which
+leaves about 29 MB under `MemoryHigh=1700M` and about 375 MB under the
+`MemoryMax=2G` cap for what the formula does not model.
 The server prints its own figure for whatever it was given at boot, as
 `worst_case_mib` in its resource ceiling line; check it against `MemoryHigh`
 after any change. `MemoryHigh` makes the kernel reclaim and throttle before
@@ -200,13 +204,19 @@ the last three can be set in `runa.env`:
 | Time for an `/api` request's body to arrive and its answer to be ready, once its headers are in | 10 s | `408` |
 | Time open HTTP connections get to finish when the service stops | 10 s | the process exits anyway |
 | Time a write may wait with nothing going out (`RUNA_HTTP_WRITE_STALL_SECS`) | 30 s | the connection is dropped |
-| HTTP connections each listener serves at once (`RUNA_MAX_HTTP_CONNECTIONS`) | 128 | a new connection is closed at once |
-| HTTP connections one client may hold on a listener (`RUNA_MAX_HTTP_CONNS_PER_IP`) | 32 | a new connection is closed at once, or behind a proxy the request is answered `429` |
+| HTTP connections each listener serves at once (`RUNA_MAX_HTTP_CONNECTIONS`) | 64 | the connection that has gone longest (at least 8 s) without moving a byte is closed to make room; if none has, the new connection is closed at once |
+| HTTP connections one client may hold on a listener (`RUNA_MAX_HTTP_CONNS_PER_IP`) | 16 | a new connection is closed at once, or behind a proxy the request is answered `429` |
 
-The write limit counts time without progress, not the length of a download:
-a slow reader that keeps reading takes as long as it needs, and only a client
-that has stopped reading is dropped. Thirty seconds is longer than a mobile
-handover or a congested Tor circuit stalls an honest one.
+The write limit counts time without progress, not the length of a download.
+RÚNA sets `TCP_NOTSENT_LOWAT` to 128 KiB on every HTTP socket, so a write
+moves again once about that much has gone out. Without it, Linux woke the
+writer only after a third of the socket's send buffer had drained, which on
+loopback (Caddy and the Tor daemon both reach RÚNA over loopback) is about
+870 KB, and a visitor reading steadily below about 29 KB/s was cut while
+fetching the 3.3 MB editor bundle. With it, a visitor at 20 KB/s shows
+progress every six seconds or so and at 10 KB/s every dozen; only a reader
+below about 5 KB/s comes near the 30 s. Thirty seconds is longer than a
+mobile handover or a congested Tor circuit stalls an honest one.
 
 Each listener has its own connection budget, so a flood on the onion listener
 leaves the clearnet listener serving, and the other way round, and between
@@ -217,7 +227,24 @@ onion listener, so one circuit can take a quarter of the onion listener and
 no more. Behind Caddy with `RUNA_TRUSTED_PROXY=1`, every connection comes
 from Caddy, so there the client is the forwarded address, counted by its
 requests in flight rather than its connections. `RUNA_MAX_HTTP_CONNS_PER_IP`
-defaults to a quarter of `RUNA_MAX_HTTP_CONNECTIONS` when that is below 128.
+defaults to a quarter of `RUNA_MAX_HTTP_CONNECTIONS` when that is below 64.
+A connection counts against the listener from accept until it closes or
+becomes a websocket, so a kept-alive connection waiting for its next request
+counts too.
+
+A full listener does not simply turn newcomers away: that would let four
+clients, each inside its share, keep it full by holding connections they
+never read and opening new ones when they are cut. Instead a newcomer, if its
+client is below its share, takes the place of the connection that has gone
+longest without reading or writing a byte, once that is at least 8 s. A
+connection that sends nothing, or has stopped reading its answer, is quiet
+from the start; an honest visitor reading even slowly moves bytes every few
+seconds, and a client already at its share cannot push others out to grow.
+What is left: a client that keeps reading a little on every connection,
+enough to move a byte every few seconds on each, can still hold its share of
+the listener for as long as it keeps paying that bandwidth, and four such
+clients can keep the listener busy. Over Tor that costs them four circuits
+and a steady stream of reads on each.
 
 A websocket leaves these limits once it is upgraded; the per-connection frame
 and byte limits, the websocket caps and the websocket layer's own write limit
@@ -337,7 +364,7 @@ What the option does, and nothing else:
   the deploy says so and carries on without it.
 - `HiddenServiceMaxStreams 64` with `HiddenServiceMaxStreamsCloseCircuit 1`
   makes tor tear down a circuit that opens more than 64 streams at once.
-  RÚNA already closes a circuit's HTTP connections past 32
+  RÚNA already closes a circuit's HTTP connections past 16
   (`RUNA_MAX_HTTP_CONNS_PER_IP`); the rest of the 64 leaves room for the
   same visitor's websockets, one per open room. A Tor Browser opens at most
   six HTTP connections to one site, so an honest visitor is far below both.

@@ -11,31 +11,36 @@ pub const DEFAULT_MAX_ROOMS: usize = 512;
 /// which is not a budget anyone can plan a host around.
 pub const DEFAULT_TOTAL_LOG_BYTES: u64 = 512 * 1024 * 1024;
 
-/// How long a write to an HTTP connection may make no progress. A reader
-/// that is still reading moves the write along every time its window opens,
-/// so this never cuts a slow download: the 3.3 MB editor bundle over a Tor
-/// circuit at 20 KB/s takes nearly three minutes and is never idle for more
-/// than a second or two. Thirty seconds without one byte leaving is longer
-/// than a mobile handover, a congested Tor circuit or a TCP retransmission
-/// backoff stalls an honest client, and nginx's equivalent is the same order
-/// (60 s). A client that has stopped reading costs a descriptor and its
-/// buffers for this long, then nothing.
+/// How long a write to an HTTP connection may make no progress. It counts
+/// time without progress, not the length of a download. With the low-water
+/// mark `serve` sets on every HTTP socket, a writer moves again once about
+/// 128 KiB has gone out, so the 3.3 MB editor bundle over a Tor circuit at
+/// 20 KB/s (nearly three minutes) shows progress every six seconds or so, and
+/// only a reader below about 5 KB/s comes near the limit. Thirty seconds
+/// without one byte leaving is longer than a mobile handover, a congested Tor
+/// circuit or a TCP retransmission backoff stalls an honest client, and
+/// nginx's equivalent is the same order (60 s). A client that has stopped
+/// reading costs a descriptor and its buffers for this long, then nothing.
 pub const DEFAULT_HTTP_WRITE_STALL: Duration = Duration::from_secs(30);
 
 /// HTTP connections each listener serves at once. A page load is one HTML
-/// page and a few dozen assets over at most six connections per browser,
+/// page and about a dozen assets over at most six connections per browser,
 /// and behind Caddy almost every answer leaves for Caddy's side of the
-/// loopback in a millisecond, so honest use sits far below this. Each held
-/// connection is counted at `HTTP_CONN_BYTES` in the memory ceiling.
-pub const DEFAULT_MAX_HTTP_CONNECTIONS: usize = 128;
+/// loopback in a millisecond, so honest use sits far below this. When it is
+/// full, a newcomer takes the place of the connection that has gone longest
+/// without moving a byte (`serve::EVICT_QUIET`). Each connection is counted
+/// at `HTTP_CONN_BYTES` in the memory ceiling, and 64 on each of two
+/// listeners is what fits the shipped deployment under its `MemoryHigh`.
+pub const DEFAULT_MAX_HTTP_CONNECTIONS: usize = 64;
 
 /// HTTP connections one client may hold on one listener. A browser opens at
-/// most six to one host; this leaves room for several people behind one
-/// address and for a burst of asset requests forwarded by a proxy over
-/// HTTP/2, while one client alone can take no more than a quarter of the
-/// listener. On the onion listener one client is one Tor circuit, so filling
-/// the listener means building circuits, which Tor's proof of work prices.
-pub const DEFAULT_MAX_HTTP_CONNS_PER_IP: usize = 32;
+/// most six to one host, and a page load's first burst through a proxy over
+/// HTTP/2 measured about eight requests; this leaves room for two or three
+/// people behind one address, while one client alone takes no more than a
+/// quarter of the listener. On the onion listener one client is one Tor
+/// circuit. A client at its share cannot push other connections out of a
+/// full listener to make room for more of its own.
+pub const DEFAULT_MAX_HTTP_CONNS_PER_IP: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -252,7 +257,9 @@ impl Config {
         {
             c.http_write_stall = Duration::from_secs(secs);
         }
-        c.max_http_connections = env("RUNA_MAX_HTTP_CONNECTIONS", c.max_http_connections);
+        // The floor `settle` keeps, applied first so the per-client default
+        // below is a quarter of the listener as it will really be.
+        c.max_http_connections = env::<usize>("RUNA_MAX_HTTP_CONNECTIONS", c.max_http_connections).max(8);
         // As for websockets: one client may take at most a quarter of the
         // listener unless told otherwise.
         let http_per_ip_default =
@@ -372,13 +379,15 @@ impl Config {
     }
 }
 
-/// What one HTTP connection can make the process hold while its answer is
-/// being written: hyper's buffers, a static file's 64 KiB read buffer, the
-/// task and its timers. 1,000 held downloads of the editor bundle measured
-/// about 175 KB each on macOS, the most of any kind of held connection
-/// (pipelined small answers measured about 50 KB). Like the websocket term,
-/// this leaves out the kernel's socket buffers.
-pub const HTTP_CONN_BYTES: u64 = 192 * 1024;
+/// What one HTTP connection can make the service hold while its answer is
+/// being written. The process: hyper's buffers, a static file's 64 KiB read
+/// buffer, the task and its timers; 1,000 held downloads of the editor bundle
+/// measured about 175 KB each on macOS, the most of any kind of held
+/// connection, so 192 KiB. The kernel: the unsent part of the answer, which
+/// the cgroup charges to the service and which `serve` holds to about
+/// 128 KiB a socket with `TCP_NOTSENT_LOWAT` (128 held downloads measured
+/// 16.5 MiB of send queue on Linux; without the mark, 316 MiB).
+pub const HTTP_CONN_BYTES: u64 = (192 + 128) * 1024;
 /// See `Config::transport_message_cap`.
 const TRANSPORT_SLACK: usize = 8 * 1024;
 /// The process before anyone connects.
@@ -554,14 +563,14 @@ mod tests {
         usual.settle();
         assert_eq!(
             (usual.http_write_stall, usual.max_http_connections, usual.max_http_conns_per_ip),
-            (Duration::from_secs(30), 128, 32),
+            (Duration::from_secs(30), 64, 16),
             "the defaults are left alone"
         );
         // Each listener counts in the memory ceiling.
         let onion = super::Config { onion_bind: Some("127.0.0.1:3080".into()), ..usual.clone() };
         assert_eq!(
             onion.worst_case_bytes() - usual.worst_case_bytes(),
-            128 * super::HTTP_CONN_BYTES,
+            64 * super::HTTP_CONN_BYTES,
             "the onion listener adds its own HTTP budget"
         );
     }
