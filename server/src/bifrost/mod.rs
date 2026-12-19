@@ -56,6 +56,19 @@ async fn floor_delay(floor: Duration) {
     tokio::time::sleep(floor).await;
 }
 
+/// The one answer to a join that does not get in before its key is accepted:
+/// the floor delay, then ERROR 4001. A missing room, a room mid-purge, a
+/// throttled room, a wrong key, a malformed JOIN and a first message that is
+/// not a JOIN at all all end here, so none of them can be told from another.
+async fn refuse_join<S>(sink: &mut S, room_id: [u8; 16], floor: Duration) -> ConnResult
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    floor_delay(floor).await;
+    let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::AuthFailed))).await;
+    Err(WireCode::AuthFailed)
+}
+
 #[derive(Deserialize, Default)]
 struct JoinBody {
     #[serde(default)]
@@ -326,65 +339,49 @@ async fn run_connection(
         return Err(WireCode::ProtocolError);
     };
 
-    // Read the first frame BEFORE revealing whether the room exists: a
-    // probe that connects and sends nothing must be indistinguishable from
-    // one aimed at a live room (both wait up to JOIN_TIMEOUT in silence).
+    // Nothing before the room lookup below may depend on whether the room
+    // exists, and nothing after it may answer differently for a missing room
+    // than for a wrong key (audit S1). Every refusal up to the key check is
+    // the same: the floor delay, then ERROR 4001, whatever the room. The one
+    // exception is a JOIN over the frame limit, which is refused with 4004
+    // before the room is looked at, so it says nothing about the room either.
     let first = match timeout(JOIN_TIMEOUT, stream.next()).await {
         Ok(Some(Ok(Message::Binary(b)))) => b,
-        _ => {
-            // Identical silence-then-close for existing and missing rooms.
-            if state.rooms.get(&room_id).is_none() {
-                floor_delay(cfg.auth_floor).await;
-                let _ = sink
-                    .send(Message::Binary(error_frame(room_id, WireCode::AuthFailed)))
-                    .await;
-                return Err(WireCode::AuthFailed);
-            }
-            return Err(WireCode::ProtocolError);
-        }
+        // A Ping, a Text frame, a Close, a broken stream or ten seconds of
+        // silence. A live room used to drop these at once, without a frame,
+        // while a missing room waited out the floor and sent 4001, so any of
+        // them told the two apart for free.
+        _ => return refuse_join(&mut sink, room_id, cfg.auth_floor).await,
     };
-    let header = Header::decode(&first);
-    let valid_join_header = matches!(
-        header,
-        Some(ref h) if h.version == VERSION && h.frame_type == FT_JOIN && h.room_id == room_id
-    );
+    if first.len() > cfg.max_frame_bytes {
+        let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::FrameTooLarge))).await;
+        return Err(WireCode::FrameTooLarge);
+    }
+    let is_join = Header::decode(&first)
+        .is_some_and(|h| h.version == VERSION && h.frame_type == FT_JOIN && h.room_id == room_id);
+    if !is_join {
+        return refuse_join(&mut sink, room_id, cfg.auth_floor).await;
+    }
+
+    // Every attempt that gets this far is charged one guess before the room
+    // is looked at, and refunded only if it gets in. The charge used to come
+    // after the lookup, so a guess at a missing id cost nothing while a guess
+    // at a live one cost a token, and an address could read which it had hit
+    // from whether its own next join, at a room it made, was refused.
+    if !state.auth_per_ip.check(&ip) {
+        return refuse_join(&mut sink, room_id, cfg.auth_floor).await;
+    }
 
     let Some(room) = state.rooms.get(&room_id) else {
-        floor_delay(cfg.auth_floor).await;
-        let _ = sink
-            .send(Message::Binary(error_frame(room_id, WireCode::AuthFailed)))
-            .await;
-        return Err(WireCode::AuthFailed);
+        return refuse_join(&mut sink, room_id, cfg.auth_floor).await;
     };
-
-    if !valid_join_header {
-        floor_delay(cfg.auth_floor).await;
-        let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::AuthFailed))).await;
-        return Err(WireCode::AuthFailed);
-    }
-    let header = header.expect("validated above");
-        #[allow(unused_variables)]
-        let header_ref = &header;
 
     // A room mid-purge is, from outside, indistinguishable from one that was
     // never here. Peers already inside learn about the purge over their live
     // socket; a new connection gets the same answer as any bad id.
     match room.current_state() {
         RoomState::Active | RoomState::Draining => {}
-        _ => {
-            floor_delay(cfg.auth_floor).await;
-            let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::AuthFailed))).await;
-            return Err(WireCode::AuthFailed);
-        }
-    }
-    if first.len() > cfg.max_frame_bytes {
-        let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::FrameTooLarge))).await;
-        return Err(WireCode::FrameTooLarge);
-    }
-    let header = Header::decode(&first).ok_or(WireCode::ProtocolError)?;
-    if header.version != VERSION || header.frame_type != FT_JOIN || header.room_id != room_id {
-        let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::ProtocolError))).await;
-        return Err(WireCode::ProtocolError);
+        _ => return refuse_join(&mut sink, room_id, cfg.auth_floor).await,
     }
 
     let join: JoinBody = serde_json::from_slice(&first[HEADER_LEN..]).unwrap_or_default();
@@ -396,9 +393,7 @@ async fn run_connection(
     // guesses at a real room id flipped the code to RateLimited, while a
     // missing id answered 4001 forever. Same code, same delay, either way.
     if !room.auth_allowed(&ip) {
-        floor_delay(cfg.auth_floor).await;
-        let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::AuthFailed))).await;
-        return Err(WireCode::AuthFailed);
+        return refuse_join(&mut sink, room_id, cfg.auth_floor).await;
     }
 
     let presented = join.auth_key.as_deref().unwrap_or("");
@@ -409,18 +404,10 @@ async fn run_connection(
     let auth_ok = auth.is_some();
     drop(presented_bytes);
 
-    if !state.auth_per_ip.check(&ip) {
-        floor_delay(cfg.auth_floor).await;
-        let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::AuthFailed))).await;
-        return Err(WireCode::AuthFailed);
-    }
-
     if !auth_ok {
         let backoff = room.record_auth_failure();
         tracing::info!(backoff_secs = backoff.as_secs(), "auth failed");
-        floor_delay(cfg.auth_floor).await;
-        let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::AuthFailed))).await;
-        return Err(WireCode::AuthFailed);
+        return refuse_join(&mut sink, room_id, cfg.auth_floor).await;
     }
     room.auth_success(&ip);
     // Only guesses count against an address. Charging successful joins too

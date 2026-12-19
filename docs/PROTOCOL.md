@@ -93,6 +93,19 @@ route.
 Wrong passphrase and missing room are deliberately the same code (4001) with
 identical timing (250 ms floor on the auth path).
 
+The same holds for everything a socket can send before its key is checked. A
+first message that is not a binary JOIN for the room in the path (a Ping, a
+Text frame, a Close, a malformed header, or nothing within 10 s) gets the floor
+delay and then 4001, whether or not the room exists. A JOIN over
+`RUNA_MAX_FRAME` is answered with 4004 at once, before the room is looked up,
+so it says nothing about the room either. Every well-formed JOIN is charged one
+attempt against the per-address limit (30 a minute) before the room is
+looked up, and the attempt is refunded only when the key is accepted, so a
+guess at a missing id costs the same as a guess at a live one. Before the fix
+for audit S1 (December 2026) a live room dropped those first messages at once,
+answered an oversized JOIN with 4004 where a missing room answered 4001, and
+charged the limit only for live rooms, and each of those told the two apart.
+
 **JOIN_ACK's expiry fields.** For an absolute expiry, `ttl.secs` is the time
 *remaining*, and `elapsed_secs` is the room's age by the server's clock. It is
 sent rather than computed by the client, so a difference between the two clocks

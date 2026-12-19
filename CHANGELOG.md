@@ -200,6 +200,20 @@ section, so this file is not documentation of the release, it is part of it.
   server could run code for anyone who could reach it over the network,
   `ws`, `cross-spawn`, `semver`, and `minimatch` through typescript-eslint.
   None of them ships in the page.
+- **The server no longer lets on whether an unlisted room exists when a
+  socket's first message is something other than a JOIN.** A wrong key and a
+  missing room have always been meant to get the same answer: 4001 after the
+  same quarter-second pause. That held for a JOIN, but not for anything else.
+  If someone holding a room id sent a Ping, a Text frame or a Close first, or
+  nothing at all for ten seconds, a live room dropped the connection at once
+  while a missing one waited and sent 4001. An oversized JOIN got 4004 at once
+  from a live room and 4001 from a missing one. And the 30-a-minute limit on
+  guesses from one address was charged only for live rooms, which someone could
+  read back by using up their own budget on rooms they made themselves. None of
+  this needed the key or cost anything, so a room could be polled to learn when
+  it ended. It never revealed anything written in a room. Every one of those
+  answers is now the same for a live room and a missing one, and a guess costs
+  the same either way. This was in every release since 0.2.0-rc.2.
 
 ## 0.5.4
 

@@ -976,3 +976,136 @@ async fn successful_joins_do_not_use_up_the_per_address_guess_limit() {
     let (_, body) = recv_json(&mut ws).await;
     assert_eq!(body["code"], 4001, "three failed guesses must still exhaust the budget");
 }
+
+/// What a client sees of a socket that never got in: the code of the first
+/// ERROR frame, if any, the close code, if any, and how long after its first
+/// message the connection ended.
+#[derive(Debug, PartialEq)]
+struct Refusal {
+    error: Option<u64>,
+    close: Option<u16>,
+    slow: bool,
+}
+
+/// Open a socket at `room_hex`, send `first` (or nothing), and read until the
+/// server ends it. `slow` is whether the end came at least `floor` after
+/// `quiet` (the time the server waits for a first message, for the silent
+/// case, and zero otherwise).
+async fn refusal(
+    server: &str,
+    room_hex: &str,
+    first: Option<Message>,
+    quiet: Duration,
+    floor: Duration,
+) -> Refusal {
+    let mut ws = connect(server, room_hex).await;
+    let started = Instant::now();
+    if let Some(m) = first {
+        ws.send(m).await.unwrap();
+    }
+    let mut error = None;
+    let mut close = None;
+    let _ = tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(m) = ws.next().await {
+            match m {
+                Ok(Message::Binary(b)) if b.len() > 32 && b[3] == 0x30 && error.is_none() => {
+                    let v: Value = serde_json::from_slice(&b[32..]).unwrap_or(Value::Null);
+                    error = v["code"].as_u64();
+                }
+                Ok(Message::Close(f)) => {
+                    close = f.map(|f| u16::from(f.code));
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    })
+    .await;
+    Refusal { error, close, slow: started.elapsed() >= quiet + floor }
+}
+
+/// A JOIN for `room_hex` whose body is padded past `size` bytes.
+fn oversized_join(room_hex: &str, size: usize) -> Message {
+    let Message::Binary(b) = join_frame(room_hex, Some(&rand_bytes_32()), &[7u8; 32]) else {
+        unreachable!()
+    };
+    let mut frame = b[..32].to_vec();
+    let body = json!({ "auth_key": B64.encode(rand_bytes_32()), "pad": "x".repeat(size) });
+    frame.extend_from_slice(body.to_string().as_bytes());
+    Message::Binary(frame.into())
+}
+
+/// The socket must not tell a live unlisted room from a missing one, however
+/// its first message is shaped (audit S1). A Ping, a Text frame, a Close or an
+/// oversized JOIN used to get an instant drop, or 4004, from a live room and
+/// 4001 after the floor from a missing one, so anyone holding an id could poll
+/// it, for free, to learn whether and until when the room was there.
+#[tokio::test]
+async fn the_first_message_cannot_tell_a_live_room_from_a_missing_one() {
+    let server = spawn_server().await;
+    let keys = create_room(&server).await;
+    let missing = hex::encode(random_room_id());
+    let floor = Duration::from_millis(100);
+
+    type Shape = (&'static str, fn(&str) -> Message);
+    let shapes: [Shape; 4] = [
+        ("ping", |_| Message::Ping(vec![1, 2, 3].into())),
+        ("text", |_| Message::Text("hello".into())),
+        ("close", |_| Message::Close(None)),
+        ("oversized join", |room| oversized_join(room, test_config().max_frame_bytes + 1024)),
+    ];
+    for (name, make) in shapes {
+        let live = refusal(&server, &keys.room_id_hex, Some(make(&keys.room_id_hex)), Duration::ZERO, floor).await;
+        let gone = refusal(&server, &missing, Some(make(&missing)), Duration::ZERO, floor).await;
+        assert_eq!(live, gone, "a first message shaped as {name} tells a live room from a missing one");
+    }
+
+    // And a socket that sends nothing at all waits out the join timeout the
+    // same way for both. The two run side by side so this costs one wait.
+    let quiet = Duration::from_secs(10);
+    let (live, gone) = tokio::join!(
+        refusal(&server, &keys.room_id_hex, None, quiet, floor),
+        refusal(&server, &missing, None, quiet, floor),
+    );
+    assert_eq!(live, gone, "silence tells a live room from a missing one");
+
+    // The room is still there and still takes the right key: none of the
+    // probes above was charged against it as a guess it could be locked by.
+    let mut ws = connect(&server, &keys.room_id_hex).await;
+    ws.send(join_frame(&keys.room_id_hex, Some(&keys.auth_key), &[9u8; 32])).await.unwrap();
+    let (ft, body) = recv_json(&mut ws).await;
+    assert_eq!(ft, 0x02, "the right key was refused after the probes: {body}");
+}
+
+/// A guess at a missing id must cost the same per-address budget as a guess
+/// at a live one (audit S1). It used to cost nothing, so an attacker could
+/// spend its budget down on rooms it made itself, guess at the target, and
+/// read from whether its own next join was refused whether the target exists.
+#[tokio::test]
+async fn a_guess_at_a_missing_room_costs_the_same_as_a_guess_at_a_live_one() {
+    let cfg = || runa_server::config::Config { auth_attempts_per_ip_per_min: 3, ..test_config() };
+    for target_is_live in [true, false] {
+        let server = spawn_server_with(cfg()).await;
+        let own = create_room(&server).await;
+        let target = if target_is_live {
+            create_room(&server).await.room_id_hex
+        } else {
+            hex::encode(random_room_id())
+        };
+        for pk in 1u8..=3 {
+            let mut ws = connect(&server, &target).await;
+            ws.send(join_frame(&target, Some(&rand_bytes_32()), &[pk; 32])).await.unwrap();
+            let (_, body) = recv_json(&mut ws).await;
+            assert_eq!(body["code"], 4001);
+        }
+        let mut ws = connect(&server, &own.room_id_hex).await;
+        ws.send(join_frame(&own.room_id_hex, Some(&own.auth_key), &[9u8; 32])).await.unwrap();
+        let (ft, body) = recv_json(&mut ws).await;
+        assert_eq!(
+            (ft, body["code"].as_u64()),
+            (0x30, Some(4001)),
+            "three guesses at a {} room left budget for a join of our own",
+            if target_is_live { "live" } else { "missing" },
+        );
+    }
+}
