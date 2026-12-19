@@ -140,6 +140,11 @@ section, so this file is not documentation of the release, it is part of it.
   down or a key hadn't arrived. Tabs on 0.5.4 and earlier read the padded
   frames as usual. The threat model and the button's tooltip now say exactly
   this.
+- **Requests to the API are held to a size and a deadline.** A request body
+  can now be at most 80 KiB, which still fits the largest restart ticket, and
+  once its headers are in, every `/api` request has ten seconds for its body to
+  arrive and its answer to go out. Until now a body could be up to 1 MiB and
+  take as long as it liked. This shipped first in 0.5.5.
 - **The limits on how fast one connection may send never limited.** Each
   connection is meant to be held to 100 frames and 1 MiB a second, with a burst
   of twice that, and closed with 4002 when it goes past. From 0.2.0 through
