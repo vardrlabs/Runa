@@ -1665,13 +1665,27 @@ impl RoomRegistry {
         if self.rooms.len() >= self.max_rooms {
             return Err(CreateError::AtCapacity);
         }
+        // The id is drawn first so the name can be claimed for it in one
+        // step: `entry` holds the name's shard while it checks and inserts.
+        // A check with `contains_key` and a later `insert` let two creates of
+        // the same name both pass the check, and both got a room (audit S8).
+        // Nothing else is locked while the entry is held, and nothing below
+        // can fail, so a claimed name always gets its room.
+        let id = random_room_id();
+        let claim = |candidate: &str| match self.names.entry(candidate.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(_) => false,
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                v.insert(id);
+                true
+            }
+        };
         let final_name = if suffix {
             // Bounded search: the suffix space is 16 bits, so an unbounded
             // loop here is a request that never returns once it saturates.
             let mut found = None;
             for _ in 0..64 {
                 let candidate = format!("{}-{}", normalized, random_suffix());
-                if !self.names.contains_key(&candidate) {
+                if claim(&candidate) {
                     found = Some(candidate);
                     break;
                 }
@@ -1680,12 +1694,11 @@ impl RoomRegistry {
                 Some(c) => c,
                 None => return Err(CreateError::NameTaken),
             }
-        } else if self.names.contains_key(&normalized) {
-            return Err(CreateError::NameTaken);
-        } else {
+        } else if claim(&normalized) {
             normalized.clone()
+        } else {
+            return Err(CreateError::NameTaken);
         };
-        let id = random_room_id();
         let room = std::sync::Arc::new(Room::with_budget(
             id,
             RoomClass::Named(final_name.clone()),
@@ -1703,8 +1716,10 @@ impl RoomRegistry {
             max_peers,
             self.log_budget.clone(),
         ));
+        // The name already leads here. Until this insert it resolves to
+        // nothing, as if it were still free, which is what a lookup in this
+        // instant would have seen anyway.
         self.rooms.insert(id, room.clone());
-        self.names.insert(final_name.clone(), id);
         Ok((room, final_name))
     }
 
@@ -1861,8 +1876,11 @@ impl RoomRegistry {
             RoomClass::Named(n) => Some(n.clone()),
             RoomClass::Unlisted => None,
         });
+        // Only while the name still leads to this room. Removing it
+        // whatever it led to unmapped a live room that held the name after
+        // the race above, and freed its name for anyone (audit S8).
         if let Some(n) = &name {
-            self.names.remove(n);
+            self.names.remove_if(n, |_, owner| owner == id);
         }
         if self.retired.len() >= self.max_retired {
             let cutoff = std::time::Instant::now() - Duration::from_secs(24 * 3600);
@@ -3244,5 +3262,79 @@ mod evict_tests {
         let h = CloseFlag::default();
         h.set(WireCode::RateLimited);
         assert_eq!(h.get(), Some(WireCode::ProtocolError), "any other code is read as a protocol error");
+    }
+}
+
+#[cfg(test)]
+mod name_claim_tests {
+    use super::*;
+
+    fn create(reg: &RoomRegistry, name: &str) -> Result<(std::sync::Arc<Room>, String), CreateError> {
+        reg.create_named(
+            name,
+            false,
+            Ttl { kind: TtlKind::IdlePeers, secs: 3600 },
+            false,
+            [1u8; 32],
+            65536,
+            3,
+            1,
+            test_salt(),
+            None,
+            1024 * 1024,
+            5,
+            32,
+        )
+    }
+
+    /// Two creates of the same name at the same moment must not both get it
+    /// (audit S8). The check and the insert were two steps, so both could
+    /// pass the check, both got a room, and the name led to whichever was
+    /// inserted last.
+    #[test]
+    fn many_creates_of_one_name_at_once_have_exactly_one_winner() {
+        const NAMES: usize = 300;
+        const RACERS: usize = 8;
+        let reg = std::sync::Arc::new(RoomRegistry::with_capacity(NAMES * RACERS));
+        let mut doubled = Vec::new();
+        for i in 0..NAMES {
+            let name = format!("race-{i}");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(RACERS));
+            let handles: Vec<_> = (0..RACERS)
+                .map(|_| {
+                    let (reg, barrier, name) = (reg.clone(), barrier.clone(), name.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        create(&reg, &name).is_ok()
+                    })
+                })
+                .collect();
+            let winners = handles.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count();
+            assert!(winners >= 1, "nobody got {name}");
+            if winners > 1 {
+                doubled.push((name, winners));
+            }
+        }
+        assert!(doubled.is_empty(), "names granted to more than one room: {doubled:?}");
+        assert_eq!(reg.room_count(), NAMES, "a losing create still made a room");
+        assert_eq!(reg.name_count(), NAMES);
+    }
+
+    /// Removing a room takes its name away only while the name still leads
+    /// to that room (audit S8). After the race above, removing either room
+    /// unmapped the name even when it pointed at the other, leaving a live
+    /// room nobody could reach by name and its name free to take.
+    #[test]
+    fn removing_a_room_leaves_its_name_alone_once_it_leads_elsewhere() {
+        let reg = RoomRegistry::new();
+        let (a, _) = create(&reg, "shared-notes").unwrap();
+        let other = [0x55u8; 16];
+        reg.names.insert("shared-notes".to_string(), other);
+        reg.remove_room(&a.id).expect("the room was live");
+        assert_eq!(reg.names.get("shared-notes").map(|v| *v), Some(other), "removing a room took a name that led elsewhere");
+
+        let (b, _) = create(&reg, "my-notes").unwrap();
+        reg.remove_room(&b.id).unwrap();
+        assert!(reg.names.get("my-notes").is_none(), "a removed room's own name must be freed");
     }
 }

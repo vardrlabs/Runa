@@ -239,6 +239,18 @@ section, so this file is not documentation of the release, it is part of it.
   id. I went through every other log line as well: none of them carries
   anything a client chose, and none logs an address. This was in every release
   since 0.2.0-rc.2.
+- **Two people creating a shared room with the same name at the same moment
+  can no longer both get it.** The server checked whether the name was free
+  and then claimed it as two separate steps, so two creates arriving together
+  could both pass the check. Both got a room, and the name led to whichever was
+  stored last, so one of them shared a name that opened the other's room and
+  refused their passphrase. Removing either room later took the name away even
+  when it led to the other one, which left a live room nobody could find by
+  name and its name free for anyone to take. It needed someone's exact name and
+  timing to the microsecond, and it never exposed what was written in a room.
+  A name is now claimed in one step, and a room takes its name with it only
+  while the name still leads to that room. This was in every release since
+  0.2.0-rc.2.
 
 ## 0.5.4
 
