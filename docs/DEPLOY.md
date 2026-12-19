@@ -186,7 +186,10 @@ address. A frame can wait for a whole frame from everyone else in the room,
 and the page allows a waiting frame two minutes, so the server caps
 `RUNA_MAX_PEERS` at what keeps that wait under 100 seconds:
 `100 × RUNA_ROOM_BYTE_RATE / (RUNA_MAX_FRAME + 88)`, about 100 people at the
-defaults. Details are in PROTOCOL.md, "Flow limits".
+defaults. When that lowers the `RUNA_MAX_PEERS` you set, the server logs a
+warning at startup with the value you set and the one it uses
+(`journalctl -u runa | grep 'RUNA_MAX_PEERS lowered'`). Details are in
+PROTOCOL.md, "Flow limits".
 
 Two variables must stay unset in production:
 

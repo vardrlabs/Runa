@@ -214,8 +214,30 @@ impl Config {
         c.restart_key = std::env::var("RUNA_RESTART_KEY")
             .ok()
             .and_then(|v| crate::runar::ticket::RestartKey::from_hex(&v));
-        c.settle();
+        c.settle_and_report();
         c
+    }
+
+    /// `settle`, as `from_env` runs it at startup, with a warning for the one
+    /// adjustment an operator could otherwise miss: a room size lowered to
+    /// keep a frame's turn within the page's allowance. A room sized for 64
+    /// would otherwise start turning people away below that with no word
+    /// anywhere. The other adjustments only raise floors the page needs.
+    pub fn settle_and_report(&mut self) {
+        let asked = self.max_peers_per_room;
+        self.settle();
+        if self.max_peers_per_room < asked {
+            tracing::warn!(
+                configured = asked,
+                effective = self.max_peers_per_room,
+                max_frame_bytes = self.max_frame_bytes,
+                room_bytes_per_sec = self.room_bytes_per_sec,
+                budget_secs = HELD_WAIT_BUDGET.as_secs(),
+                "RUNA_MAX_PEERS lowered: at this frame size and room byte rate a frame could wait longer than \
+                 budget_secs for its turn in a full room, past what the page allows; raise RUNA_ROOM_BYTE_RATE \
+                 or lower RUNA_MAX_FRAME to keep more people"
+            );
+        }
     }
 
     /// Bring the limits into a range the server and the page can both live
@@ -494,6 +516,50 @@ mod tests {
         let mut usual = super::Config::default();
         usual.settle();
         assert_eq!(usual.max_peers_per_room, 32, "the shipped room size is left alone");
+    }
+
+    /// The room-size cap above lowers RUNA_MAX_PEERS on its own. An operator
+    /// who set it must be told at startup what they asked for, what they got
+    /// and why, or a room they sized for 64 turns people away at 50 with no
+    /// word anywhere. Nothing is said when nothing was lowered.
+    #[test]
+    fn a_room_size_lowered_by_the_wait_budget_is_said_at_startup() {
+        const MIB: usize = 1024 * 1024;
+        let said = |mut c: super::Config| {
+            let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let out = buf.clone();
+            let sub = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || Captured(out.clone()))
+                .finish();
+            tracing::subscriber::with_default(sub, || c.settle_and_report());
+            let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+            (c, text)
+        };
+        let (big, text) = said(super::Config {
+            max_peers_per_room: 64,
+            max_frame_bytes: 2 * MIB,
+            bytes_per_conn_per_sec: MIB as u64,
+            room_bytes_per_sec: MIB as u64,
+            ..super::Config::default()
+        });
+        assert!(text.contains("WARN") && text.contains("RUNA_MAX_PEERS"), "nothing said: {text:?}");
+        assert!(text.contains("configured=64"), "{text}");
+        assert!(text.contains(&format!("effective={}", big.max_peers_per_room)), "{text}");
+        let (_, quiet) = said(super::Config::default());
+        assert!(!quiet.contains("RUNA_MAX_PEERS"), "warned with nothing lowered: {quiet}");
+    }
+
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]
