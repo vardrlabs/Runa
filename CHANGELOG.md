@@ -214,6 +214,19 @@ section, so this file is not documentation of the release, it is part of it.
   it ended. It never revealed anything written in a room. Every one of those
   answers is now the same for a live room and a missing one, and a guess costs
   the same either way. This was in every release since 0.2.0-rc.2.
+- **Members who stop reading can no longer hold up everyone else's restart
+  ticket.** When the server restarts, it hands every member of every open room
+  a ticket that brings the room back on the next process. It used to send them
+  one member at a time and wait up to two seconds for each, with no limit on
+  the total. Someone could fill a room of their own with connections that asked
+  for its history and then stopped reading, and each of those cost the handover
+  two seconds. On a local run with 28 such connections, 8 of 10 honest rooms
+  got their tickets 54 seconds after the countdown ended. The reference
+  deployment leaves 30 seconds between the end of the countdown and systemd
+  stopping the process, and a room whose members get no ticket ends. The
+  server now issues every ticket first and sends them all at once, waiting at
+  most two seconds in all, so a slow member only costs its own ticket. This was
+  in every release with restart tickets, from 0.5.0.
 
 ## 0.5.4
 

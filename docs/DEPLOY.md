@@ -186,6 +186,11 @@ curl -s https://runa.example.com/version
   changes it ends every open room. A crash skips the handover, so
   `Restart=on-failure` brings the service back without them — a non-zero
   restart count in `systemctl status runa` is worth investigating.
+- **The handover needs about five seconds after the countdown.** Tickets go
+  to every member at once, with at most 2 s spent on members whose
+  connections are not reading, and the process then waits up to 3 s for the
+  connections to close. `TimeoutStopSec` must cover `RUNA_SHUTDOWN_GRACE_SECS`
+  plus that; the shipped 90 s against a 60 s countdown does.
 - **The first deploy that brings the handover restarts the old binary**, which
   has never heard of tickets, so that one restart still ends open rooms. Every
   restart after it carries them over.

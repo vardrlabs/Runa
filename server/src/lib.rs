@@ -69,6 +69,11 @@ impl AppState {
 /// How often per-client limiter state that no longer limits anything is
 /// dropped. Short beside every window it serves (a minute to an hour), so a
 /// visit is remembered for at most about one window after it ends.
+/// The longest the restart handover waits for any one member's queue to take
+/// its ticket. Every member is waited for at the same time, so this is also
+/// the longest the handover waits in all.
+pub const TICKET_SEND_WAIT: Duration = Duration::from_secs(2);
+
 pub const FORGET_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl AppState {
@@ -150,11 +155,19 @@ impl AppState {
     /// back. Sent with backpressure rather than dropped on a full queue: a
     /// member who misses theirs can still rejoin once another has restored
     /// the room, but a room nobody got a ticket for is gone.
+    ///
+    /// Every ticket is issued first, then all of them are sent at once, each
+    /// member waited for up to `TICKET_SEND_WAIT`, so the whole handover takes
+    /// at most that long however many members are slow (audit S4). It used to
+    /// wait for each member in turn, and members whose queues were kept full
+    /// cost two seconds each, so a room of them kept every room after it
+    /// waiting past the deploy's stop timeout.
     pub async fn hand_over(&self) -> usize {
         let Some(key) = self.cfg.restart_key.as_ref() else {
             return 0;
         };
         let now = runar::room::unix_now();
+        let mut sends = Vec::new();
         let mut handed = 0;
         for room in self.rooms.all() {
             if !matches!(room.current_state(), runar::room::RoomState::Active) {
@@ -174,11 +187,13 @@ impl AppState {
                 continue;
             }
             let frame = crate::bifrost::restart_ticket(room.id, &ticket);
-            for tx in peers {
-                let _ = tokio::time::timeout(Duration::from_secs(2), tx.send_backpressured(frame.clone())).await;
-            }
+            sends.extend(peers.into_iter().map(|tx| (tx, frame.clone())));
             handed += 1;
         }
+        futures_util::future::join_all(sends.iter().map(|(tx, frame)| {
+            tokio::time::timeout(TICKET_SEND_WAIT, tx.send_backpressured(frame.clone()))
+        }))
+        .await;
         handed
     }
 }
@@ -192,3 +207,75 @@ pub use sha2;
 /// dependency on a version that might drift from this one.
 pub use bytes;
 
+
+#[cfg(test)]
+mod hand_over_tests {
+    use super::*;
+    use crate::runar::room::{PeerTx, Ttl, TtlKind};
+
+    fn room(state: &AppState) -> Arc<crate::runar::room::Room> {
+        state
+            .rooms
+            .create_unlisted(
+                Ttl { kind: TtlKind::IdlePeers, secs: 3600 },
+                false,
+                [1u8; 32],
+                65536,
+                3,
+                1,
+                crate::runar::room::test_salt(),
+                None,
+                1024 * 1024,
+                5,
+                32,
+            )
+            .unwrap()
+    }
+
+    /// Members whose queues never take their ticket must not hold up anyone
+    /// else's (audit S4). Each one used to cost the handover two seconds in
+    /// turn, with no overall limit, so a room of stalled members could keep
+    /// every room visited after it waiting past the deploy's stop timeout,
+    /// and those rooms got no ticket and ended.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_members_do_not_delay_anyone_elses_ticket() {
+        let cfg = crate::config::Config {
+            restart_key: Some(crate::runar::ticket::RestartKey([0x42; 32])),
+            dist_dir: "/nonexistent".into(),
+            ..crate::config::Config::default()
+        };
+        let state = AppState::new(cfg);
+
+        // Eight members whose queues have no room for a ticket and never will:
+        // their byte budget is one byte, and nobody reads their channel.
+        let stalled = room(&state);
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            stalled.add_peer(None, None, PeerTx::new(tx, 1)).unwrap();
+            held.push(rx);
+        }
+        // Four honest rooms with one member each, who read at once.
+        let mut honest = Vec::new();
+        for _ in 0..4 {
+            let r = room(&state);
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            r.add_peer(None, None, PeerTx::new(tx, 1 << 20)).unwrap();
+            honest.push(rx);
+        }
+
+        let started = tokio::time::Instant::now();
+        let handed = state.hand_over().await;
+        let took = started.elapsed();
+        assert_eq!(handed, 5, "every room with members was handed a ticket");
+        for rx in &mut honest {
+            let frame = rx.try_recv().expect("an honest member has its ticket when the handover ends");
+            assert_eq!(frame[3], crate::bifrost::frame::FT_RESTART_TICKET);
+        }
+        assert!(
+            took <= TICKET_SEND_WAIT + Duration::from_millis(100),
+            "the handover took {took:?} with eight stalled members; it is meant to wait for all of them at once"
+        );
+        drop(held);
+    }
+}

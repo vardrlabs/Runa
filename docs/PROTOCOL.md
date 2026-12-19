@@ -354,6 +354,14 @@ members had shredded.
   anyone has restored the room.
 - Only members connected when the process stopped are handed tickets. A room
   with nobody in it at that moment still ends, as before.
+- Every ticket is issued first, then all of them are sent at once. The
+  process waits up to 2 s for any member whose outbound queue has no room for
+  its ticket, all such members at the same time, so the whole handover takes
+  at most that long however many members are slow. A member whose queue stays
+  full that long gets no ticket and ends with the process. Before the fix for
+  audit S4 (December 2026) members were waited for one at a time, so members
+  whose queues were kept full could delay every room after theirs past the
+  service's stop timeout.
 - Tickets are bearer tokens for recreating a room, not for entering one: the
   restored room holds the old verifier, so joining still takes the key.
 
