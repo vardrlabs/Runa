@@ -317,9 +317,17 @@ What that buys, exactly:
   approval, and eight identities can each keep a request open and fill every
   place a member holds. A copy of another member's public key can refuse or
   leave the same way, though it cannot open a request because it cannot sign
-  one, and it looks like that member's second tab. So removal by unanimous vote
-  works against someone who hasn't prepared a second identity, and it doesn't
-  work against a member who is determined to stay. What a removal guarantees
+  one, and it looks like that member's second tab. Connections that come and
+  go under other signing keys change the list of people every member checks a
+  request against, so a stream of joins and leaves can delay a request or keep
+  one from starting until it stops, the same as anyone arriving or leaving at
+  the wrong moment. Opening and closing connections under their own key
+  doesn't do that: a request's list leaves out every connection holding the
+  key of the person it would remove, since none of those are asked. So
+  removal by unanimous vote works against someone who only uses their own
+  identity, however many connections they open under it, and it doesn't work
+  against a member who is determined to stay and joins or churns under other
+  identities. What a removal guarantees
   once it lands is unchanged: the removed person's old link or passphrase no
   longer opens the room, and nothing written afterwards reaches them. Changing
   the link while the unwanted person isn't connected isn't affected by any of

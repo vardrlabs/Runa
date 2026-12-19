@@ -2,7 +2,7 @@ import { verifyPayload } from "../crypto/identity";
 import { algForPubkey } from "../crypto/kx";
 import type { RosterEntry } from "../shred/roster";
 import { MAX_DEADLINE_MS, type Ballot, type EvictRequest, type EvictVote } from "./frame";
-import { bytesEqual as eq, hexOf, keyDigest, rosterDigest, voteStatement } from "./statement";
+import { bytesEqual as eq, hexOf, keyDigest, rosterDigest, voteStatement, withoutTarget } from "./statement";
 
 /// The vote to remove someone or change the link (PROTOCOL.md amendment K).
 /// UNANIMOUS among everyone in the roster frozen at the request, the target
@@ -232,15 +232,12 @@ export class EvictMachine {
   private open(req: EvictRequest, targetKeyDigest: Uint8Array | null, proposer: Uint8Array, roster: RosterEntry[]): void {
     // The target, and any other connection holding its signing key (an
     // earlier connection of the same tab not yet gone), neither vote nor get
-    // the new way in.
-    const targetKey = req.target ? req.targetKey : null;
+    // the new way in. The same list the request's roster digest covers.
     this.p = {
       request: req,
       targetKeyDigest: targetKeyDigest ? targetKeyDigest.slice() : null,
       proposer: proposer.slice(),
-      policySet: roster.filter(
-        (r) => !(req.target && eq(r.peerId, req.target)) && !(targetKey && r.pubkey && eq(r.pubkey, targetKey)),
-      ),
+      policySet: withoutTarget(roster, req.target, req.target ? req.targetKey : null),
       deadlineAt: this.d.now() + req.deadline,
       approvedAt: null,
     };
@@ -309,7 +306,12 @@ export class EvictMachine {
     const me = this.d.me();
     const myKey = this.d.myKey();
     if (!me || !roster.some((r) => eq(r.peerId, me) && r.pubkey !== undefined && eq(r.pubkey, myKey))) return "roster-mismatch";
-    if (!eq(await rosterDigest(roster), req.roster)) return "roster-mismatch";
+    // The digest covers the roster without the target and every other entry
+    // holding its key, exactly the list `open` freezes as the policy set:
+    // connections the target opens and closes under its own key never vote,
+    // so they never make the proposer's list and this member's differ.
+    // Anyone else joining or leaving still does.
+    if (!eq(await rosterDigest(withoutTarget(roster, req.target, req.target ? req.targetKey : null)), req.roster)) return "roster-mismatch";
     // The proposer signed the digest of the key the roster shows for the
     // target (checked above to equal `req.targetKey`), so a commit carrying
     // its signature names that key to the server.
@@ -421,7 +423,8 @@ export class EvictMachine {
   }
 
   /// Whether a commit's votes are exactly what the policy needed: every
-  /// member of the roster the request froze, without the target, each with a
+  /// member of the roster the request froze, without the target and every
+  /// entry holding its signing key, each with a
   /// valid signature, and nobody else; and whether it names the target's key
   /// as the request did (SHA-256 of `request.targetKey`). That holds for any
   /// request this member opened under the current root, not only the one

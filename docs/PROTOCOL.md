@@ -551,6 +551,10 @@ only make prompts come and go. The target can still block its
 own removal another way: a connection it opened under another signing key before
 the request is a member whose approval is needed like any other, so it can
 refuse or leave, and eight such identities can fill every place a member holds.
+Connections that come and go under other signing keys also change every
+member's roster hash, so a stream of them can delay a request or keep it from
+starting, as any join or leave during a request can. Its own connections
+cannot, because the roster hash leaves them out.
 The threat model states what follows from this.
 
 *The new way in.* The proposer makes it before asking. For a private room it is
@@ -605,7 +609,8 @@ EVICT_REQUEST { "type": "EVICT_REQUEST", "id": bstr(16),
                 "targetKey": bstr      the target's signing key as sent in its JOIN,
                                        empty for a link change,
                 "verifier": bstr(32),
-                "roster": bstr(32)     SHA-256 of the canonical roster bytes,
+                "roster": bstr(32)     SHA-256 of the canonical roster bytes
+                                       of the roster without the target,
                 "policy": "UNANIMOUS",
                 "deadline": u32        milliseconds, at most 120 000,
                 "sig": bstr(64) }
@@ -636,7 +641,22 @@ A member accepts a request only from a member in its roster, only if the root
 it names is the root of its own keyring, and only if it names a target in its
 roster with the signing key the roster shows for it, with a roster hash equal
 to its own, with itself in that roster under its own signing key, and with a
-valid signature over the digest of the target's key. It signs an approval
+valid signature over the digest of the target's key.
+
+The roster hash a request carries, and the one each member compares it with,
+covers the roster without the target: the canonical roster bytes of the shred
+machine, taken over every entry except the named peer and every other entry
+holding the target's signing key. That is exactly the list the request
+freezes as the members whose approval it needs. A link change names nobody and
+covers every entry. So connections the target opens and closes under its own
+signing key while a request is made or read change neither the proposer's hash
+nor any member's, and cannot keep a request from starting; they never vote
+anyway. Anyone else joining or leaving between the proposer's snapshot and a
+member's check still changes the hash, and that member refuses the request.
+The proposer sends nothing if, while it builds the request, its roster without
+the target changes or the named peer is no longer listed under the key it
+names. The server reads no roster hash, and its own count already leaves out
+every connection holding the target's key. It signs an approval
 only over that same digest. It counts an approval only from a member whose
 approval the request needs, and only once. A REJECT carries no signature: the
 relay's sender envelope already binds who sent it, and under UNANIMOUS any

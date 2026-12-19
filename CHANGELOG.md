@@ -30,9 +30,10 @@ section, so this file is not documentation of the release, it is part of it.
   they can't block it by keeping a request of their own open, from one tab or
   several, because several requests can be open at once and all of theirs
   together take one place. Someone who has asked can close the dialog and still
-  answer everyone else's requests while their own is open. A member who is
-  determined to stay can still block their own removal, though, and the threat
-  model says how. A tab still
+  answer everyone else's requests while their own is open. Reconnecting extra
+  tabs under their own key doesn't stop a request from starting either. A
+  member who is determined to stay can still block their own removal, though,
+  with a second identity, and the threat model says how. A tab still
   running an earlier version can't vote, so
   nothing can be removed or changed while one is open until it's reloaded. The
   person who asks makes the new link first, or for a shared room types or

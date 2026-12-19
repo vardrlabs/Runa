@@ -2326,3 +2326,181 @@ describe("the record of seen requests keeps what an open vote or a late echo nee
     }
   });
 });
+
+describe("the person being removed cannot stop a removal by churning connections under their own key (audit V4)", () => {
+  /// Another connection of `of`'s tab: its signing key, a peer id and join
+  /// sequence of its own, as the server lists a reconnect or a second tab.
+  /// With `fresh`, a connection under a new signing key instead: a second
+  /// identity.
+  async function connection(hub: Hub, of: Peer, fresh = false): Promise<Peer> {
+    const seq = nextSeq++;
+    const { content, chain } = await rootKeys();
+    const identity = fresh ? await generateIdentity() : of.identity;
+    const p = new Peer(hub, crypto.getRandomValues(new Uint8Array(16)), seq, identity, await generateKx(), await Keyring.fromRoot(0, content, chain));
+    p.keyHex = hexOf(await keyDigest(identity.publicKeyRaw));
+    return p;
+  }
+
+  /// Hands each held sealed frame to everyone connected now, then lets the
+  /// hub relay as usual again.
+  async function release(hub: Hub, held: { from: Peer; ft: number; pt: Uint8Array }[], relay: Hub["sealed"]): Promise<void> {
+    hub.sealed = relay;
+    for (const f of held.splice(0)) for (const p of hub.peers) if (p !== f.from) await p.ev.receiveFrame(f.ft, f.from.id, f.pt);
+    await hub.flush();
+  }
+
+  it("the proposer still sends when the target's connections come and go while the request is made", async () => {
+    const { hub, peers } = await room(3);
+    const [a, b, c] = peers;
+    const x1 = await connection(hub, c);
+    const x2 = await connection(hub, c);
+    hub.peers.push(x1);
+    const cfg = a.config;
+    Object.defineProperty(a, "config", {
+      get: () => {
+        // Mid-build: one of c's connections leaves and another joins.
+        hub.peers = hub.peers.filter((p) => p !== x1);
+        if (!hub.peers.includes(x2)) hub.peers.push(x2);
+        return cfg;
+      },
+    });
+    expect(await a.ev.propose(c.view(), newLinkWayIn())).toBeNull();
+    await hub.flush();
+    expect(b.refusals).toEqual([]);
+    expect(b.prompts).toHaveLength(1);
+    await answer(b, "APPROVE");
+    await hub.flush();
+    expect(hub.epoch).toBe(1);
+    for (const p of [a, b]) {
+      expect(p.keyring.rootEpoch).toBe(1);
+      expect(p.states.at(-1)).toBe("DONE");
+    }
+    // Only b is handed the new link; c and its other connection are closed.
+    const commit = decodeCommit(hub.captured[0].body)!;
+    expect(commit.tail.wraps.map((w) => hexOf(w.p))).toEqual([hexOf(b.id)]);
+    expect(commit.clear.votes.map((v) => hexOf(v.voter)).sort()).toEqual([hexOf(a.id), hexOf(b.id)].sort());
+    expect(c.removed).toBe(true);
+    expect(x2.removed).toBe(true);
+    expect(x2.keyring.rootEpoch).toBe(0);
+  });
+
+  it("does not send when the named connection itself left while the request was made, since every member would not find it", async () => {
+    const { hub, peers } = await room(3);
+    const [a, b, c] = peers;
+    hub.peers.push(await connection(hub, c));
+    const cfg = a.config;
+    Object.defineProperty(a, "config", {
+      get: () => {
+        hub.peers = hub.peers.filter((p) => p !== c);
+        return cfg;
+      },
+    });
+    const way = newLinkWayIn();
+    expect(await a.ev.propose(c.view(), way)).toBe("roster-changed");
+    expect(way.secret.every((x) => x === 0)).toBe(true);
+    expect(hub.sent).toHaveLength(0);
+    expect(b.prompts).toHaveLength(0);
+  });
+
+  it("members still take the request when the target's connections changed between its sending and their reading it", async () => {
+    const { hub, peers } = await room(4);
+    const [a, b, d, c] = peers;
+    const x1 = await connection(hub, c);
+    const x2 = await connection(hub, c);
+    hub.peers.push(x1);
+    const relay = hub.sealed.bind(hub);
+    const held = holdFrames(hub);
+    expect(await a.ev.propose(c.view(), newLinkWayIn())).toBeNull();
+    const req = decodeRequest(held[0].pt)!;
+    // The proposer's roster held x1; by the time b and d read the request,
+    // x1 has gone and x2 has joined.
+    hub.leave(x1);
+    hub.peers.push(x2);
+    await hub.flush();
+    await release(hub, held, relay);
+    for (const p of [b, d]) {
+      expect(p.refusals).toEqual([]);
+      expect(p.prompts).toHaveLength(1);
+      // The frozen set is the same on every side: everyone but c's key.
+      expect(p.ev.requestFor(req.id)!.policySet.map((r) => hexOf(r.peerId))).toEqual([a, b, d].map((q) => hexOf(q.id)));
+    }
+    // x2 leaving during the vote ends nothing, since it is not asked.
+    hub.leave(x2);
+    await hub.flush();
+    for (const p of [a, b, d]) expect(p.states.at(-1)).toBe("VOTING");
+    hub.peers.push(x1);
+    await answer(b, "APPROVE");
+    await answer(d, "APPROVE");
+    await hub.flush();
+    expect(hub.epoch).toBe(1);
+    for (const p of [a, b, d]) {
+      expect(p.refusals).toEqual([]);
+      expect(p.keyring.rootEpoch).toBe(1);
+      expect(p.applied).toHaveLength(1);
+    }
+    const commit = decodeCommit(hub.captured[0].body)!;
+    expect(commit.tail.wraps.map((w) => hexOf(w.p)).sort()).toEqual([hexOf(b.id), hexOf(d.id)].sort());
+    expect(c.removed).toBe(true);
+    expect(x1.removed).toBe(true);
+    expect(x1.applied).toHaveLength(0);
+  });
+
+  it("forty requests in a row all open while the target keeps reconnecting extra connections", async () => {
+    const { hub, peers } = await room(3);
+    const [a, b, c] = peers;
+    const pool = await Promise.all(Array.from({ length: 6 }, () => connection(hub, c)));
+    let turn = 0;
+    /// One join or leave of one of c's extra connections.
+    const churnOnce = (): void => {
+      const x = pool[turn++ % pool.length];
+      if (hub.peers.includes(x)) hub.leave(x);
+      else hub.peers.push(x);
+    };
+    const cfg = a.config;
+    Object.defineProperty(a, "config", {
+      get: () => {
+        churnOnce();
+        return cfg;
+      },
+    });
+    const relay = hub.sealed.bind(hub);
+    let opened = 0;
+    for (let i = 0; i < 40; i++) {
+      const held = holdFrames(hub);
+      const r = await a.ev.propose(c.view(), newLinkWayIn());
+      churnOnce();
+      churnOnce();
+      await hub.flush();
+      await release(hub, held, relay);
+      if (r === null && b.ev.openRequests().length === 1) opened += 1;
+      // a withdraws it, so the next one can be asked.
+      await a.ev.cancel();
+      await hub.flush();
+    }
+    expect(opened).toBe(40);
+    expect(b.refusals.filter((x) => x === "roster-mismatch")).toEqual([]);
+  });
+
+  it("a connection under another signing key still changes the roster, so it is the second-identity case", async () => {
+    const { hub, peers } = await room(3);
+    const [a, b, c] = peers;
+    const relay = hub.sealed.bind(hub);
+    const held = holdFrames(hub);
+    expect(await a.ev.propose(c.view(), newLinkWayIn())).toBeNull();
+    hub.peers.push(await connection(hub, c, true));
+    await release(hub, held, relay);
+    expect(b.refusals).toEqual(["roster-mismatch"]);
+    expect(b.prompts).toHaveLength(0);
+  });
+
+  it("a link change still covers everyone, so any join or leave refuses it as before", async () => {
+    const { hub, peers } = await room(3);
+    const [a, b, c] = peers;
+    const relay = hub.sealed.bind(hub);
+    const held = holdFrames(hub);
+    expect(await a.ev.propose(null, newLinkWayIn())).toBeNull();
+    hub.peers.push(await connection(hub, c));
+    await release(hub, held, relay);
+    expect(b.refusals).toEqual(["roster-mismatch"]);
+  });
+});

@@ -26,7 +26,7 @@ import {
 } from "./frame";
 import { COMMIT_WAIT_MS, EvictMachine, SeenRequests, type EvictState, type Guard, type Proposal } from "./machine";
 import { decodeWayIn, deriveReRoot, encodeWayIn, wayInHolds, wipeWayIn, type ReRootKeys, type WayIn, type WayKind } from "./reroot";
-import { bytesEqual as eq, hexOf, keyDigest, rosterDigest, voteStatement } from "./statement";
+import { bytesEqual as eq, hexOf, keyDigest, rosterDigest, voteStatement, withoutTarget } from "./statement";
 
 /// Removing someone and changing the link, for one session (PROTOCOL.md
 /// amendment K). Everything that touches the network, the clock or the rest
@@ -464,7 +464,9 @@ export class EvictCoordinator {
         target: targetId,
         targetKey,
         verifier: keys.verifier,
-        roster: await rosterDigest(members),
+        // Without the target and its other connections, as every member
+        // checks it, so the target's own churn does not change it.
+        roster: await rosterDigest(withoutTarget(members, targetId, targetKey)),
         policy: "UNANIMOUS",
         deadline: deadlineMs,
         sig,
@@ -475,8 +477,17 @@ export class EvictCoordinator {
       if (this.dead || !meNow || !eq(meNow, me)) return "failed";
       if (this.pending !== null || this.overBounds(myKey) || this.d.keyring.rootEpoch !== root) return "busy";
       // Someone joined or left meanwhile: every member would refuse the
-      // request's roster digest, so it is not sent.
-      if (!eq(canonicalRosterBytes(this.d.members()), canonicalRosterBytes(members))) return "roster-changed";
+      // request's roster digest, so it is not sent. Connections under the
+      // target's key coming and going are not counted, since the digest
+      // leaves them out; the named target itself must still be listed under
+      // that key, or every member would refuse it as an unknown target.
+      const now = this.d.members();
+      if (!eq(canonicalRosterBytes(withoutTarget(now, targetId, targetKey)), canonicalRosterBytes(withoutTarget(members, targetId, targetKey)))) {
+        return "roster-changed";
+      }
+      if (targetId && !now.some((m) => eq(m.peerId, targetId) && m.pubkey !== undefined && targetKey !== null && eq(m.pubkey, targetKey))) {
+        return "roster-changed";
+      }
       const machine = this.newMachine();
       machine.start(req, me, members, targetKeyDigest);
       const v: Vote = { id: id.slice(), machine, reported: "IDLE", mine: true, key: myKey.slice() };

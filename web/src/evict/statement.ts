@@ -50,10 +50,26 @@ export async function keyDigest(pubkey: Uint8Array): Promise<Uint8Array> {
 }
 
 /// SHA-256 of the canonical roster bytes the shred machine hashes, as raw
-/// bytes: what a request carries so every member can see it was made with
-/// the same list of people.
+/// bytes. A request carries it over `withoutTarget` of the roster, so every
+/// member can see it was made with the same list of people.
 export async function rosterDigest(roster: RosterEntry[]): Promise<Uint8Array> {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", canonicalRosterBytes(roster) as BufferSource));
+}
+
+/// The roster a request covers: every entry but the named target and every
+/// other entry holding the target's signing key (its other tabs, a reconnect
+/// not yet gone). A link change names no target and covers everyone. The
+/// proposer's roster digest, every member's check of it, and the policy set
+/// each side freezes all come from this one list, so they leave out exactly
+/// the same entries, and connections the target opens and closes under its
+/// own key change none of them.
+export function withoutTarget<T extends { peerId: Uint8Array; pubkey?: Uint8Array }>(
+  roster: T[],
+  target: Uint8Array | null,
+  targetKey: Uint8Array | null,
+): T[] {
+  if (!target) return roster.slice();
+  return roster.filter((r) => !bytesEqual(r.peerId, target) && !(targetKey && r.pubkey && bytesEqual(r.pubkey, targetKey)));
 }
 
 export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
