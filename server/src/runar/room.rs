@@ -609,10 +609,11 @@ struct ShredOpened {
 }
 
 /// The latest request's record, and when a connection last left the room
-/// other than by a removal (`drop_listed`) without having acked a purge, or
-/// a join holding the room's key was last refused for a full room (`admit`). A
-/// request that passes within `SHRED_DEPARTURE_GRACE` of such a departure is
-/// recorded as reaching nobody, which voids it: the member who left was not
+/// other than by a removal (`drop_listed`) without having acked a purge, moved
+/// later by each join holding the room's key that is refused for a full room
+/// while it still counts (`admit`). A request that passes within
+/// `SHRED_DEPARTURE_GRACE` of such a departure is recorded as reaching
+/// nobody, which voids it: the member who left was not
 /// reached, will come back as a newcomer, and would otherwise not be waited
 /// for. A purge that would complete within it waits (`settle`). A connection
 /// that has acked is leaving to wipe, as every member does once it acks, and
@@ -1161,15 +1162,23 @@ impl Room {
         }
         if peers.len() >= self.max_peers {
             // Someone holding the room's key, kept out because every slot is
-            // taken, counts as a departure for the purge cohort (`Shred`): a
-            // member pushed out whose slot is then filled would otherwise be
-            // out longer than `SHRED_DEPARTURE_GRACE` and not waited for. The
+            // taken, keeps a departure's wait open for the purge cohort
+            // (`Shred`): a member pushed out whose slot is then filled would
+            // otherwise be out longer than `SHRED_DEPARTURE_GRACE` and not
+            // waited for. Pushing a member out is itself a departure, and the
             // client tries again within 20 seconds, so while it is refused
-            // the stamp stays fresh. Only an authenticated join counts. Lock
+            // the wait stays open. A refusal never opens one: with nobody
+            // gone, a link holder at the door of a full room would otherwise
+            // hold an honest purge until the members had wiped and left, then
+            // get in and stop it. Only an authenticated join counts. Lock
             // order: `epochs`, `peers`, then `shred`.
             if generation.is_some() {
                 let mut shred = self.shred.lock().unwrap();
-                shred.last_departure = Some(shred.last_departure.map_or(now, |at| at.max(now)));
+                if let Some(at) = shred.last_departure {
+                    if now.saturating_duration_since(at) < SHRED_DEPARTURE_GRACE {
+                        shred.last_departure = Some(at.max(now));
+                    }
+                }
             }
             return Err(JoinError::Full);
         }
@@ -3518,6 +3527,85 @@ mod evict_tests {
             PurgeAckStatus::AllAcked("consensus".into()),
             "A was refused 6 seconds ago and is still trying to get back in"
         );
+    }
+
+    /// A join holding the room's key, at `at`, from a connection that sends
+    /// a key-agreement key, as every current client does.
+    fn knock(r: &Room, n: u8, at: Instant) -> Result<(RosterEntry, AccessView), JoinError> {
+        let generation = r.check_auth(&OLD_AUTH).unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let kx = Some(PeerKx { pubkey: vec![4u8; 65], sig: vec![1u8; 64] });
+        r.join_at(generation, Some(key(n)), kx, PeerTx::new(tx, 1 << 20), at)
+    }
+
+    /// Review r5: B1 over many timer rounds. A keeps knocking every 19
+    /// seconds, the client's longest gap, while M holds A's slot, and every
+    /// settle waits again. When M lets A back in, the held set needs A's ack,
+    /// which A never sends.
+    #[test]
+    fn a_member_knocking_for_many_rounds_holds_the_purge_and_then_must_ack() {
+        let r = room_for(3);
+        let m = member(&r, 1, true);
+        let p = member(&r, 3, true);
+        let a = member(&r, 2, true);
+        r.remove_peer(&a.id);
+        let f = member(&r, 4, true);
+        let t = Instant::now();
+        assert_eq!(r.note_purge_ack_at("c", m.id, t), PurgeAckStatus::Pending);
+        assert_eq!(r.note_purge_ack_at("c", p.id, t), PurgeAckStatus::Pending);
+        assert!(matches!(r.note_purge_ack_at("c", f.id, t), PurgeAckStatus::Deferred(..)));
+        let mut knocked = t;
+        let mut settle_at = t + Duration::from_secs(30);
+        for _ in 0..20 {
+            while knocked + Duration::from_secs(19) <= settle_at {
+                knocked += Duration::from_secs(19);
+                assert_eq!(knock(&r, 2, knocked).err(), Some(JoinError::Full));
+            }
+            match r.settle_purge_at("c", settle_at) {
+                PurgeAckStatus::Deferred(_, after) => settle_at += after,
+                other => panic!("a round settled as {other:?} while A was knocking"),
+            }
+        }
+        // M frees the slot and A gets in.
+        r.remove_peer(&f.id);
+        let _a2 = knock(&r, 2, settle_at).unwrap();
+        assert_ne!(
+            r.settle_purge_at("c", settle_at + Duration::from_secs(40)),
+            PurgeAckStatus::AllAcked("c".into()),
+            "A is back and has not acked"
+        );
+    }
+
+    /// Review r5 I1: an honest purge of a full room, with someone holding
+    /// the link (never in the vote, or a member's second tab) retrying at the
+    /// door. Nobody left, so the refusal opens no wait: the last ack purges at
+    /// once, as it would have with nobody knocking. Were it held, the members
+    /// would wipe and leave, the knocker would get in during the wait, and
+    /// the purge would never happen.
+    #[test]
+    fn a_refusal_with_nobody_gone_does_not_hold_an_honest_purge() {
+        let r = room_for(2);
+        let x = member(&r, 1, true);
+        let y = member(&r, 3, true);
+        let t = Instant::now() + Duration::from_secs(1);
+        assert_eq!(knock(&r, 9, t - Duration::from_secs(5)).err(), Some(JoinError::Full));
+        assert_eq!(r.note_purge_ack_at("v", x.id, t), PurgeAckStatus::Pending);
+        assert_eq!(r.note_purge_ack_at("v", y.id, t), PurgeAckStatus::AllAcked("v".into()));
+    }
+
+    /// A refusal keeps a departure's wait open; it never opens one, and once
+    /// a departure is 30 seconds old a refusal does not bring it back.
+    #[test]
+    fn a_refusal_after_the_departure_wait_has_run_does_not_reopen_it() {
+        let r = room_for(2);
+        let x = member(&r, 1, true);
+        let gone = member(&r, 2, true);
+        r.remove_peer(&gone.id);
+        let y = member(&r, 3, true);
+        let t = Instant::now() + SHRED_DEPARTURE_GRACE + Duration::from_secs(5);
+        assert_eq!(knock(&r, 9, t - Duration::from_secs(2)).err(), Some(JoinError::Full));
+        assert_eq!(r.note_purge_ack_at("v", x.id, t), PurgeAckStatus::Pending);
+        assert_eq!(r.note_purge_ack_at("v", y.id, t), PurgeAckStatus::AllAcked("v".into()));
     }
 
     /// A connection a commit removes on purpose cannot come back under the

@@ -131,9 +131,10 @@ section, so this file is not documentation of the release, it is part of it.
   shared sending budget in the entry above now stops the flood itself, and
   this wait covers a member who drops out for any other reason, such as a
   bad link. Filling the room so the person who
-  left is turned away does not keep them out of the count: a join refused
-  because the room is full also holds the purge, so a full room can delay an
-  honest purge by up to 30 seconds. Someone who can keep a member out for
+  left is turned away does not keep them out of the count: while they keep
+  being turned away because the room is full, the purge keeps waiting.
+  Someone turned away from a full room when nobody has left does not hold
+  back an honest purge. Someone who can keep a member out for
   longer than 30 seconds in another way, by using up the connections one
   address or the whole server may hold, can still purge without them.
 - **One member could purge a room alone once the others had reconnected.**
@@ -156,7 +157,8 @@ section, so this file is not documentation of the release, it is part of it.
   agree. A request now counts for three minutes instead of an hour. Two edges
   remain, and both have been there since 0.5.0. Within those three minutes, a
   member who was alone at its own request, with nobody having left in the 30
-  seconds before, can still purge alone, because someone who arrives during a
+  seconds before or kept being turned away from the full room since, can
+  still purge alone, because someone who arrives during a
   vote never sees it. And someone with the link can still keep a room open
   that the others voted to shred, by sending a request of their own during
   the vote; the others' pages wipe and the server's copy stays.
