@@ -446,25 +446,32 @@ zeroized, which is why client wipe ends in realm destruction via hard
 navigation. `zeroize` narrows a window; it does not close a door.
 
 A hostile member can write a document that is expensive to draw. Parsing
-markdown takes time that grows with the square of the input for some
-shapes (long runs of emphasis markers, large tables, lazy block quotes,
-deep lists), and up to 0.5.4 the preview drew the whole document on the
-page's thread after every change, so 50 KB froze every member's tab for
-about 7 seconds and 100 KB for about 40, on every later edit and every join.
-A frozen tab could not answer a vote either, including a vote to remove the
+markdown takes time that grows with the square of the input for some shapes
+(long runs of emphasis markers, large tables, lazy block quotes, deep
+lists), and up to 0.5.4 the preview drew the whole document on the page's
+thread after every change, so 50 KB froze every member's tab for about 7
+seconds and 100 KB for about 40, on every later edit and every join. A
+frozen tab could not answer a vote either, including a vote to remove the
 member who wrote it. The preview now draws in a Web Worker
 (`web/src/render/worker.ts`) with a budget of 1.5 seconds; past that the
 worker is stopped and replaced, the last good render stays on screen with a
 note saying the document is too complex to preview, and the editor, the
-dialogs and the votes keep working. What remains is that such a document
-cannot be previewed or exported to PDF in its current form, and each change
-to it costs a worker 1.5 seconds of CPU on every member's machine. The PDF
-is printed from the preview, so while the preview holds an older render the
+dialogs and the votes keep working. The budget limits the work, not the
+size of the answer: 40 KB of markdown that uses one long link address two
+thousand times came to 100 MB of HTML inside it, for every member to hold
+and lay out on every edit. So the worker sends back no HTML past 16 million
+characters (a little over twice the most an honest document produced inside
+the budget in my measurements: 7 million, from 1 MB of highlighted code),
+and the preview keeps the last good render with a note saying the document
+is too large to preview. What remains is that such a document cannot be
+previewed or exported to PDF in its current form, and each change to it
+costs a worker 1.5 seconds of CPU on every member's machine. The PDF is
+printed from the preview, so while the preview holds an older render the
 PDF export refuses and says why: otherwise a member could freeze everyone's
-preview at a moment they choose and keep every later edit, by anyone, out of
-every PDF without a word. Markdown export writes the editor's text and is
-not affected. The worker holds a copy of the
-text; it is stopped in the wipe and dies with the page.
+preview at a moment they choose and keep every later edit, by anyone, out
+of every PDF without a word. Markdown export writes the editor's text and
+is not affected. The worker holds a copy of the text; it is stopped in the
+wipe and dies with the page.
 
 The unlisted room key travels in the URL fragment. A fragment is never sent
 to the server, but browsers write the full URL into their history, and a

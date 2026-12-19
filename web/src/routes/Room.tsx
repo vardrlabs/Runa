@@ -134,7 +134,7 @@ function JoinableRoom(props: RoomProps) {
   const [markdown, setMarkdown] = useState("");
   const [html, setHtml] = useState("");
   // Why the preview is showing an older render, if it is.
-  const [previewStalled, setPreviewStalled] = useState<"too-complex" | "failed" | null>(null);
+  const [previewStalled, setPreviewStalled] = useState<"too-complex" | "too-large" | "failed" | null>(null);
   const rendererRef = useRef<PreviewRenderer | null>(null);
   const [peerCount, setPeerCount] = useState(0);
   // What the status bar shows. Kept separate from peerCount, which is the
@@ -1203,7 +1203,9 @@ function JoinableRoom(props: RoomProps) {
             <p className="hint" role="status">
               {previewStalled === "too-complex"
                 ? "This document has become too complex to preview in time, so the preview shows the last version it could draw."
-                : "The preview couldn't draw this document, so it shows the last version it could draw."}
+                : previewStalled === "too-large"
+                  ? "This document has become too large to preview, so the preview shows the last version it could draw."
+                  : "The preview couldn't draw this document, so it shows the last version it could draw."}
             </p>
           )}
           <div

@@ -154,4 +154,19 @@ describe("the preview renderer", () => {
     expect(workers).toHaveLength(1);
     expect(outcomes).toEqual([]);
   });
+
+  it("keeps the last render and says why when the HTML would be too large", () => {
+    const { r, workers, outcomes } = setup();
+    r.render("a");
+    workers[0].ready();
+    workers[0].answer("<p>a</p>");
+    r.render("[a] ".repeat(1000));
+    workers[0].onmessage?.({ data: { type: "too-large", id: workers[0].sent[1].id } });
+    expect(outcomes).toEqual([{ kind: "rendered", html: "<p>a</p>" }, { kind: "too-large" }]);
+    // The worker answered, so it is kept for the next render.
+    expect(workers[0].terminated).toBe(false);
+    r.render("b");
+    expect(workers).toHaveLength(1);
+    expect(workers[0].sent.at(-1)?.source).toBe("b");
+  });
 });

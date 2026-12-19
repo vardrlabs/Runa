@@ -14,6 +14,7 @@ import type { RenderRequest } from "./protocol";
 export type PreviewOutcome =
   | { kind: "rendered"; html: string }
   | { kind: "too-complex" }
+  | { kind: "too-large" }
   | { kind: "failed" };
 
 /// The part of `Worker` this uses, so a test can stand in for it.
@@ -141,6 +142,8 @@ export class PreviewRenderer {
     if (!job || m.id !== job.id) return;
     if (m.type === "rendered" && typeof m.html === "string") {
       this.complete(job, { kind: "rendered", html: m.html });
+    } else if (m.type === "too-large") {
+      this.complete(job, { kind: "too-large" });
     } else if (m.type === "failed") {
       this.complete(job, { kind: "failed" });
     }

@@ -69,7 +69,7 @@ export const STALE_PDF_COPY =
 
 /// Prints what the preview shows. `previewIsStale` is true while the preview
 /// is holding an older render because the document became too complex to
-/// draw in time, or failed to draw (`render/preview.ts`). Any member can bring
+/// draw in time, too large to hold, or failed to draw (`render/preview.ts`). Any member can bring
 /// that about at a moment they choose, by appending a slow tail, and every
 /// edit after it, by anyone, would then be missing from the PDF with nothing
 /// in the PDF to say so. So the export refuses instead, and says why.
