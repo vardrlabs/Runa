@@ -171,8 +171,9 @@ network blip, or been dropped by the server), the record is void and every
 connected peer is in the cohort, as with no request in the last 180 seconds:
 the server cannot tell a departure from a reload, and a reload makes a new
 connection and a new signing key. A request that passes within 30 seconds
-after any connection left the room is recorded as reaching nobody, which voids
-it in the same way: the member who left was not reached, and would come back
+after any connection left the room, a wait that a JOIN refused because the
+room is full can keep open (below), is recorded as reaching nobody, which
+voids it in the same way: the member who left was not reached, and would come back
 after the request as a newcomer. 30 seconds covers the client's longest
 reconnect delay (15 seconds plus jitter, under 20 seconds). Only a connection
 that had not acked counts as leaving here: one that has acked is leaving to
@@ -181,7 +182,7 @@ wipe. A connection removed by an EVICT_COMMIT
 record instead and does not count as leaving, so the rest of the cohort can
 still finish the vote. The record is the server's own, so no peer can shrink
 it. Two limits follow. A member who is alone in the room when its own request
-passes, with nobody having left in the 30 seconds before, can purge the room
+passes, with no such wait open, can purge the room
 alone for the next 180 seconds, even if others join meanwhile. And anyone in
 the room can keep it open on purpose: a member present at the request can
 approve and never ack, and anyone with the link can send a request of their
@@ -200,10 +201,15 @@ itself when the wait is over. A member who left and does not come back delays
 an honest purge by up to 30 seconds; one who comes back has to ack, which an
 honest client that never saw the vote does not, so the purge then does not
 happen. A JOIN that presented the room's key and was refused because the room
-is full (4003) counts as a departure too, so filling the room's own slots does
-not keep a member out past the wait: the client tries again within 20 seconds,
-and each refusal starts the 30 seconds again. A full room therefore delays an
-honest purge by up to 30 seconds while someone is knocking. Someone able to
+is full (4003) while such a departure's 30 seconds are running starts them
+again, so filling the room's own slots does not keep a member out past the
+wait: pushing a member out is itself a departure, the client tries again
+within 20 seconds, and so while the person who left keeps being refused, the
+purge keeps waiting. A refusal never opens a wait: someone knocking at a full
+room when nobody has left does not hold back an honest purge, which would
+otherwise end with the members wiped and gone and the knocker let in, holding
+the room open. A member away for longer than 30 seconds who then finds the
+room full is not waited for, as one still away would not be. Someone able to
 keep a member out for longer than 30 seconds in another way, by using up the
 connections one address or the whole server may hold, can still purge without
 them. When the wait is over the server purges that room only if it still holds

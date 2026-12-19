@@ -138,19 +138,21 @@ waits for an ack from every connection the latest shred request reached, and
 it does not wait for someone who arrived after it, because they never saw the
 vote. If any of those connections has gone, whether by a reload, a network
 blip or someone leaving, or if anyone left in the 30 seconds before the
-request, it waits for everyone connected instead, so a member who reloads or
+request or kept being turned away from the full room since, it waits for everyone connected instead, so a member who reloads or
 drops cannot be left out of a vote. A purge that would complete less than 30
 seconds after someone left without acking waits until that is 30 seconds old,
 and then needs everyone connected, so a member cannot make the server drop the
 others and ack before they are back. The server cannot read a request, so
 three edges remain. A member alone in the room when it sends a request, with
-nobody having left in the 30 seconds before, can purge the room alone for the
+nobody having left in the 30 seconds before or kept being turned away from
+the full room since, can purge the room alone for the
 next three minutes, even if others join in that time; after three minutes the
 request no longer counts. Someone who can keep the others out for longer than
 30 seconds, by using up the connections their address or the whole server may
-hold, can purge without them. Filling the room's own slots does not do it: a
-join refused because the room is full counts as someone left, so the purge
-keeps waiting while they knock. And anyone with the link can keep a room open
+hold, can purge without them. Filling the room's own slots does not do it:
+pushing someone out counts as someone leaving, and while they keep being
+turned away because the room is full, the purge keeps waiting. Someone turned
+away from a full room when nobody has left holds nothing back. And anyone with the link can keep a room open
 that everyone else voted to shred, by sending a request of their own during
 the vote, as a member present at the vote can by approving and never
 acknowledging. The others' pages wipe and the server's copy stays. That copy
