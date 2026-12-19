@@ -980,9 +980,11 @@ dependencies = [
 name = "runa-fuzz"
 version = "0.0.0"
 dependencies = [
+ "base64",
  "libfuzzer-sys",
  "runa-server",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
