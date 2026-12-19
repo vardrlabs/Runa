@@ -160,13 +160,15 @@ section, so this file is not documentation of the release, it is part of it.
   connections held about 27 MB and were all closed ten seconds later. When the
   service stops, open HTTP connections get ten seconds to finish, after the
   restart countdown and handover, which are unchanged. The Caddy vhost the
-  deploy installs now caps request bodies at 96 KB and lets go of an idle
-  connection to RÚNA after 5 seconds, before RÚNA closes it, since a POST sent
-  on a connection RÚNA is closing would fail with a 502. The deploy used to
-  leave an existing vhost alone, so it now replaces the RÚNA block when the
-  shipped copy has changed, and only that block. A failed accept, such as
-  running out of file descriptors, now reaches the log. `docs/DEPLOY.md`
-  lists the limits.
+  deploy installs now caps `/api` request bodies at 96 KB and lets go of an
+  idle connection to RÚNA after 5 seconds, before RÚNA closes it, since a POST
+  sent on a connection RÚNA is closing would fail with a 502. The deploy still
+  leaves an existing vhost alone, so on a box that already runs RÚNA those
+  lines go in by hand; the deploy prints them, and `docs/DEPLOY.md` lists the
+  limits and the lines. On a first deploy it now puts the real host name in
+  the vhost it appends, and builds and checks the new Caddyfile before
+  renaming it into place. A failed accept, such as running out of file
+  descriptors, now reaches the log.
 - **The limits on how fast one connection may send never limited.** Each
   connection is meant to be held to 100 frames and 1 MiB a second, with a burst
   of twice that, and closed with 4002 when it goes past. From 0.2.0 through

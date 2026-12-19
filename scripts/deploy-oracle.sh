@@ -10,8 +10,9 @@
 # binary/assets/unit, wires the Caddy vhost behind a validate-and-rollback
 # guard, and then proves the deployment from outside.
 #
-# Nothing here touches any other site's config. The Caddy step backs the file
-# up, validates, and restores the backup if validation fails.
+# Nothing here touches any other site's config, or a RUNA vhost that is
+# already there. The Caddy step builds the new Caddyfile beside the live one,
+# validates it, and only then renames it into place.
 
 set -euo pipefail
 
@@ -363,59 +364,56 @@ $SSH "RUNA_HOST=$HOST bash -euo pipefail -s" <<'REMOTE'
     case "$live" in *"$RUNA_HOST"*) return 0 ;; *) return 1 ;; esac
   }
 
+  # Private scratch space: the box's Caddyfile holds other sites' settings
+  # too, so no copy of it goes anywhere world-readable.
+  WORK=$(mktemp -d)
+  NEW=""
+  cleanup() {
+    rm -rf "$WORK"
+    if [ -n "$NEW" ]; then sudo rm -f "$NEW"; fi
+  }
+  trap cleanup EXIT
+
   # The shipped vhost names runa.example.com; this box serves RUNA_HOST.
   # The host has to be the first thing on its line for the block to match.
-  sed "s/^runa\.example\.com[[:space:]]*{/${RUNA_HOST} {/" /tmp/Caddyfile.runa > /tmp/Caddyfile.runa.host
-
-  # Prints the RUNA_HOST block of a Caddyfile, from its opening line to its
-  # closing brace, and nothing else. The same walk rollback-oracle.sh uses.
-  vhost_block() {
-    awk -v host="$RUNA_HOST" '
-      $0 ~ "^" host "[[:space:]]*\\{" { inb=1; depth=0 }
-      inb { print; depth += gsub(/\{/,"{") - gsub(/\}/,"}"); if (depth<=0) { inb=0 } }
-    ' "$1"
-  }
+  sed "s/^runa\.example\.com[[:space:]]*{/${RUNA_HOST} {/" /tmp/Caddyfile.runa > "$WORK/vhost"
 
   if sudo grep -q "^${RUNA_HOST}[[:space:]]*{" "$CADDYFILE"; then
-    vhost_block /tmp/Caddyfile.runa.host > /tmp/Caddyfile.runa.block
-    sudo cat "$CADDYFILE" > /tmp/Caddyfile.current
-    vhost_block /tmp/Caddyfile.current > /tmp/Caddyfile.current.block
-    if ! cmp -s /tmp/Caddyfile.current.block /tmp/Caddyfile.runa.block; then
-      # The shipped vhost changed (in December 2026 it gained a body cap
-      # and a shorter upstream keepalive). Replace this block and nothing
-      # else, with the same backup, validate and restore as an append, and
-      # show what changed in case the block on the box had been edited.
-      echo "  the RUNA vhost differs from the shipped copy:"
-      diff -u /tmp/Caddyfile.current.block /tmp/Caddyfile.runa.block | sed 's/^/    /' || true
-      BACKUP="${CADDYFILE}.bak.$(date +%s)"
-      sudo cp "$CADDYFILE" "$BACKUP"
-      sudo awk -v host="$RUNA_HOST" -v repl=/tmp/Caddyfile.runa.block '
-        $0 ~ "^" host "[[:space:]]*\\{" && !done { skip=1; depth=0; while ((getline l < repl) > 0) print l; done=1 }
-        skip { depth += gsub(/\{/,"{") - gsub(/\}/,"}"); if (depth<=0) { skip=0 }; next }
-        { print }
-      ' "$BACKUP" | sudo tee "$CADDYFILE" >/dev/null
-      if ! sudo caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null 2>&1; then
-        echo "  updated vhost failed validation; restoring $BACKUP and leaving Caddy untouched" >&2
-        sudo cp "$BACKUP" "$CADDYFILE"
-        exit 1
-      fi
-      sudo systemctl reload caddy
-      sleep 2
-      echo "  vhost updated to the shipped copy, validated, Caddy reloaded (backup at $BACKUP)"
-      # A reload can no-op silently (see vhost_is_live), and the old vhost
-      # would still pass that check, so look for the body cap itself.
-      live=$(curl -sf --max-time 3 http://127.0.0.1:2019/config/ 2>/dev/null || true)
-      case "$live" in
-        *'"handler":"request_body"'*) echo "  the running config has the updated vhost" ;;
-        *)
-          echo "  the reload did not take; restarting Caddy"
-          sudo systemctl restart caddy
-          sleep 3
-          ;;
-      esac
+    # An existing vhost is never edited here: the one on a running box may
+    # have been written by hand, and a mistake in this file takes TLS down
+    # for every site on it. If it differs from the shipped copy, say what
+    # the shipped copy adds and leave the change to the operator. The block
+    # is read (not written) with the walk rollback-oracle.sh uses.
+    vhost_block() {
+      awk -v host="$RUNA_HOST" '
+        $0 ~ "^" host "[[:space:]]*\\{" { inb=1; depth=0 }
+        inb { print; depth += gsub(/\{/,"{") - gsub(/\}/,"}"); if (depth<=0) { inb=0 } }
+      ' "$1"
+    }
+    sudo cat "$CADDYFILE" > "$WORK/current"
+    vhost_block "$WORK/current" > "$WORK/current.block"
+    vhost_block "$WORK/vhost" > "$WORK/vhost.block"
+    if ! cmp -s "$WORK/current.block" "$WORK/vhost.block"; then
+      echo "  NOTICE: the $RUNA_HOST vhost in $CADDYFILE differs from deploy/Caddyfile.runa."
+      echo "  This deploy does not edit an existing vhost. If the block lacks them, add"
+      echo "  these lines inside it by hand, keeping its log and tls lines, with the"
+      echo "  reverse_proxy lines in place of the plain 'reverse_proxy 127.0.0.1:3000':"
+      echo
+      echo "      request_body /api/* {"
+      echo "          max_size 96KB"
+      echo "      }"
+      echo "      reverse_proxy 127.0.0.1:3000 {"
+      echo "          transport http {"
+      echo "              keepalive 5s"
+      echo "          }"
+      echo "      }"
+      echo
+      echo "  Then: sudo caddy validate --config $CADDYFILE --adapter caddyfile"
+      echo "  and:  sudo systemctl reload caddy, while rooms are quiet: a reload closes"
+      echo "  every open websocket on the box. See docs/DEPLOY.md, HTTP limits."
     fi
     if vhost_is_live; then
-      echo "  vhost present and live"
+      echo "  vhost present and live; leaving it alone"
       exit 0
     fi
     echo "  vhost is in the file but NOT in the running config — restarting Caddy"
@@ -428,19 +426,27 @@ $SSH "RUNA_HOST=$HOST bash -euo pipefail -s" <<'REMOTE'
     exit 0
   fi
 
-  # A broken Caddyfile takes every site on this box down, so: back up,
-  # append, validate, and restore the backup if validation fails.
-  BACKUP="${CADDYFILE}.bak.$(date +%s)"
-  sudo cp "$CADDYFILE" "$BACKUP"
-  printf '\n' | sudo tee -a "$CADDYFILE" >/dev/null
-  sudo tee -a "$CADDYFILE" < /tmp/Caddyfile.runa.host >/dev/null
-
-  if ! sudo caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null 2>&1; then
-    echo "Caddyfile failed validation — restoring $BACKUP and leaving Caddy untouched" >&2
-    sudo cp "$BACKUP" "$CADDYFILE"
+  # A broken Caddyfile takes every site on this box down, so the new file is
+  # built and validated beside the live one and only then renamed over it,
+  # which is atomic. Until that rename the live file is untouched, so a
+  # failure anywhere before it needs no restore. The backup is for a reload
+  # that goes wrong.
+  NEW=$(sudo mktemp "${CADDYFILE}.new.XXXXXX")
+  { sudo cat "$CADDYFILE"; printf '\n'; cat "$WORK/vhost"; } | sudo tee "$NEW" >/dev/null
+  if ! sudo caddy validate --config "$NEW" --adapter caddyfile >/dev/null 2>&1; then
+    echo "Caddyfile with the vhost added failed validation; $CADDYFILE is untouched" >&2
     exit 1
   fi
-  sudo systemctl reload caddy
+  BACKUP="${CADDYFILE}.bak.$(date +%s)"
+  sudo cp -p "$CADDYFILE" "$BACKUP"
+  sudo chown --reference="$CADDYFILE" "$NEW"
+  sudo chmod --reference="$CADDYFILE" "$NEW"
+  sudo mv "$NEW" "$CADDYFILE"
+  NEW=""
+  if ! sudo systemctl reload caddy; then
+    echo "Caddy reload failed with the vhost added; the previous file is at $BACKUP" >&2
+    exit 1
+  fi
   echo "vhost appended, validated, Caddy reloaded (backup at $BACKUP)"
 REMOTE
 ok "Caddy configured"

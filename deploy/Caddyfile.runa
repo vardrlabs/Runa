@@ -5,9 +5,10 @@
 # browser — it lives in the URL fragment — but the path still reveals which
 # rooms exist and when they are opened, so it is not written to disk.
 #
-# deploy-oracle.sh puts RUNA_HOST in place of runa.example.com, and on a
-# later deploy replaces this block (only this block) when the shipped copy
-# has changed.
+# deploy-oracle.sh puts RUNA_HOST in place of runa.example.com when it
+# appends this block. It never edits a block that is already there: when
+# this file changes, the lines it adds go into the box's copy by hand (see
+# docs/DEPLOY.md, HTTP limits).
 runa.example.com {
 	log {
 		output discard
@@ -16,8 +17,9 @@ runa.example.com {
 		protocols tls1.3 tls1.3
 	}
 	# A little above the 80 KiB RÚNA accepts, so Caddy refuses anything
-	# larger without passing it on.
-	request_body {
+	# larger without passing it on. Only /api takes a body; the websocket
+	# path stays out of it, whatever protocol carries the socket.
+	request_body /api/* {
 		max_size 96KB
 	}
 	# Caddy upgrades WebSockets through reverse_proxy automatically.
