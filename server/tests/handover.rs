@@ -416,6 +416,34 @@ async fn a_shred_request_passing_through_decides_who_the_purge_waits_for() {
     );
 }
 
+/// Audit V2: a member who saw the request and then reconnected got a new join
+/// sequence and left the cohort, so the requester's ack alone purged the room.
+/// The reconnect holds a signing key that was present at the request, so the
+/// purge waits for it.
+#[tokio::test]
+async fn a_member_who_reconnects_after_a_shred_request_still_has_to_agree() {
+    let (server, _) = spawn(config(None)).await;
+    let k = create_room(&server, json!({ "kind": "idle-peers", "secs": 3600 })).await;
+    let (mut a, _) = joined(&server, &k, 1, json!({})).await;
+    let (mut b, _) = joined(&server, &k, 2, json!({})).await;
+
+    let mut request = header(&k.room, 0x10);
+    request.extend_from_slice(&[0x5A; 64]);
+    a.send(Message::Binary(request.into())).await.unwrap();
+    let _ = next_of(&mut b, 0x10).await;
+
+    drop(b);
+    let _ = next_of(&mut a, 0x08).await;
+    let (mut b_again, _) = joined(&server, &k, 2, json!({})).await;
+
+    a.send(json_frame(&k.room, 0x14, json!({ "request_id": "consensus" }))).await.unwrap();
+    let alone = tokio::time::timeout(Duration::from_millis(600), next_of(&mut b_again, 0x13)).await;
+    assert!(alone.is_err(), "the requester's ack alone must not purge the room");
+
+    b_again.send(json_frame(&k.room, 0x14, json!({ "request_id": "consensus" }))).await.unwrap();
+    assert_eq!(body_json(&next_of(&mut a, 0x13).await)["reason"], "shred-consensus");
+}
+
 // ── Cross-site requests ─────────────────────────────────────────────────────
 
 async fn ws_with_origin(server: &str, room: &str, origin: &str) -> Result<Ws, String> {

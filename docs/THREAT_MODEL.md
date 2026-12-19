@@ -132,6 +132,16 @@ outvote anyone, because a shred is never decided by counting heads. Against
 whoever runs the server it is enforced by nothing, because they are the one
 telling you who the peers are.
 
+The server's half of that is the purge cohort (PROTOCOL.md, amendment A). It
+waits for an ack from every connection present when the latest shred request
+passed, and from any connection that has since reconnected under one of their
+signing keys. It does not wait for someone who arrived later under a new key,
+because they never saw the vote. One edge follows, and the server cannot close
+it because it cannot read the request: a member alone in the room when it
+sends a request can purge the room alone for the next three minutes, even if
+others join in that time. After three minutes the request no longer counts,
+and everyone connected has to ack.
+
 If that distinction matters for your use, the mitigation is the same as for
 every other A3 risk: run the server yourself. Nothing in the protocol can fix
 it, because a peer's identity has to arrive from somewhere, and on a first

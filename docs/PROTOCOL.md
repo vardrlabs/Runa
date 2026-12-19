@@ -153,16 +153,23 @@ an unacknowledged request leaves it intact. Acks are unauthenticated, which is
 acceptable because the quorum, not the individual ack, is the control, and
 the server holds no keys either way.
 
-The cohort is fixed when the first ack arrives: every connected peer, except
-anyone who joined after the most recent SHRED_REQUEST the server relayed
-(within the last hour). The request is never replayed, so a peer who arrives
-mid-vote can neither see it nor vote in it, and the voters' clients count
-them out too, since the roster is frozen into the request. Counting them here
-meant one arrival mid-vote kept a room alive that every voter had shredded.
-The snapshot is the server's own, taken as the request passes through, so no
-peer can shrink it. A partial set of acks is dropped after 30 seconds: a real
-decision's acks all arrive within a round trip, and a stale set would otherwise
-hold its cohort over the next one.
+When a SHRED_REQUEST passes through, the server records the time and the
+signing key (JOIN's `pubkey`) of every connection in the room then, a
+connection with no key counting as one shared "no key". Only the most recent
+request is kept, and it counts for 180 seconds: the longest vote a client
+accepts is two minutes. The cohort is fixed when the first ack arrives: every
+connected peer, except anyone connected under a key that no connection held
+when that request passed. The request is never replayed, so a peer who
+arrives mid-vote can neither see it nor vote in it, and the voters' clients
+count them out too, since the roster is frozen into the request. Counting them
+here meant one arrival mid-vote kept a room alive that every voter had
+shredded. A connection under a key that was present is counted whatever its
+join sequence, so a member who saw the request and then reconnected still has
+to ack. With no request in the last 180 seconds, every connected peer is in
+the cohort. The snapshot is the server's own, taken as the request passes
+through, so no peer can shrink it. A partial set of acks is dropped after 30
+seconds: a real decision's acks all arrive within a round trip, and a stale
+set would otherwise hold its cohort over the next one.
 
 A shred is decided by UNANIMOUS only: every entry in the roster the request
 froze has to approve, and a single REJECT ends it. A client refuses a request
@@ -575,8 +582,8 @@ config again under the new content key.
 current epoch's content key like the SHRED frames, relayed to the other
 members, held to the room's epoch like any frame that carries ciphertext, and
 never stored. When an EVICT_REQUEST passes through, the server records, for
-its sender, the time and the join sequence number the next peer would get, as
-it does for a SHRED_REQUEST under amendment A. It cannot read the request, so
+its sender, the time and the join sequence number the next peer would get. It
+cannot read the request, so
 the record is that sender's most recent request; one sender's request never
 replaces another's. A record counts for 150 seconds. A step leaves these
 records as they are, and a re-root clears them all.

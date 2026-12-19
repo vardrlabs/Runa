@@ -143,6 +143,22 @@ section, so this file is not documentation of the release, it is part of it.
   down or a key hadn't arrived. Tabs on 0.5.4 and earlier read the padded
   frames as usual. The threat model and the button's tooltip now say exactly
   this.
+- **One member could purge a room alone once the others had reconnected.**
+  Since 0.5.0 the server has decided who must agree to a purge from the
+  latest shred request it passed on: everyone who was in the room then. It
+  told them apart by when they joined, and it cannot read the request, so
+  anything sent as one counted. A member who sent one could, for the next
+  hour, purge the room on its own acknowledgement once everyone else present
+  had reconnected (a reload or a network blip gives a connection a new place
+  in line) or had joined after it. The creator of a new room could send one
+  while alone, share the link, and destroy the room with everyone's work in it
+  later. I reproduced both on a live server. The server now records the
+  signing key of everyone present when a request passes, and a connection
+  under one of those keys has to agree whenever it joined, so a reconnect no
+  longer drops out. A request now counts for three minutes instead of an hour.
+  Within those three minutes, a member who was alone at its request can still
+  purge alone, because someone who arrives during a vote never sees it; after
+  them, everyone connected has to agree.
 - **The limits on how fast one connection may send never limited.** Each
   connection is meant to be held to 100 frames and 1 MiB a second, with a burst
   of twice that, and closed with 4002 when it goes past. From 0.2.0 through
