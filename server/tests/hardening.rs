@@ -669,3 +669,42 @@ async fn crafted_json_in_a_frame_does_not_stop_the_server() {
     assert_eq!(version.status(), 200);
     let _other = join(&server, &k).await;
 }
+
+/// A request body larger than any honest client sends is refused, not read.
+#[tokio::test]
+async fn an_oversized_request_body_is_refused() {
+    let server = spawn(cfg()).await;
+    let big = "x".repeat(runa_server::bifrost::router::MAX_API_BODY + 1);
+    let resp = reqwest::Client::new()
+        .post(format!("{server}/api/names/resolve"))
+        .header("content-type", "application/json")
+        .body(format!(r#"{{"name":"{big}"}}"#))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 413);
+}
+
+/// A client that sends part of a body and stops cannot hold the request, and
+/// the memory reserved for its body, past the deadline.
+#[tokio::test]
+async fn a_body_that_stops_arriving_is_cut_off_at_the_deadline() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut c = cfg();
+    c.http_request_timeout = Duration::from_millis(300);
+    let server = spawn(c).await;
+    let addr = server.trim_start_matches("http://").to_string();
+    let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    s.write_all(
+        b"POST /api/names/resolve HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"name\":",
+    )
+    .await
+    .unwrap();
+    let mut buf = vec![0u8; 1024];
+    let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
+        .await
+        .expect("the server answered before the test gave up")
+        .unwrap();
+    let head = String::from_utf8_lossy(&buf[..n]);
+    assert!(head.starts_with("HTTP/1.1 408"), "got {head:?}");
+}
