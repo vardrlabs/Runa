@@ -1044,6 +1044,12 @@ async fn process_frame(
                         tracing::info!(request = %id, "all connected peers acked; purging");
                         surtr::purge(&state.rooms, &room.id, "shred-consensus").await;
                     }
+                    // Someone left without acking a moment ago (amendment A).
+                    // The members have all acked and are wiping, and none of
+                    // them sends another ack, so a timer settles it.
+                    PurgeAckStatus::Deferred(id, after) => {
+                        tokio::spawn(settle_purge_later(state.clone(), room.clone(), id, after));
+                    }
                 }
             }
             Ok(())
@@ -1063,6 +1069,24 @@ async fn process_frame(
         }
 
         _ => Err(Some(WireCode::ProtocolError)),
+    }
+}
+
+/// Settle a purge `Deferred` by the room, after its wait, and again for as
+/// long as the room keeps putting it off. One timer per set of acks at a time
+/// (`PurgeAckSet::scheduled`), so at most `MAX_PURGE_REQUEST_IDS` per room.
+async fn settle_purge_later(state: AppState, room: std::sync::Arc<Room>, request_id: String, mut after: std::time::Duration) {
+    loop {
+        tokio::time::sleep(after).await;
+        match room.settle_purge(&request_id) {
+            PurgeAckStatus::Pending => return,
+            PurgeAckStatus::Deferred(_, again) => after = again,
+            PurgeAckStatus::AllAcked(id) => {
+                tracing::info!(request = %id, "all connected peers acked; purging");
+                surtr::purge(&state.rooms, &room.id, "shred-consensus").await;
+                return;
+            }
+        }
     }
 }
 

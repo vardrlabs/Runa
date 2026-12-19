@@ -125,12 +125,13 @@ nothing.
 What it means is narrower and worth being precise about. "Everyone must agree"
 is enforced by cryptography against your fellow occupants: a shred needs the
 approval of every member present when it is asked for, a peer in the room
-cannot shred alone, and it cannot forge your approval. Someone who joins under
-several identities, or opens several tabs, counts as several members. Each of
-them has to agree and each of them can refuse, but nothing lets extra tabs
-outvote anyone, because a shred is never decided by counting heads. Against
-whoever runs the server it is enforced by nothing, because they are the one
-telling you who the peers are.
+cannot shred alone unless it can keep the others out of the room for longer
+than 30 seconds (see below), and it cannot forge your approval. Someone who
+joins under several identities, or opens several tabs, counts as several
+members. Each of them has to agree and each of them can refuse, but nothing
+lets extra tabs outvote anyone, because a shred is never decided by counting
+heads. Against whoever runs the server it is enforced by nothing, because they
+are the one telling you who the peers are.
 
 The server's half of that is the purge cohort (PROTOCOL.md, amendment A). It
 waits for an ack from every connection the latest shred request reached, and
@@ -138,16 +139,21 @@ it does not wait for someone who arrived after it, because they never saw the
 vote. If any of those connections has gone, whether by a reload, a network
 blip or someone leaving, or if anyone left in the 30 seconds before the
 request, it waits for everyone connected instead, so a member who reloads or
-drops cannot be left out of a vote. The server cannot read a request, so two
-edges remain. A member alone in the room when it sends a request, with nobody
-having left in the 30 seconds before, can purge the room alone for the next
-three minutes, even if others join in that time; after three minutes the
-request no longer counts. And anyone with the link can
-keep a room open that everyone else voted to shred, by sending a request of
-their own during the vote, as a member present at the vote can by approving
-and never acknowledging. The others' pages wipe and the server's copy stays.
-That copy is readable only with the link the person already holds, but it
-outlives the promise that the room is gone.
+drops cannot be left out of a vote. A purge that would complete less than 30
+seconds after someone left without acking waits until that is 30 seconds old,
+and then needs everyone connected, so a member cannot make the server drop the
+others and ack before they are back. The server cannot read a request, so
+three edges remain. A member alone in the room when it sends a request, with
+nobody having left in the 30 seconds before, can purge the room alone for the
+next three minutes, even if others join in that time; after three minutes the
+request no longer counts. Someone who can keep the others out for longer than
+30 seconds, by using up the connections their address or the whole server may
+hold, can purge without them. And anyone with the link can keep a room open
+that everyone else voted to shred, by sending a request of their own during
+the vote, as a member present at the vote can by approving and never
+acknowledging. The others' pages wipe and the server's copy stays. That copy
+is readable only with the link the person already holds, but it outlives the
+promise that the room is gone.
 
 If that distinction matters for your use, the mitigation is the same as for
 every other A3 risk: run the server yourself. Nothing in the protocol can fix

@@ -527,11 +527,13 @@ struct ShredOpened {
 }
 
 /// The latest request's record, and when a connection last left the room
-/// other than by a removal (`drop_listed`). A request that passes within
-/// `SHRED_DEPARTURE_GRACE` of a departure is recorded as reaching nobody,
-/// which voids it: the member who left was not reached, will come back as a
-/// newcomer, and would otherwise not be waited for. Under one lock, taken
-/// under the `peers` guard.
+/// other than by a removal (`drop_listed`) without having acked a purge. A
+/// request that passes within `SHRED_DEPARTURE_GRACE` of such a departure is
+/// recorded as reaching nobody, which voids it: the member who left was not
+/// reached, will come back as a newcomer, and would otherwise not be waited
+/// for. A purge that would complete within it waits (`settle`). A connection
+/// that has acked is leaving to wipe, as every member does once it acks, and
+/// is not coming back. Under one lock, taken under the `peers` guard.
 #[derive(Default)]
 struct Shred {
     opened: Option<ShredOpened>,
@@ -555,6 +557,55 @@ struct PurgeAckSet {
     /// have to ack.
     cohort: std::collections::HashSet<[u8; 16]>,
     opened: Instant,
+    /// Someone left without acking within `SHRED_DEPARTURE_GRACE` of when
+    /// this set would have completed. From then on everyone connected has to
+    /// have acked too, so the member who left, once back, has to agree.
+    held: bool,
+    /// A timer will settle this set (`settle_purge`). Kept past
+    /// `PURGE_ACK_TTL` until it has.
+    scheduled: bool,
+}
+
+/// Where a set of purge acks stands once an ack has been counted, or once its
+/// timer has run (amendment A). `connected` is every live connection, and
+/// `last_departure` the latest departure by one that had not acked.
+fn settle(
+    set: &mut PurgeAckSet,
+    connected: &std::collections::HashSet<[u8; 16]>,
+    last_departure: Option<Instant>,
+    now: Instant,
+) -> Settled {
+    if set.cohort.is_empty() || !set.cohort.is_subset(&set.peers) {
+        return Settled::Pending;
+    }
+    // Someone left without acking a moment ago. A member who made the server
+    // drop everyone else (a queue filled from its own connections) could
+    // otherwise ack alone before they reconnected: with no shred request the
+    // cohort is everyone connected, which was only its own connections. The
+    // client is back within 20 seconds, so the set waits until the departure
+    // is 30 seconds old, and then needs everyone connected.
+    if let Some(at) = last_departure {
+        let since = now.saturating_duration_since(at);
+        if since < SHRED_DEPARTURE_GRACE {
+            set.held = true;
+            if set.scheduled {
+                return Settled::Pending;
+            }
+            set.scheduled = true;
+            return Settled::Wait(SHRED_DEPARTURE_GRACE - since);
+        }
+    }
+    if set.held && !connected.is_subset(&set.peers) {
+        return Settled::Pending;
+    }
+    Settled::Done
+}
+
+enum Settled {
+    Pending,
+    Done,
+    /// Settle again after this long; a timer has been asked for.
+    Wait(Duration),
 }
 
 /// Hard caps on the purge-ack ledger. A request id is a client-chosen string;
@@ -578,11 +629,19 @@ const PURGE_ACK_TTL: Duration = Duration::from_secs(30);
 /// after it.
 const SHRED_REQUEST_WINDOW: Duration = Duration::from_secs(180);
 
-/// How long before a SHRED_REQUEST a departure voids it. A member who drops
-/// (a network blip, or a queue the requester filled with its own traffic)
-/// is back within the client's longest reconnect delay, 15 seconds, and is
-/// recorded by any request sent after that.
+/// How long a departure by a connection that had not acked counts (see
+/// `Shred`): a request within it of the departure is void, and a purge that
+/// would complete within it waits until it has passed. A member who drops (a
+/// network blip, or a queue someone filled with their own traffic) is back
+/// within the client's longest reconnect delay, 15 seconds plus jitter, under
+/// 20 seconds in all, and is then in any cohort counted after that.
 const SHRED_DEPARTURE_GRACE: Duration = Duration::from_secs(30);
+
+/// Whether a set of acks is still kept (`PURGE_ACK_TTL`, or a timer will
+/// settle it).
+fn kept(set: &PurgeAckSet, now: Instant) -> bool {
+    set.scheduled || now.saturating_duration_since(set.opened) < PURGE_ACK_TTL
+}
 
 /// A room may never be extended past this, no matter how many peers ask.
 /// Without it a single peer could pin a room, and its log, in memory
@@ -989,22 +1048,32 @@ impl Room {
         self.take_out(peers, ids, false)
     }
 
-    /// Lock order: `peers`, then `last_peer_left`, then `shred`, one at a
-    /// time.
+    /// A departure counts only for a connection that has not acked a purge
+    /// still on the ledger (see `Shred`). Lock order: `peers`, then
+    /// `last_peer_left`, `purge_acks` and `shred`, one at a time.
     fn take_out(&self, peers: &mut Vec<ConnectedPeer>, ids: &[[u8; 16]], departure: bool) -> bool {
         if ids.is_empty() {
             return false;
         }
-        let before = peers.len();
+        let gone: Vec<[u8; 16]> = peers.iter().filter(|p| ids.contains(&p.peer_id)).map(|p| p.peer_id).collect();
         peers.retain(|p| !ids.contains(&p.peer_id));
-        let changed = peers.len() != before;
-        if changed && peers.is_empty() {
-            *self.last_peer_left.lock().unwrap() = Instant::now();
+        if gone.is_empty() {
+            return false;
         }
-        if changed && departure {
-            self.shred.lock().unwrap().last_departure = Some(Instant::now());
+        let now = Instant::now();
+        if peers.is_empty() {
+            *self.last_peer_left.lock().unwrap() = now;
         }
-        changed
+        if departure {
+            let unacked = {
+                let acks = self.purge_acks.lock().unwrap();
+                gone.iter().any(|id| !acks.values().any(|set| kept(set, now) && set.peers.contains(id)))
+            };
+            if unacked {
+                self.shred.lock().unwrap().last_departure = Some(now);
+            }
+        }
+        true
     }
 
     pub fn sender_for(&self, peer_id: &[u8; 16]) -> Option<PeerTx> {
@@ -1454,6 +1523,7 @@ impl Room {
         let connected: std::collections::HashSet<[u8; 16]> =
             listed.iter().filter(|p| p.tx.close.get().is_none()).map(|p| p.peer_id).collect();
         let shred = self.shred.lock().unwrap();
+        let last_departure = shred.last_departure;
         let live = match shred.opened.as_ref() {
             Some(o)
                 if now.saturating_duration_since(o.at) < SHRED_REQUEST_WINDOW
@@ -1462,30 +1532,63 @@ impl Room {
             {
                 o.reached.clone()
             }
-            _ => connected,
+            _ => connected.clone(),
         };
         drop(shred);
 
         let mut acks = self.purge_acks.lock().unwrap();
-        acks.retain(|_, set| now.saturating_duration_since(set.opened) < PURGE_ACK_TTL);
+        acks.retain(|_, set| kept(set, now));
         if !acks.contains_key(request_id) && acks.len() >= MAX_PURGE_REQUEST_IDS {
-            // Full of unresolved votes: drop the oldest rather than grow.
-            if let Some(oldest) =
-                acks.iter().min_by_key(|(_, s)| s.opened).map(|(k, _)| k.clone())
-            {
-                acks.remove(&oldest);
+            // Full of unresolved votes: drop the oldest rather than grow. One
+            // a timer will settle is kept; if every one is, this ack is not.
+            match acks.iter().filter(|(_, s)| !s.scheduled).min_by_key(|(_, s)| s.opened).map(|(k, _)| k.clone()) {
+                Some(oldest) => {
+                    acks.remove(&oldest);
+                }
+                None => return PurgeAckStatus::Pending,
             }
         }
         let set = acks.entry(request_id.to_string()).or_insert_with(|| PurgeAckSet {
             peers: std::collections::HashSet::new(),
-            cohort: live.clone(),
+            cohort: live,
             opened: now,
+            held: false,
+            scheduled: false,
         });
         set.peers.insert(peer_id);
-        if !set.cohort.is_empty() && set.cohort.is_subset(&set.peers) {
-            PurgeAckStatus::AllAcked(request_id.to_string())
-        } else {
-            PurgeAckStatus::Pending
+        match settle(set, &connected, last_departure, now) {
+            Settled::Done => PurgeAckStatus::AllAcked(request_id.to_string()),
+            Settled::Wait(after) => PurgeAckStatus::Deferred(request_id.to_string(), after),
+            Settled::Pending => PurgeAckStatus::Pending,
+        }
+    }
+
+    /// Settle a set of acks whose completion was put off (`Deferred`), once
+    /// its wait has run. `Deferred` again means wait again: someone else
+    /// left without acking meanwhile.
+    pub fn settle_purge(&self, request_id: &str) -> PurgeAckStatus {
+        self.settle_purge_at(request_id, Instant::now())
+    }
+
+    fn settle_purge_at(&self, request_id: &str, now: Instant) -> PurgeAckStatus {
+        // Lock order: `peers`, then `shred`, then `purge_acks`.
+        let listed = self.peers.lock().unwrap();
+        let connected: std::collections::HashSet<[u8; 16]> =
+            listed.iter().filter(|p| p.tx.close.get().is_none()).map(|p| p.peer_id).collect();
+        let last_departure = self.shred.lock().unwrap().last_departure;
+        let mut acks = self.purge_acks.lock().unwrap();
+        let Some(set) = acks.get_mut(request_id) else {
+            return PurgeAckStatus::Pending;
+        };
+        // Its acks are all in and its members have gone to wipe; whoever is
+        // still to ack (the member who left, back now) gets a full
+        // `PURGE_ACK_TTL` from here.
+        set.scheduled = false;
+        set.opened = now;
+        match settle(set, &connected, last_departure, now) {
+            Settled::Done => PurgeAckStatus::AllAcked(request_id.to_string()),
+            Settled::Wait(after) => PurgeAckStatus::Deferred(request_id.to_string(), after),
+            Settled::Pending => PurgeAckStatus::Pending,
         }
     }
 
@@ -1541,6 +1644,9 @@ impl Room {
 pub enum PurgeAckStatus {
     AllAcked(String),
     Pending,
+    /// Everyone in the cohort has acked, but someone left without acking a
+    /// moment ago. Call `settle_purge` after this long.
+    Deferred(String, Duration),
 }
 
 /// Peer ids are server-assigned and untrusted by clients (spec §5.3). A boot
@@ -2183,6 +2289,20 @@ mod purge_ack_tests {
         room.add_peer(None, None, PeerTx::new(tx, 1 << 20)).unwrap().peer_id
     }
 
+    /// The last ack of a set that a departure a moment ago puts off: it
+    /// completes when its timer settles it, once the departure is 30 seconds
+    /// old.
+    fn completes_after_the_wait(r: &Room, peer: [u8; 16], now: Instant) {
+        assert!(
+            matches!(r.note_purge_ack_at("consensus", peer, now), PurgeAckStatus::Deferred(..)),
+            "a departure a moment ago puts the purge off"
+        );
+        assert_eq!(
+            r.settle_purge_at("consensus", now + SHRED_DEPARTURE_GRACE + Duration::from_secs(1)),
+            PurgeAckStatus::AllAcked("consensus".into())
+        );
+    }
+
     /// A connection under signing key `[key; 32]`. The same `key` twice is
     /// one person reconnecting, or holding two tabs.
     fn connect_as(room: &Room, key: u8) -> [u8; 16] {
@@ -2250,6 +2370,7 @@ mod purge_ack_tests {
             match r.note_purge_ack("invented-id", hostile) {
                 PurgeAckStatus::Pending => {}
                 PurgeAckStatus::AllAcked(_) => panic!("single ack must never satisfy quorum"),
+                PurgeAckStatus::Deferred(..) => panic!("single ack must never satisfy quorum"),
             }
         }
     }
@@ -2349,7 +2470,7 @@ mod purge_ack_tests {
             PurgeAckStatus::Pending,
             "the requester alone is not the room agreeing"
         );
-        assert_eq!(r.note_purge_ack("consensus", a_again), PurgeAckStatus::AllAcked("consensus".into()));
+        completes_after_the_wait(&r, a_again, Instant::now());
     }
 
     /// The same after a reload, which makes a new signing key in the web
@@ -2368,7 +2489,7 @@ mod purge_ack_tests {
             PurgeAckStatus::Pending,
             "the requester alone is not the room agreeing"
         );
-        assert_eq!(r.note_purge_ack("consensus", a_reloaded), PurgeAckStatus::AllAcked("consensus".into()));
+        completes_after_the_wait(&r, a_reloaded, Instant::now());
     }
 
     /// A member present at the request leaving for good voids it too: the
@@ -2389,7 +2510,7 @@ mod purge_ack_tests {
             PurgeAckStatus::Pending,
             "with the record void, the newcomer is waited for"
         );
-        assert_eq!(r.note_purge_ack("consensus", late), PurgeAckStatus::AllAcked("consensus".into()));
+        completes_after_the_wait(&r, late, Instant::now());
     }
 
     /// JOIN's signing key is a claim, and every key is in the roster. While
@@ -2423,7 +2544,7 @@ mod purge_ack_tests {
         let back = connect_as(&r, 3);
         assert_eq!(r.note_purge_ack("consensus", m), PurgeAckStatus::Pending);
         assert_eq!(r.note_purge_ack("consensus", a), PurgeAckStatus::Pending);
-        assert_eq!(r.note_purge_ack("consensus", back), PurgeAckStatus::AllAcked("consensus".into()));
+        completes_after_the_wait(&r, back, Instant::now());
     }
 
     /// Audit V2 review r2: a member who left just before the request (a
@@ -2444,10 +2565,7 @@ mod purge_ack_tests {
             PurgeAckStatus::Pending,
             "the requester was alone only because the other member had just dropped"
         );
-        assert_eq!(
-            r.note_purge_ack_at("consensus", a_again, t + Duration::from_secs(2)),
-            PurgeAckStatus::AllAcked("consensus".into())
-        );
+        completes_after_the_wait(&r, a_again, t + Duration::from_secs(2));
     }
 
     /// The bound, in absolute times: a departure 31 seconds before the
@@ -2487,6 +2605,74 @@ mod purge_ack_tests {
             r.note_purge_ack_at("after", a, t0 + Duration::from_secs(181)),
             PurgeAckStatus::Pending,
             "an ack after the window does not use the old cohort"
+        );
+    }
+
+    /// Review r3 G2: with no shred request the cohort is everyone connected.
+    /// A member who made the server drop the others (a full queue) could ack
+    /// in the moment before they reconnected and purge alone.
+    #[test]
+    fn a_purge_right_after_someone_left_without_acking_does_not_complete_at_once() {
+        let r = room();
+        let m = connect_as(&r, 1);
+        let a = connect_as(&r, 2);
+        r.remove_peer(&a);
+        let t = Instant::now();
+        assert!(
+            matches!(r.note_purge_ack_at("consensus", m, t), PurgeAckStatus::Deferred(_, _)),
+            "the member who just dropped has not agreed"
+        );
+        let a_again = connect_as(&r, 2);
+        assert_eq!(
+            r.settle_purge_at("consensus", t + Duration::from_secs(31)),
+            PurgeAckStatus::Pending,
+            "once back, the member who dropped has to agree too"
+        );
+        assert_eq!(
+            r.note_purge_ack_at("consensus", a_again, t + Duration::from_secs(32)),
+            PurgeAckStatus::AllAcked("consensus".into())
+        );
+    }
+
+    /// Every member wipes and closes its socket the moment it acks, so the
+    /// first to ack is often gone before the last ack arrives. That is not a
+    /// departure that holds the purge.
+    #[test]
+    fn members_who_leave_after_acking_do_not_hold_the_purge() {
+        let r = room();
+        let a = connect_as(&r, 1);
+        let b = connect_as(&r, 2);
+        assert_eq!(r.note_purge_ack("consensus", a), PurgeAckStatus::Pending);
+        r.remove_peer(&a);
+        assert_eq!(r.note_purge_ack("consensus", b), PurgeAckStatus::AllAcked("consensus".into()));
+    }
+
+    /// Someone who leaves without acking and does not come back puts the
+    /// purge off for 30 seconds and no more: the members who acked have gone
+    /// to wipe, and nobody connected then is left to agree.
+    #[test]
+    fn a_purge_put_off_by_a_departure_completes_once_it_is_thirty_seconds_old() {
+        let r = room();
+        let a = connect_as(&r, 1);
+        let b = connect_as(&r, 2);
+        let c = connect_as(&r, 3);
+        r.remove_peer(&c);
+        let t = Instant::now();
+        assert_eq!(r.note_purge_ack_at("consensus", a, t), PurgeAckStatus::Pending);
+        assert!(matches!(
+            r.note_purge_ack_at("consensus", b, t + Duration::from_secs(1)),
+            PurgeAckStatus::Deferred(_, after) if after <= SHRED_DEPARTURE_GRACE
+        ));
+        assert_eq!(
+            r.note_purge_ack_at("consensus", b, t + Duration::from_secs(2)),
+            PurgeAckStatus::Pending,
+            "one timer at a time"
+        );
+        r.remove_peer(&a);
+        r.remove_peer(&b);
+        assert_eq!(
+            r.settle_purge_at("consensus", t + Duration::from_secs(31)),
+            PurgeAckStatus::AllAcked("consensus".into())
         );
     }
 

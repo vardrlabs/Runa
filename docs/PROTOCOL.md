@@ -174,7 +174,9 @@ connection and a new signing key. A request that passes within 30 seconds
 after any connection left the room is recorded as reaching nobody, which voids
 it in the same way: the member who left was not reached, and would come back
 after the request as a newcomer. 30 seconds covers the client's longest
-reconnect delay (15 seconds). A connection removed by an EVICT_COMMIT
+reconnect delay (15 seconds plus jitter, under 20 seconds). Only a connection
+that had not acked counts as leaving here: one that has acked is leaving to
+wipe. A connection removed by an EVICT_COMMIT
 (amendment K), the target or a peer closed with 4005, is taken out of the
 record instead and does not count as leaving, so the rest of the cohort can
 still finish the vote. The record is the server's own, so no peer can shrink
@@ -184,10 +186,24 @@ alone for the next 180 seconds, even if others join meanwhile. And anyone in
 the room can keep it open on purpose: a member present at the request can
 approve and never ack, and anyone with the link can send a request of their
 own mid-vote, which the server cannot tell from a voter's, so that the record
-then includes them. Both have been true since the cohort was introduced. A
-partial set of acks is dropped after 30 seconds: a real decision's acks all
-arrive within a round trip, and a stale set would otherwise hold its cohort
-over the next one.
+then includes them. Both have been true since the cohort was introduced.
+
+The same 30 seconds hold a purge back. If a connection that had not acked left
+the room less than 30 seconds before the ack that would complete a set, the
+purge waits until that departure is 30 seconds old, and from then on it also
+needs an ack from every connection connected at that point. With no request
+recorded, the cohort is everyone connected, so a member who made the server
+drop the others (a full queue is dropped from the room) could otherwise ack in
+the moment before they reconnected and purge alone. The members have acked
+and gone to wipe by then and send nothing more, so the server settles the set
+itself when the wait is over. A member who left and does not come back delays
+an honest purge by up to 30 seconds; one who comes back has to ack, which an
+honest client that never saw the vote does not, so the purge then does not
+happen. Someone able to keep a member out for longer than 30 seconds, by using
+up the connections one address or the whole server may hold, can still purge
+without them. A partial set of acks is dropped after 30 seconds, counted again
+from when such a wait ends: a real decision's acks all arrive within a round
+trip, and a stale set would otherwise hold its cohort over the next one.
 
 A shred is decided by UNANIMOUS only: every entry in the roster the request
 froze has to approve, and a single REJECT ends it. A client refuses a request
