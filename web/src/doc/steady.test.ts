@@ -649,6 +649,42 @@ describe("Steady on the wire", () => {
     w.teardown();
   }, 60_000);
 
+  it("keeps a part that a drain was encrypting off the grid when Steady is turned on", async () => {
+    vi.useFakeTimers({ toFake: [...(FAKE!.toFake ?? []), "performance"] });
+    const w = await wire();
+    let big = "";
+    for (let i = 0; big.length < 2_500_000; i++) big += `${i.toString(36)} `;
+    // Steady comes on while the drain is encrypting its second part, after
+    // the rate limit has let it through.
+    const cipher = (w.socket as unknown as { cipher: { encrypt: (h: Uint8Array, p: Uint8Array) => Promise<Uint8Array> } }).cipher;
+    const encrypt = cipher.encrypt.bind(cipher);
+    let parts = 0;
+    let tOn = 0;
+    let sentBefore = 0;
+    cipher.encrypt = async (h, p) => {
+      const out = await encrypt(h, p);
+      if (p.length > 100_000 && ++parts === 2) {
+        tOn = Date.now();
+        sentBefore = w.activity().length;
+        w.steadyOn();
+      }
+      return out;
+    };
+    w.doc.ydoc.transact(() => w.doc.text.insert(0, big), "local");
+    await run(3000);
+    expect(tOn).toBeGreaterThan(0);
+    const after = w.activity().slice(sentBefore);
+    expect(after.length).toBeGreaterThan(0);
+    // Nothing leaves before the first tick, and then only on ticks.
+    for (const f of after) {
+      expect(f.at - tOn, `frame at ${f.at - tOn}`).toBeGreaterThanOrEqual(STEADY_INTERVAL_MS);
+      expect((f.at - tOn) % STEADY_INTERVAL_MS, `frame at ${f.at - tOn}`).toBeLessThan(10);
+    }
+    const slots = after.map((f) => Math.floor((f.at - tOn) / STEADY_INTERVAL_MS));
+    expect(new Set(slots).size).toBe(slots.length);
+    w.teardown();
+  }, 60_000);
+
   it("stops a drain already running when Steady is turned on", async () => {
     vi.useFakeTimers(FAKE);
     const w = await wire();

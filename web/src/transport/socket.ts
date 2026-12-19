@@ -1278,6 +1278,14 @@ export class RunaSocket {
         const header = this.ownHeader(FT.DOC_UPDATE);
         const envelope = await this.cipher.encrypt(header, plaintext);
         if (gen !== this.generation) continue;
+        // The same for Steady turned on while this frame was being sealed. Its
+        // nonce is never used again; a gap in the counter is harmless, as for
+        // a frame dropped by the generation check just above.
+        if (limit === Infinity && this.steadyMin !== null) {
+          this.bucket.frames += 1;
+          this.bucket.bytes += plaintext.length + DOC_FRAME_OVERHEAD;
+          return sentNow;
+        }
         if (!this.rawSend(concatBytes(header, envelope))) return sentNow;
         sentNow += 1;
         item.sent += 1;
