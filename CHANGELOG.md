@@ -77,6 +77,29 @@ section, so this file is not documentation of the release, it is part of it.
 
 ### Security
 
+- **One member with extra connections could knock other members off a room.**
+  The server drops a member whose outgoing queue is full, because a member
+  who misses an edit or a removal would silently fall out of step. Each
+  connection had its own sending limit, though, and a room takes 32 of them,
+  so from 0.2.0-rc.2 through 0.5.4 one person with extra tabs or scripted
+  connections could send many bursts into a room at once, fill a slower
+  member's queue and get them dropped. With that member out, everyone the
+  server counted as present was the flooder: their connections could approve
+  a shred nobody had asked for, keep the room full while the member tried to
+  get back in, or, with the removal feature added above, change the link on
+  their own votes alone.
+  A room now has one sending budget shared by all of its connections, the
+  same 1 MiB a second as a single connection by default (`RUNA_ROOM_BYTE_RATE`),
+  with a burst of at most half a member's queue. A frame the room can't take
+  yet waits on its sender's connection, so nobody is closed for it, and a
+  connection that has sent more than its fair share waits first, so someone
+  typing goes straight through a flood. Presence frames are now skipped for a
+  member whose queue is busy instead of getting them dropped: the page sends
+  presence again every ten seconds. Presence and log replay may only fill
+  half of a member's queue, so the edits, snapshots and removal frames behind
+  them always fit. A member who can't keep up with one connection's worth of
+  traffic can still fall behind and be dropped, as before. Nobody's key or
+  text was exposed.
 - **One member could pass off another member's old shred approval as a new
   one.** A shred vote signs the id of the request it answers, and the person
   asking chooses that id. From 0.2.0-rc.2 through 0.5.4 nothing refused a

@@ -1,0 +1,555 @@
+//! One member with extra connections used to be able to knock others off a
+//! room: everything sent to a room is copied into every other member's
+//! outbound queue, the server drops a member whose queue is full, and each
+//! connection had its own inbound limit, so thirty-one connections could send
+//! thirty-one bursts at once. With the member out, "who is present" rules
+//! (a shred's cohort, a removal's cohort) no longer asked them.
+//!
+//! The room now has one inbound budget for all of its connections, and
+//! presence frames are skipped for a member whose queue is busy instead of
+//! dropping the member.
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
+use runa_server::build_router;
+use runa_server::runar::evict;
+use runa_server::sha2::{Digest, Sha256};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+const FT_JOIN: u8 = 0x01;
+const FT_JOIN_ACK: u8 = 0x02;
+const FT_DOC_UPDATE: u8 = 0x03;
+const FT_AWARENESS: u8 = 0x06;
+const FT_DOC_ACK: u8 = 0x09;
+const FT_PURGE: u8 = 0x13;
+const FT_PURGE_ACK: u8 = 0x14;
+const FT_PING: u8 = 0x17;
+const FT_PONG: u8 = 0x18;
+const FT_EVICT_COMMIT: u8 = 0x23;
+const FT_EVICT_REQUEST: u8 = 0x24;
+
+const KIB: usize = 1024;
+
+fn config() -> runa_server::config::Config {
+    runa_server::config::Config {
+        auth_floor: Duration::from_millis(10),
+        dist_dir: "/nonexistent".into(),
+        auth_attempts_per_room_per_min: 1000,
+        auth_attempts_per_ip_per_min: 1000,
+        max_conns_per_ip: 64,
+        ..runa_server::config::Config::default()
+    }
+}
+
+async fn spawn(cfg: runa_server::config::Config) -> (String, runa_server::AppState) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = runa_server::AppState::new(cfg);
+    let app = build_router(state.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+            .await
+            .unwrap();
+    });
+    (format!("http://{addr}"), state)
+}
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut b = [0u8; N];
+    getrandom::fill(&mut b).unwrap();
+    b
+}
+
+#[derive(Clone)]
+struct Keys {
+    room: String,
+    id: [u8; 16],
+    auth: [u8; 32],
+}
+
+async fn create_room(server: &str) -> Keys {
+    let auth: [u8; 32] = random();
+    let verifier: [u8; 32] = Sha256::digest(auth).into();
+    let resp = reqwest::Client::new()
+        .post(format!("{server}/api/rooms/unlisted"))
+        .json(&json!({
+            "verifier": B64.encode(verifier),
+            "kdf": { "m_kib": 65536, "t": 3, "p": 1, "salt": B64.encode(random::<16>()) },
+            "ttl": { "kind": "idle-peers", "secs": 3600 },
+            "config_blob": B64.encode(b"sealed-config"),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let body: Value = resp.json().await.unwrap();
+    let room = body["room_id"].as_str().unwrap().to_string();
+    let id = hex::decode(&room).unwrap().try_into().unwrap();
+    Keys { room, id, auth }
+}
+
+fn frame(room: &str, ft: u8, body: &[u8]) -> Message {
+    let mut f: Vec<u8> = vec![0x52, 0x55, 0x01, ft];
+    f.extend_from_slice(&hex::decode(room).unwrap());
+    f.extend_from_slice(&[0u8; 4]);
+    f.extend_from_slice(&[1, 2, 3, 4]);
+    f.extend_from_slice(&[0u8; 4]);
+    f.extend_from_slice(body);
+    Message::Binary(f.into())
+}
+
+fn json_frame(room: &str, ft: u8, body: Value) -> Message {
+    frame(room, ft, &serde_json::to_vec(&body).unwrap())
+}
+
+/// A frame of `ft` that is `len` bytes long on the wire, header included.
+fn sized(room: &str, ft: u8, len: usize, fill: u8) -> Message {
+    frame(room, ft, &vec![fill; len - 32])
+}
+
+fn body_json(f: &[u8]) -> Value {
+    serde_json::from_slice(&f[32..]).unwrap()
+}
+
+async fn connect(server: &str, room: &str) -> Ws {
+    let url = format!("{}/socket/{room}", server.replacen("http://", "ws://", 1));
+    tokio_tungstenite::connect_async(url.into_client_request().unwrap()).await.unwrap().0
+}
+
+/// A connection whose own receive buffer is small, so what the server cannot
+/// write to it waits in the server's queue for it rather than in the kernel.
+/// It stands for a member on a slow downlink.
+async fn connect_narrow(server: &str, room: &str) -> Ws {
+    let addr: SocketAddr = server.trim_start_matches("http://").parse().unwrap();
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_recv_buffer_size(16 * KIB as u32).unwrap();
+    let stream = sock.connect(addr).await.unwrap();
+    let url = format!("ws://{addr}/socket/{room}");
+    tokio_tungstenite::client_async(
+        url.into_client_request().unwrap(),
+        tokio_tungstenite::MaybeTlsStream::Plain(stream),
+    )
+    .await
+    .unwrap()
+    .0
+}
+
+async fn join_on(mut ws: Ws, k: &Keys, pubkey: &[u8], caps: Value) -> (Ws, Value) {
+    let mut body = json!({ "auth_key": B64.encode(k.auth), "pubkey": B64.encode(pubkey) });
+    for (name, v) in caps.as_object().unwrap() {
+        body[name] = v.clone();
+    }
+    ws.send(json_frame(&k.room, FT_JOIN, body)).await.unwrap();
+    let ack = body_json(&next_of(&mut ws, FT_JOIN_ACK).await);
+    (ws, ack)
+}
+
+async fn joined(server: &str, k: &Keys, pubkey: &[u8], caps: Value) -> (Ws, [u8; 16]) {
+    let (ws, ack) = join_on(connect(server, &k.room).await, k, pubkey, caps).await;
+    (ws, peer_id(&ack))
+}
+
+fn peer_id(ack: &Value) -> [u8; 16] {
+    B64.decode(ack["peer_id"].as_str().unwrap()).unwrap().try_into().unwrap()
+}
+
+/// The next binary frame of type `ft`, skipping others.
+async fn next_of(ws: &mut Ws, ft: u8) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match ws.next().await.expect("stream ended").unwrap() {
+                Message::Binary(b) if b.len() >= 4 && b[3] == ft => return b.to_vec(),
+                Message::Close(c) => panic!("closed ({c:?}) waiting for {ft:#x}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for frame {ft:#x}"))
+}
+
+/// Joins with `auth` on a fresh connection and returns the JOIN_ACK, or the
+/// ERROR's code.
+async fn try_join(server: &str, k: &Keys, auth: [u8; 32]) -> Result<Value, u64> {
+    let mut ws = connect(server, &k.room).await;
+    let body = json!({ "auth_key": B64.encode(auth), "pubkey": B64.encode(random::<32>()) });
+    ws.send(json_frame(&k.room, FT_JOIN, body)).await.unwrap();
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("timeout").expect("closed").unwrap();
+        if let Message::Binary(b) = m {
+            match b[3] {
+                FT_JOIN_ACK => return Ok(body_json(&b)),
+                0x30 => return Err(body_json(&b)["code"].as_u64().unwrap()),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The room's roster as the server reports it in a PONG.
+async fn roster(tx: &mut futures_util::stream::SplitSink<Ws, Message>, seen: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>, room: &str) -> Vec<String> {
+    tx.send(json_frame(room, FT_PING, json!({}))).await.expect("the flood pushed M's own connection out");
+    loop {
+        let f = tokio::time::timeout(Duration::from_secs(5), seen.recv()).await.expect("no PONG").expect("M closed");
+        if f[3] == FT_PONG {
+            return body_json(&f)["roster"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["peer_id"].as_str().unwrap().to_string())
+                .collect();
+        }
+    }
+}
+
+/// Split a connection, and forward every binary frame it receives to a
+/// channel. Ends the channel when the connection closes.
+fn tap(ws: Ws) -> (futures_util::stream::SplitSink<Ws, Message>, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+    let (tx, mut rx) = ws.split();
+    let (seen_tx, seen) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        while let Some(Ok(msg)) = rx.next().await {
+            if let Message::Binary(b) = msg {
+                if seen_tx.send(b.to_vec()).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    (tx, seen)
+}
+
+/// What a member who reads at `bytes_per_sec` has received.
+#[derive(Default)]
+struct Reader {
+    updates: AtomicUsize,
+    presence: AtomicUsize,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+fn read_at(ws: Ws, bytes_per_sec: usize) -> Arc<Reader> {
+    let (tx, rx) = ws.split();
+    let seen = read_half_at(rx, bytes_per_sec);
+    // Kept open for as long as the reader runs.
+    let keep = seen.clone();
+    tokio::spawn(async move {
+        let _tx = tx;
+        while !keep.closed.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    seen
+}
+
+fn read_half_at(mut rx: futures_util::stream::SplitStream<Ws>, bytes_per_sec: usize) -> Arc<Reader> {
+    let seen = Arc::new(Reader::default());
+    let out = seen.clone();
+    tokio::spawn(async move {
+        while let Some(msg) = rx.next().await {
+            match msg {
+                Ok(Message::Binary(b)) => {
+                    match b[3] {
+                        FT_DOC_UPDATE => out.updates.fetch_add(1, Ordering::SeqCst),
+                        FT_AWARENESS => out.presence.fetch_add(1, Ordering::SeqCst),
+                        _ => 0,
+                    };
+                    tokio::time::sleep(Duration::from_secs_f64(b.len() as f64 / bytes_per_sec as f64)).await;
+                }
+                Ok(Message::Close(_)) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        out.closed.store(true, Ordering::SeqCst);
+    });
+    seen
+}
+
+async fn wait_for(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
+    let t0 = std::time::Instant::now();
+    while !done() {
+        assert!(t0.elapsed() < Duration::from_secs(secs), "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits until `want` edits are acknowledged, or until none has been for
+/// three seconds (a connection the flood dropped is never acknowledged).
+async fn stored(acks: &AtomicUsize, want: usize) {
+    let (mut last, mut since) = (0, std::time::Instant::now());
+    loop {
+        let now = acks.load(Ordering::SeqCst);
+        if now >= want {
+            return;
+        }
+        if now != last {
+            (last, since) = (now, std::time::Instant::now());
+        } else if since.elapsed() > Duration::from_secs(3) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Extra connections of one member, each under its own signing key, so each
+/// is a voter of its own. Every one drains what it is sent.
+struct Puppet {
+    key: ed25519_dalek::SigningKey,
+    id: [u8; 16],
+    tx: Option<Sink>,
+}
+
+async fn puppets(server: &str, k: &Keys, n: usize, acks: Arc<AtomicUsize>) -> Vec<Puppet> {
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let key = ed25519_dalek::SigningKey::from_bytes(&random::<32>());
+        let (ws, id) = joined(server, k, &key.verifying_key().to_bytes(), json!({ "acks": true })).await;
+        let (tx, mut rx) = ws.split();
+        let acks = acks.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(msg)) = rx.next().await {
+                if let Message::Binary(b) = msg {
+                    if b[3] == FT_DOC_ACK && body_json(&b)["ok"] == true {
+                        acks.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+        out.push(Puppet { key, id, tx: Some(tx) });
+    }
+    out
+}
+
+type Sink = futures_util::stream::SplitSink<Ws, Message>;
+
+/// Every puppet sends `count` frames as fast as its socket takes them, all at
+/// once, in the background. Each task hands its sink back when it is done.
+fn flood(puppets: &mut [Puppet], make: impl Fn() -> Message + Clone + Send + 'static, count: usize) -> Vec<tokio::task::JoinHandle<Sink>> {
+    let mut handles = Vec::new();
+    for p in puppets.iter_mut() {
+        let mut tx = p.tx.take().expect("one flood at a time");
+        let make = make.clone();
+        handles.push(tokio::spawn(async move {
+            for _ in 0..count {
+                let _ = tx.send(make()).await;
+            }
+            tx
+        }));
+    }
+    handles
+}
+
+/// Review r3 G2, from its proof of concept. M's extra connections flood the
+/// room with presence frames while A, on a slow downlink, is not reading.
+/// The server used to drop A for the full queue, and with A gone everyone
+/// connected was M, so M's connections could purge the room with no shred
+/// request at all. A comes back to "this room is gone".
+///
+/// Presence now waits for room in A's queue or is skipped, and the room's
+/// budget holds the flood to one room's worth, so A stays, the purge needs A
+/// too, and an edit sent after the flood still reaches A.
+#[tokio::test]
+async fn a_presence_flood_from_extra_connections_cannot_push_a_member_out_to_purge_without_them() {
+    let (server, _) = spawn(config()).await;
+    let k = create_room(&server).await;
+    let (m, _) = joined(&server, &k, &[1; 32], json!({ "heartbeat": true })).await;
+    let (a, a_ack) = join_on(connect_narrow(&server, &k.room).await, &k, &[2; 32], json!({})).await;
+    let a_id = a_ack["peer_id"].as_str().unwrap().to_string();
+    let (mut m_tx, mut m_seen) = tap(m);
+
+    let acks = Arc::new(AtomicUsize::new(0));
+    let mut ps = puppets(&server, &k, 8, acks).await;
+    let room = k.room.clone();
+    let floods = flood(&mut ps, move || sized(&room, FT_AWARENESS, 512 * KIB, 0x41), 3);
+    // The proof of concept saw A gone within a few hundred milliseconds.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        roster(&mut m_tx, &mut m_seen, &k.room).await.contains(&a_id),
+        "the flood pushed A out of the room"
+    );
+
+    // M and every one of its connections ack a purge nobody asked for.
+    for h in floods {
+        let room = k.room.clone();
+        tokio::spawn(async move {
+            let mut tx = h.await.unwrap();
+            let _ = tx.send(json_frame(&room, FT_PURGE_ACK, json!({ "request_id": "consensus" }))).await;
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    m_tx.send(json_frame(&k.room, FT_PURGE_ACK, json!({ "request_id": "consensus" }))).await.unwrap();
+    let purged = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(f) = m_seen.recv().await {
+            if f[3] == FT_PURGE {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert!(!matches!(purged, Ok(true)), "the room was purged without A");
+
+    // An edit sent now reaches A, behind whatever presence fitted.
+    m_tx.send(frame(&k.room, FT_DOC_UPDATE, b"after the flood")).await.unwrap();
+    let a_reader = read_at(a, 64 * 1024 * 1024);
+    wait_for("the edit to reach A", 15, || a_reader.updates.load(Ordering::SeqCst) == 1).await;
+    assert!(!a_reader.closed.load(Ordering::SeqCst), "A was closed");
+    assert!(roster(&mut m_tx, &mut m_seen, &k.room).await.contains(&a_id));
+}
+
+fn kx_caps(mut caps: Value) -> Value {
+    let mut p = vec![0x04u8];
+    p.extend_from_slice(&random::<32>());
+    p.extend_from_slice(&random::<32>());
+    caps["kx_pubkey"] = json!(B64.encode(p));
+    caps["kx_sig"] = json!(B64.encode([7u8; 64]));
+    caps
+}
+
+/// An EVICT_COMMIT body for a link change (amendment K), signed by `voters`.
+/// Returns it with the key the new verifier is the hash of.
+fn link_change(room: &[u8; 16], voters: &[(&ed25519_dalek::SigningKey, [u8; 16])]) -> (Vec<u8>, [u8; 32]) {
+    use ed25519_dalek::Signer as _;
+    let new_auth: [u8; 32] = random();
+    let verifier: [u8; 32] = Sha256::digest(new_auth).into();
+    let request_id: [u8; 16] = random();
+    let config = b"sealed-again";
+    let mut b = Vec::new();
+    b.extend_from_slice(&request_id);
+    b.extend_from_slice(&[0; 16]);
+    b.extend_from_slice(&[0; 32]);
+    b.extend_from_slice(&verifier);
+    b.extend_from_slice(&random::<16>());
+    b.extend_from_slice(&(config.len() as u32).to_be_bytes());
+    b.extend_from_slice(config);
+    b.push(voters.len() as u8);
+    for (key, voter) in voters {
+        let msg = evict::statement(room, &request_id, 0, None, voter, &verifier);
+        b.extend_from_slice(voter);
+        b.push(64);
+        b.extend_from_slice(&key.sign(&msg).to_bytes());
+    }
+    b.extend_from_slice(b"opaque tail");
+    (b, new_auth)
+}
+
+/// Review r4 B2, on main. M's extra connections flood the room with edits,
+/// which the server must deliver, while A reads at a steady 2 MiB a second.
+/// Six connections send their whole burst each, 12 MiB at once.
+/// The server used to drop A for the full queue. M then asked to change the
+/// link in the gap, the vote was counted against the connections present,
+/// all M's, and the link changed on M's votes alone: A, back as a newcomer,
+/// was never asked, and A's link stopped opening the room.
+///
+/// The room's budget now holds the flood to what one room may send, which A
+/// keeps up with, so A is never dropped, is counted in the request's cohort,
+/// and a commit without A's vote is refused.
+#[tokio::test]
+async fn an_edit_flood_from_extra_connections_cannot_push_a_member_out_to_change_the_link_without_them() {
+    let (server, _) = spawn(config()).await;
+    let k = create_room(&server).await;
+    let m_key = ed25519_dalek::SigningKey::from_bytes(&random::<32>());
+    let (m, m_id) = joined(&server, &k, &m_key.verifying_key().to_bytes(), kx_caps(json!({}))).await;
+    let (a, _) = join_on(connect_narrow(&server, &k.room).await, &k, &[2; 32], kx_caps(json!({}))).await;
+    let a_seen = read_at(a, 2 * 1024 * 1024);
+    let (mut m_tx, _m_seen) = tap(m);
+
+    // Six connections flood, each with the whole of its own burst (2 MiB);
+    // three more only vote.
+    let acks = Arc::new(AtomicUsize::new(0));
+    let mut ps = puppets(&server, &k, 9, acks.clone()).await;
+    let room = k.room.clone();
+    let floods = flood(&mut ps[..6], move || sized(&room, FT_DOC_UPDATE, 256 * KIB, 0x42), 8);
+    stored(&acks, 48).await;
+    for h in floods {
+        let _ = h.await.unwrap();
+    }
+
+    // M asks, then commits a new link with its own votes and its puppets'.
+    m_tx.send(frame(&k.room, FT_EVICT_REQUEST, b"sealed request")).await.unwrap();
+    let mut voters = vec![(&m_key, m_id)];
+    voters.extend(ps.iter().map(|p| (&p.key, p.id)));
+    let (body, _new_auth) = link_change(&k.id, &voters);
+    m_tx.send(frame(&k.room, FT_EVICT_COMMIT, &body)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let ack = try_join(&server, &k, k.auth).await;
+    assert!(ack.is_ok(), "the link changed without A: old link now answers {ack:?}");
+    assert_eq!(ack.unwrap()["root_epoch"], 0);
+    wait_for("every flood edit to reach A", 15, || a_seen.updates.load(Ordering::SeqCst) == 48).await;
+    assert!(!a_seen.closed.load(Ordering::SeqCst), "A was dropped");
+}
+
+/// The budget must not touch an honest room. One person pastes a large
+/// document the way the page sends it (parts of at most half the byte rate,
+/// paced to half the rate with a burst of one second's worth), while eight
+/// others move their cursors at the page's fastest presence rate (one frame
+/// every 120 ms, padded to Steady mode's 572 bytes) and someone else reads.
+/// Nothing is held back, nobody is closed, and every part is stored and
+/// delivered.
+#[tokio::test]
+async fn an_honest_busy_room_is_never_held_back() {
+    let (server, state) = spawn(config()).await;
+    let k = create_room(&server).await;
+    let (writer, _) = joined(&server, &k, &[1; 32], json!({ "acks": true })).await;
+    let (mut w_tx, mut w_seen) = tap(writer);
+    let (reader, _) = joined(&server, &k, &[2; 32], json!({})).await;
+    let read = read_at(reader, usize::MAX / 2);
+
+    let mut cursors = Vec::new();
+    let mut senders = Vec::new();
+    for i in 0..8u8 {
+        let (ws, _) = joined(&server, &k, &[10 + i; 32], json!({})).await;
+        let (mut tx, rx) = ws.split();
+        cursors.push(read_half_at(rx, usize::MAX / 2));
+        let room = k.room.clone();
+        senders.push(tokio::spawn(async move {
+            for _ in 0..34 {
+                tx.send(sized(&room, FT_AWARENESS, 572, 0x50 + i)).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            tx
+        }));
+    }
+
+    // Two parts at once (the page's one-second burst), then one a second.
+    let part = || sized(&k.room, FT_DOC_UPDATE, 512 * KIB, 0x44);
+    for i in 0..5 {
+        if i >= 2 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        w_tx.send(part()).await.unwrap();
+    }
+    let mut acked = 0;
+    while acked < 5 {
+        let f = tokio::time::timeout(Duration::from_secs(5), w_seen.recv()).await.expect("an ack is late").expect("the writer was closed");
+        if f[3] == FT_DOC_ACK {
+            assert_eq!(body_json(&f)["ok"], true);
+            acked += 1;
+        }
+    }
+    let mut kept = Vec::new();
+    for s in senders {
+        kept.push(s.await.unwrap());
+    }
+    wait_for("every part to reach the reader", 10, || read.updates.load(Ordering::SeqCst) == 5).await;
+    // Every presence frame arrives too: nobody's queue was ever busy.
+    wait_for("everyone's presence to reach the reader", 10, || read.presence.load(Ordering::SeqCst) == 8 * 34).await;
+    for c in &cursors {
+        assert!(!c.closed.load(Ordering::SeqCst), "a presence sender was closed");
+        assert_eq!(c.updates.load(Ordering::SeqCst), 5);
+    }
+    assert!(!read.closed.load(Ordering::SeqCst));
+    let room = state.rooms.get(&k.id).unwrap();
+    assert_eq!(room.inbound_waits(), 0, "an honest frame was held back");
+    drop(kept);
+}

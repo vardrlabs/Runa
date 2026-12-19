@@ -120,6 +120,20 @@ To resize, edit `/etc/runa/runa.env` and `MemoryMax` in the unit, then
 `sudo systemctl restart runa`. A redeploy will not overwrite `runa.env` once
 it exists.
 
+### Sending limits
+
+Each connection may send `RUNA_BYTE_RATE` bytes a second (1 MiB by default),
+and all of one room's connections together may send `RUNA_ROOM_BYTE_RATE`
+(also 1 MiB by default, never less than one connection's rate). The room's
+burst is at most half of a member's queue, because the server drops a member
+whose queue is full and keeps the other half of it for edits. The shipped
+`RUNA_MAX_QUEUE_KB=1024` is raised by the server to two 1 MiB frames, so
+there the room's burst is one frame. Raising
+`RUNA_ROOM_BYTE_RATE` lets busy rooms move faster, but every member then has
+to keep up with that rate to stay in the room. The room's budget never
+closes a connection: a frame over it waits. Details are in PROTOCOL.md,
+"Flow limits".
+
 Two variables must stay unset in production:
 
 - `RUNA_ALLOW_INSECURE` — permits plain `ws://`.

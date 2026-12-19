@@ -14,7 +14,8 @@ its frame-type table, and the features added since.
   payloads are ciphertext blobs; shred payloads are canonical CBOR *inside*
   AES-256-GCM.
 - Limits: frame ≤ 1 MiB · room log ≤ 32 MiB · peers per room ≤ 32.
-  Configurable downward only.
+  Configurable downward only. Sending limits are below, under
+  "Flow limits".
 
 ## Frame layout
 
@@ -110,6 +111,10 @@ known limits.
   a design violation.
 - DOC_UPDATE: append to room log (cap enforced), fan out to other peers, and
   acknowledge to the sender if it asked (amendment E).
+- AWARENESS: relay to other peers (sender excluded). Lossy: a peer whose
+  outbound queue is busy misses the frame and is not dropped for it (see
+  "Flow limits"). The client sends its presence again every ten seconds, and
+  Steady mode's cover is AWARENESS that receivers discard.
 - DOC_SYNC_REQ `{from_index}`: if `from_index <= base_index` send latest
   snapshot (if any) followed by the full tail; else send tail from
   `from_index`. Responses are re-framed as encrypted blobs relayed verbatim
@@ -141,6 +146,40 @@ known limits.
   denominator, and purge a room the remaining occupants never voted on. There
   is no
   timeout path: an unacknowledged request leaves the room intact.
+
+## Flow limits
+
+Each connection may send `RUNA_FRAME_RATE` frames (default 100) and
+`RUNA_BYTE_RATE` bytes (default 1 MiB) a second, each with a burst of twice
+that. A connection that goes past either is closed with 4002, and a client
+that asked for acks is told both in `limits` so it can pace itself under half.
+
+On top of that, every frame that reaches anyone but its sender counts against
+one budget for the whole room, shared by all of its connections:
+`RUNA_ROOM_BYTE_RATE` bytes a second (default 1 MiB, never below
+`RUNA_BYTE_RATE`), with a burst of twice that but no more than half of one
+peer's outbound queue, and never less than one whole frame. Each frame costs
+its length plus 88 bytes, what a peer's queue is charged for it at most.
+PING, DOC_SYNC_REQ and PURGE_ACK are answered to the sender alone and are
+not counted. The room's budget is not a reason to close anyone: a frame it
+cannot take yet waits, the server stops reading that connection until the
+room can take it, and the sender's own TCP window pushes back. Frames from one
+connection keep their order. A connection that has sent more than its fair
+share lately (the burst divided by the connections present) may only spend
+the budget down to a quarter of it, so a flooding connection waits before
+someone typing does. Without the room budget, a member with 31 extra
+connections could send 31 bursts at once and fill a slower member's queue.
+
+Each peer's outbound queue holds `RUNA_MAX_QUEUE_KB` (default 4 MiB, never
+below two frames), counting every frame's length plus 64 bytes. A peer whose
+queue cannot take a DOC_UPDATE, SNAPSHOT, SHRED, EVICT, EPOCH_KEY, TTL or
+roster frame is dropped from the room: losing one silently would leave it out
+of step. AWARENESS and log replay (DOC_SYNC_REQ's answer) may only use half
+of the queue. AWARENESS that does not fit is skipped for that peer; replay
+waits for room. The other half is kept for the frames a peer must have, and
+the room's burst is no larger than that half (give or take one frame's 88
+bytes), so a peer is dropped only when it cannot keep up with what the room
+as a whole may send, however many connections one member opens.
 
 ## Amendments to the master spec's table (documented honestly)
 

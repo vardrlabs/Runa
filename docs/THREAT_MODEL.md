@@ -132,6 +132,36 @@ outvote anyone, because a shred is never decided by counting heads. Against
 whoever runs the server it is enforced by nothing, because they are the one
 telling you who the peers are.
 
+Those rules ask who is present, so they hold only if one member cannot push
+another out of the room. From 0.2.0-rc.2 through 0.5.4 one could. The server
+drops a member whose outgoing queue is full, each connection had its own
+sending limit, and a room takes 32 connections, so a member with extra tabs
+or scripted connections could send that many bursts at once, fill a slower
+member's queue, and have the server drop them. With them out, the flooder's
+connections were everyone present: they could approve a shred nobody had
+asked for, keep the room full while the member tried to come back, or change
+the room's link on their own votes. Now a room has one sending budget shared
+by all of its connections (PROTOCOL.md, "Flow limits"), so extra connections
+add nothing to what reaches anyone else; a frame over budget waits on its
+sender's connection rather than closing anyone, and the connection that has
+sent more than its share waits first. Presence frames are skipped for a
+member whose queue is busy rather than getting them dropped, and presence and
+log replay may fill only half of a queue, so the edits and removal frames
+behind them always fit. What is left is ordinary: a member whose connection
+cannot keep up with what one room may send (1 MiB a second by default) can
+still fall behind and be dropped, by a flooder or by an honest paste. And
+because shares are per connection, a flooder with many connections still
+gets most of the room's rate, so a large frame from someone else (a big paste
+or a snapshot) can wait a long time behind the flood; small frames such as
+typing go through. A tab whose edit has waited ten seconds for its
+acknowledgement treats the connection as dead and reconnects, and a tab that
+reconnects during a removal vote is a newcomer to that vote. So a member who
+floods from many connections during a removal vote can still leave out
+someone who is sending something large at the time: a big paste, or a
+snapshot with an edit typed behind it. The one large frame a member can
+provoke is a snapshot: the member who has been in the room longest takes one
+as the log grows, and it is as large as the document. This is an open item.
+
 If that distinction matters for your use, the mitigation is the same as for
 every other A3 risk: run the server yourself. Nothing in the protocol can fix
 it, because a peer's identity has to arrive from somewhere, and on a first
@@ -254,7 +284,9 @@ What that buys, exactly:
 - **It gives no backward secrecy.** They keep everything they saw.
 - **Anyone not connected at that moment, or who arrived during the vote, is cut
   off too.** Their link stops working, and they need the new one from someone
-  who was there. Each member is shown the new link or passphrase once, with a
+  who was there. Another member cannot make someone "not connected" by
+  flooding the room: see the shred section above on the room's sending
+  budget. Each member is shown the new link or passphrase once, with a
   reminder to send it to anyone who should still be here. Each member checks
   a new passphrase before showing it: that it opens the room and that it can
   be typed back exactly. Letters from another script that look like Latin ones

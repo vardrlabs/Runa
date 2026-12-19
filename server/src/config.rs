@@ -49,6 +49,13 @@ pub struct Config {
     pub epoch_min_interval: Duration,
     pub frames_per_conn_per_sec: u32,
     pub bytes_per_conn_per_sec: u64,
+    /// Bytes all of one room's connections may send in a second between
+    /// them, on top of each connection's own limit. Without it, a member
+    /// with extra connections could send that many bursts into the room at
+    /// once and fill a slower member's queue until the server dropped them.
+    /// Never below `bytes_per_conn_per_sec`, so one connection's whole
+    /// allowance always fits; the burst is `room_burst_bytes`.
+    pub room_bytes_per_sec: u64,
     pub rooms_created_per_ip_per_hour: u32,
     pub named_rooms_created_per_ip_per_hour: u32,
     pub name_lookups_per_ip_per_min: u32,
@@ -109,6 +116,10 @@ impl Default for Config {
             epoch_min_interval: Duration::from_secs(5),
             frames_per_conn_per_sec: 100,
             bytes_per_conn_per_sec: 1024 * 1024,
+            // One connection's rate. The page holds an edit stream to half
+            // of that, so a whole busy room (one person pasting, everyone's
+            // presence) fits with room to spare.
+            room_bytes_per_sec: 1024 * 1024,
             rooms_created_per_ip_per_hour: 20,
             named_rooms_created_per_ip_per_hour: 5,
             name_lookups_per_ip_per_min: 20,
@@ -151,6 +162,7 @@ impl Config {
         }
         c.frames_per_conn_per_sec = env("RUNA_FRAME_RATE", c.frames_per_conn_per_sec);
         c.bytes_per_conn_per_sec = env("RUNA_BYTE_RATE", c.bytes_per_conn_per_sec);
+        c.room_bytes_per_sec = env("RUNA_ROOM_BYTE_RATE", c.room_bytes_per_sec);
         c.rooms_created_per_ip_per_hour = env("RUNA_ROOMS_PER_HR", c.rooms_created_per_ip_per_hour);
         c.named_rooms_created_per_ip_per_hour =
             env("RUNA_NAMED_PER_HR", c.named_rooms_created_per_ip_per_hour);
@@ -210,6 +222,21 @@ impl Config {
         c.max_peers_per_room = c.max_peers_per_room.max(1);
         // A queue smaller than one frame could never accept anything.
         c.max_queued_bytes_per_conn = c.max_queued_bytes_per_conn.max(c.max_frame_bytes * 2);
+        // A room is never stricter than one connection: below that, a single
+        // writer keeping to its own limit would be held back by the room.
+        c.room_bytes_per_sec =
+            c.room_bytes_per_sec.clamp(c.bytes_per_conn_per_sec, u64::from(u32::MAX) / 2);
+    }
+
+    /// The most all of one room's connections may send at once: twice the
+    /// room's rate, but no more than half of one peer's queue, the half that
+    /// presence and log replay may not use. A burst of frames a peer must
+    /// have then fits behind a queue full of presence. Never less than one
+    /// whole frame, which must always be able to pass.
+    pub fn room_burst_bytes(&self) -> u64 {
+        let half_queue = (self.max_queued_bytes_per_conn / 2) as u64;
+        let one_frame = (self.max_frame_bytes + crate::runar::room::RELAY_OVERHEAD) as u64;
+        self.room_bytes_per_sec.saturating_mul(2).min(half_queue).max(one_frame)
     }
 }
 
@@ -255,6 +282,31 @@ mod tests {
         let (frames, bytes) = (usual.frames_per_conn_per_sec, usual.bytes_per_conn_per_sec);
         usual.settle();
         assert_eq!((usual.frames_per_conn_per_sec, usual.bytes_per_conn_per_sec), (frames, bytes), "the defaults are left alone");
+    }
+
+    #[test]
+    fn a_rooms_budget_fits_one_connection_and_half_a_queue() {
+        const MIB: u64 = 1024 * 1024;
+        let mut usual = super::Config::default();
+        usual.settle();
+        assert_eq!(usual.room_bytes_per_sec, MIB, "one connection's rate by default");
+        assert_eq!(usual.room_burst_bytes(), 2 * MIB, "twice the rate, half of a 4 MiB queue");
+
+        // The shipped deployment's queue is floored at two 1 MiB frames, so
+        // the burst is half of it: one whole frame and its overhead.
+        let mut deployed = super::Config { max_queued_bytes_per_conn: 1024 * 1024, ..super::Config::default() };
+        deployed.settle();
+        assert_eq!(deployed.max_queued_bytes_per_conn as u64, 2 * MIB);
+        assert_eq!(deployed.room_burst_bytes(), MIB + crate::runar::room::RELAY_OVERHEAD as u64);
+
+        let mut low = super::Config { room_bytes_per_sec: 1, ..super::Config::default() };
+        low.settle();
+        assert_eq!(low.room_bytes_per_sec, low.bytes_per_conn_per_sec, "never stricter than one connection");
+
+        let mut high = super::Config { room_bytes_per_sec: 64 * MIB, ..super::Config::default() };
+        high.settle();
+        assert_eq!(high.room_bytes_per_sec, 64 * MIB);
+        assert_eq!(high.room_burst_bytes(), 2 * MIB, "a faster room still bursts no more than half a queue");
     }
 
     #[test]
