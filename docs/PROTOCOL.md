@@ -341,6 +341,20 @@ members had shredded.
 - Issued at the very end, not with the warning, so a room shredded during the
   countdown leaves nobody holding a way back. Nothing is written to disk: the
   key is configuration, and the tickets live in members' tabs.
+- From the moment the tickets start going out, the stopping process takes
+  nobody in. A new socket is closed with 1012 before anything on it is read,
+  the same for every room id, and a JOIN for a room whose ticket has been
+  issued is closed with 1012 too. A client keeps its ticket across a JOIN_ACK
+  that carries the `log_id` it held when the ticket arrived, and drops it only
+  on a JOIN_ACK with a new one, so a JOIN_ACK from the stopping process cannot
+  cost it the ticket. Before the fix for audit H1 (December 2026) the stopping
+  process kept taking JOINs for up to three seconds while any connection was
+  open, and a page that reconnected in that time joined the frozen room,
+  dropped its ticket and reached the next process with nothing to present.
+- A client presenting its ticket before a JOIN (below) that is answered 503
+  or 429 waits and presents it again, with the ticket kept, rather than
+  joining. A presentation gets 8 s to be answered, and one that never reached
+  a server lets the JOIN go ahead as before.
 - A member whose JOIN is refused with 4001 while holding a ticket presents it
   to `POST /api/rooms/restore {ticket}`. 201 means restored (or, below,
   replaced) and 200 means another member got there first; either way it

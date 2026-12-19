@@ -34,6 +34,10 @@ pub struct AppState {
     pub live_conns: Arc<std::sync::atomic::AtomicUsize>,
     /// When a restart announced by `begin_restart` will stop the process.
     pub restart_deadline: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    /// Set when `hand_over` starts. From then on the process takes nobody in:
+    /// a page that joined the stopping process after its ticket arrived
+    /// would throw the ticket away (audit H1).
+    pub handing_over: Arc<std::sync::atomic::AtomicBool>,
     pub auth_per_ip: Arc<RateLimiter<String>>,
     pub rooms_created: Arc<RateLimiter<String>>,
     pub named_created: Arc<RateLimiter<String>>,
@@ -57,6 +61,7 @@ impl AppState {
             conn_guard: Arc::new(ConnGuard::new(cfg.max_conns_per_ip, Duration::from_secs(300))),
             live_conns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             restart_deadline: Arc::new(std::sync::Mutex::new(None)),
+            handing_over: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             auth_per_ip: Arc::new(RateLimiter::new(cfg.auth_attempts_per_ip_per_min, Duration::from_secs(60), 100_000)),
             rooms_created: Arc::new(RateLimiter::new(cfg.rooms_created_per_ip_per_hour, Duration::from_secs(3600), 100_000)),
             named_created: Arc::new(RateLimiter::new(cfg.named_rooms_created_per_ip_per_hour, Duration::from_secs(3600), 100_000)),
@@ -117,6 +122,12 @@ impl AppState {
         Some(deadline.saturating_duration_since(std::time::Instant::now()).as_secs())
     }
 
+    /// Whether the restart tickets are going out or gone, after which no
+    /// socket is taken in.
+    pub fn is_handing_over(&self) -> bool {
+        self.handing_over.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn is_restarting(&self) -> bool {
         self.restart_deadline.lock().unwrap().is_some()
     }
@@ -167,6 +178,11 @@ impl AppState {
         let Some(key) = self.cfg.restart_key.as_ref() else {
             return 0;
         };
+        // Before any ticket is issued: a socket that arrives from here on is
+        // closed as a restart without being read (`handle_socket`), and a
+        // JOIN already in flight is refused by its room once the room's
+        // ticket is issued (`Room::admit`).
+        self.handing_over.store(true, std::sync::atomic::Ordering::SeqCst);
         let now = runar::room::unix_now();
         // One entry per member: the index of its room in `issued`, its queue
         // and its room's ticket.

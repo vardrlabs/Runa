@@ -266,11 +266,27 @@ section, so this file is not documentation of the release, it is part of it.
   the old way in, so they join again with what they hold. The page now hands
   its ticket to the server before it joins again, not only after being turned
   away, so the newer ticket wins even when the older one would still let it
-  in. A ticket from the same restart or an earlier one changes nothing. The destroyed-room case
-  can't be closed without the server writing to disk, which it never does, so
-  the threat model now says plainly that two restarts inside ten minutes can
-  bring a destroyed room back as an empty room under its old link. Nothing
-  that was written in it comes back. This was in every release with restart
+  in. A ticket from the same restart or an earlier one changes nothing. The
+  destroyed-room case can't be closed without the server writing to disk,
+  which it never does, so the threat model now says plainly that two restarts
+  inside ten minutes can bring a destroyed room back as an empty room under
+  its old link. Nothing that was written in it comes back. This was in every
+  release with restart tickets, from 0.5.0.
+- **A page that reconnects in the last seconds of a restart no longer loses
+  its room.** After handing out the restart tickets, the stopping server kept
+  answering for up to three seconds while anyone was still connected, and it
+  still let people join. A page reconnects a quarter of a second after being
+  told about the restart, so it often joined the room on the old server, and
+  that successful join made it throw its ticket away. The old server then
+  stopped, and the page reached the new one with nothing to present, so it was
+  told the room was gone. Everyone in a room reconnects on the same schedule,
+  so the whole room ended, which is what the tickets exist to prevent. One
+  idle connection from anyone was enough to keep the old server answering for
+  those three seconds. Now the server takes nobody in once the tickets start
+  going out, the page keeps its ticket until it joins the room as it came back
+  on the new server, a page told to wait tries again later instead of
+  joining, and presenting a ticket gives up after eight seconds instead of
+  leaving the page on "connecting". This was in every release with restart
   tickets, from 0.5.0.
 
 ## 0.5.4

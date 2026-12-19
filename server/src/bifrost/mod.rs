@@ -252,6 +252,14 @@ impl ConnLimits {
 }
 
 pub async fn handle_socket(mut socket: WebSocket, state: AppState, room_hex: String, ip: String) {
+    // The restart tickets are out: this process takes nobody in, whatever the
+    // room, so a page reconnecting after its 1012 cannot join the stopping
+    // process and throw its ticket away (audit H1). Answered before anything
+    // is read and the same for every room id, so it says nothing about any.
+    if state.is_handing_over() {
+        refuse(&mut socket, WireCode::ServiceRestart).await;
+        return;
+    }
     // Process-wide first: the per-IP guard bounds one address, not the sum.
     let max = state.cfg.max_connections;
     if state
@@ -476,9 +484,10 @@ async fn run_connection(
             return refuse_join(&mut sink, room_id, answer_at).await;
         }
         // A newer restart ticket replaced the room after it was looked up
-        // (audit S6). Closed as a restart, so the client joins again and
-        // finds the room that replaced it.
-        Err(JoinError::Replaced) => {
+        // (audit S6), or the room's ticket has been issued and this process
+        // is stopping (audit H1). Closed as a restart, so the client joins
+        // again: the room that replaced it, or the next process.
+        Err(JoinError::Replaced) | Err(JoinError::HandedOver) => {
             let _ = sink
                 .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                     code: u16::from(WireCode::ServiceRestart),

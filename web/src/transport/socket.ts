@@ -340,7 +340,9 @@ export class RunaSocket {
   /// The ticket the last process handed over as it stopped, until a join
   /// succeeds. Kept past that, a room shredded after coming back could be
   /// brought back again by a second restart inside the ticket's lifetime.
-  private restartTicket: { ticket: string; at: number } | null = null;
+  private restartTicket: { ticket: string; at: number; logId: string | undefined } | null = null;
+  /// The `log_id` of the room this connection joined, from its JOIN_ACK.
+  private joinedLogId: string | undefined = undefined;
   /// Whether the server has taken the held ticket, so it is not presented
   /// again before every reconnect. Reset when a new ticket arrives.
   private ticketPresented = false;
@@ -475,8 +477,15 @@ export class RunaSocket {
     const seq = ++this.connectSeq;
     const held = this.ticketToPresent();
     if (held) {
-      await this.presentHeldTicket(held);
+      const result = await this.presentHeldTicket(held);
       if (this.closedByUs || seq !== this.connectSeq) return;
+      // The server is still starting, or stopping, or busy: a JOIN now could
+      // only reach the stopping process or be refused, so try again later with
+      // the ticket kept.
+      if (result === "retry") {
+        this.scheduleReconnect();
+        return;
+      }
     }
     const url = this.opts.url;
     if (url.startsWith("ws://") && !this.opts.insecureAllowed) {
@@ -520,16 +529,21 @@ export class RunaSocket {
   /// from an older stop, and either way the JOIN that follows finds the room
   /// at its newest state. Anything else, a network error included, leaves
   /// the JOIN to go ahead as it always did, with the 4001 path behind it.
-  private async presentHeldTicket(held: { ticket: string; at: number }): Promise<void> {
+  private async presentHeldTicket(held: {
+    ticket: string;
+    at: number;
+  }): Promise<"restored" | "retry" | "gone" | "name-taken" | "unreached"> {
     const present = this.opts.presentTicket;
-    if (!present) return;
+    if (!present) return "unreached";
     let result: "restored" | "retry" | "gone" | "name-taken";
     try {
       result = await present(held.ticket);
     } catch {
-      return;
+      // Never reached a server: the JOIN goes ahead, as it always did.
+      return "unreached";
     }
     if (result === "restored" && this.restartTicket === held) this.ticketPresented = true;
+    return result;
   }
 
   /// The held ticket, when one should be presented before the next JOIN.
@@ -774,7 +788,15 @@ export class RunaSocket {
         return;
       }
       this.joined = true;
-      this.restartTicket = null;
+      // The ticket is done with once the room has come back, which a new log
+      // says (amendment I). A JOIN_ACK with the log the ticket was issued
+      // under is the stopping process still answering (audit H1): keeping the
+      // ticket is what lets the member bring the room back on the next one.
+      // A server that sends no log id is treated as before.
+      const sameLog =
+        this.restartTicket !== null && ack.log_id !== undefined && ack.log_id === this.restartTicket.logId;
+      if (!sameLog) this.restartTicket = null;
+      this.joinedLogId = ack.log_id;
       this.replay = null;
       this.joinLogLen = typeof ack.log_len === "number" && Number.isSafeInteger(ack.log_len) && ack.log_len >= 0 ? ack.log_len : 0;
       // Ahead of this member: a member must hand it the key. Behind: the
@@ -834,7 +856,7 @@ export class RunaSocket {
       try {
         const { ticket } = JSON.parse(textDecoder.decode(parsed.body)) as { ticket: unknown };
         if (typeof ticket === "string" && ticket.length > 0 && ticket.length <= 64 * 1024) {
-          this.restartTicket = { ticket, at: Date.now() };
+          this.restartTicket = { ticket, at: Date.now(), logId: this.joinedLogId };
           this.ticketPresented = false;
           this.events.onRestartTicket?.(ticket);
         }

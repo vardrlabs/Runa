@@ -602,3 +602,42 @@ async fn only_a_room_destroyed_under_its_newest_state_stays_destroyed() {
     assert_eq!(restore(&server, &newer).await, (410, json!({ "code": "GONE" })));
     assert_eq!(restore(&server, &older).await.0, 410);
 }
+
+// ── H1 · the stopping process takes nobody in after the tickets go out ─────
+
+/// Once the tickets are out, the stopping process must not take anyone in
+/// (audit H1). It kept serving for up to three seconds while any connection
+/// was open, and a page reconnecting after its 1012 joined the frozen room.
+/// The JOIN_ACK made it throw its ticket away, the process exited, and the
+/// page reached the new process with nothing to present: 4001, room gone.
+#[tokio::test]
+async fn after_the_handover_a_new_socket_is_closed_as_a_restart_and_never_joins() {
+    let (server, state) = spawn(config(Some(KEY))).await;
+    let k = create_room(&server, json!({ "kind": "idle-peers", "secs": 3600 })).await;
+    let (mut a, _) = joined(&server, &k, 1, json!({})).await;
+    // A socket that is open before the handover and sends its JOIN after it.
+    let mut early = connect(&server, &k.room).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(state.hand_over().await, 1);
+    let _ = next_of(&mut a, 0x16).await;
+
+    let mut late = connect(&server, &k.room).await;
+    let _ = late.send(join(&k, 2, json!({}))).await;
+    early.send(join(&k, 3, json!({}))).await.unwrap();
+    for (ws, name) in [(&mut late, "a socket opened after the handover"), (&mut early, "a JOIN sent after the handover")] {
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(m) = ws.next().await {
+                match m {
+                    Ok(Message::Binary(b)) if b.len() >= 4 && b[3] == 0x02 => return Err("JOIN_ACK"),
+                    Ok(Message::Close(f)) => return Ok(f.map(|f| u16::from(f.code))),
+                    Ok(_) => continue,
+                    Err(_) => return Ok(None),
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .expect("no answer");
+        assert_eq!(outcome, Ok(Some(1012)), "{name} was not closed as a restart");
+    }
+}

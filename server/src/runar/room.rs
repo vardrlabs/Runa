@@ -636,6 +636,9 @@ pub enum JoinError {
     /// A newer restart ticket replaced the room after this JOIN looked it up
     /// (audit S6). The connection is closed as a restart and joins again.
     Replaced,
+    /// The room's restart ticket has been issued and the process is stopping
+    /// (audit H1). Closed as a restart, so the client goes to the next one.
+    HandedOver,
 }
 
 impl Room {
@@ -937,6 +940,12 @@ impl Room {
         let mut peers = self.peers.lock().unwrap();
         if self.replaced.load(Ordering::SeqCst) {
             return Err(JoinError::Replaced);
+        }
+        // The room's restart ticket has been issued (`ticket_access`, under
+        // this same lock): its members are being sent away to the next
+        // process, and anyone let in now would only lose their ticket.
+        if epochs.handed_over {
+            return Err(JoinError::HandedOver);
         }
         if generation.is_some_and(|g| g != epochs.access.generation) {
             return Err(JoinError::Rekeyed);

@@ -17,6 +17,9 @@ export interface CreateRoomResponse {
   name?: string;
 }
 
+/// How long a restart ticket's presentation may wait for an answer.
+export const RESTORE_TIMEOUT_MS = 8_000;
+
 export class Api {
   constructor(private baseUrl: string) {}
 
@@ -66,13 +69,16 @@ export class Api {
   }
 
   /// Present a restart ticket to the process that replaced the one which
-  /// issued it. Throws only when the request never reached the server, which
-  /// the caller retries like a 503.
+  /// issued it. Throws only when the request never reached the server, or got
+  /// no answer within `RESTORE_TIMEOUT_MS`, which the caller treats like a
+  /// network error. Without the timeout a request that hung kept the page on
+  /// "connecting" until the browser gave up, minutes later.
   async restoreRoom(ticket: string): Promise<"restored" | "retry" | "gone" | "name-taken"> {
     const res = await fetch(`${this.baseUrl}/api/rooms/restore`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ ticket }),
+      signal: AbortSignal.timeout(RESTORE_TIMEOUT_MS),
     });
     if (res.status === 200 || res.status === 201) return "restored";
     if (res.status === 409) return "name-taken";
