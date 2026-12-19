@@ -480,11 +480,17 @@ pub async fn restore_room(
         state.cfg.max_peers_per_room,
         ticket.epoch,
         ticket.root_epoch,
+        ticket.issued,
     ) {
         Ok(RestoreOutcome::Restored(_)) => {
             // A valid ticket is not a guess; see the refund after a join.
             state.auth_per_ip.refund(&ip, 1);
             tracing::info!("room restored from a restart ticket");
+            json_response(StatusCode::CREATED, serde_json::json!({ "ok": true, "restored": true }))
+        }
+        Ok(RestoreOutcome::Replaced(_)) => {
+            state.auth_per_ip.refund(&ip, 1);
+            tracing::info!("room replaced by one from a newer restart ticket");
             json_response(StatusCode::CREATED, serde_json::json!({ "ok": true, "restored": true }))
         }
         Ok(RestoreOutcome::AlreadyLive) => {

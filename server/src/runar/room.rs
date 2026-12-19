@@ -512,6 +512,13 @@ pub struct Room {
     /// room. Only counted, so a test can show that a commit the cheap checks
     /// refuse costs no signature work at all.
     vote_checks: AtomicU64,
+    /// The `issued` of the restart ticket this room was brought back from,
+    /// or 0 for a room made in this process (audit S6). A ticket issued later
+    /// replaces the room; one issued at the same moment or before does not.
+    restored_from: AtomicU64,
+    /// Set once a newer ticket has replaced this room in the registry. Its
+    /// connections are closed as a restart, and nobody can join it again.
+    replaced: std::sync::atomic::AtomicBool,
 }
 
 /// Acks for one request id, with the instant they were first seen so the
@@ -626,6 +633,12 @@ pub enum JoinError {
     /// (amendment K). Answered like a wrong key.
     Rekeyed,
     AuthLockedOut(Duration),
+    /// A newer restart ticket replaced the room after this JOIN looked it up
+    /// (audit S6). The connection is closed as a restart and joins again.
+    Replaced,
+    /// The room's restart ticket has been issued and the process is stopping
+    /// (audit H1). Closed as a restart, so the client goes to the next one.
+    HandedOver,
 }
 
 impl Room {
@@ -711,7 +724,38 @@ impl Room {
             purge_acks: Mutex::new(std::collections::HashMap::new()),
             shred_opened: Mutex::new(None),
             vote_checks: AtomicU64::new(0),
+            restored_from: AtomicU64::new(0),
+            replaced: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// The `issued` of the ticket this room was restored from, 0 if none.
+    pub fn restored_from(&self) -> u64 {
+        self.restored_from.load(Ordering::SeqCst)
+    }
+
+    /// Whether a newer ticket has replaced this room (audit S6).
+    pub fn is_replaced(&self) -> bool {
+        self.replaced.load(Ordering::SeqCst)
+    }
+
+    /// End this room after a newer ticket replaced it in the registry: refuse
+    /// every join from now on, drop every connection (each writer then closes
+    /// its socket as a restart, so the member joins the room again with what
+    /// it holds), and free the log. Lock order: `state` alone, then `epochs`
+    /// then `peers`, then `log` alone; `admit` reads the flag under `epochs`
+    /// and `peers`, so a joiner is either refused or in the list cleared here.
+    fn retire_replaced(&self) {
+        self.replaced.store(true, Ordering::SeqCst);
+        self.mark_state(RoomState::Dead);
+        {
+            let mut epochs = self.epochs.lock().unwrap();
+            epochs.step_holds.clear();
+            let mut peers = self.peers.lock().unwrap();
+            let ids: Vec<[u8; 16]> = peers.iter().map(|p| p.peer_id).collect();
+            self.drop_listed(&mut peers, &ids);
+        }
+        self.log.write().unwrap().drain_and_drop();
     }
 
     /// Check a JOIN's key against the current verifier, in constant time.
@@ -894,6 +938,15 @@ impl Room {
         // sees what they did.
         let epochs = self.epochs.lock().unwrap();
         let mut peers = self.peers.lock().unwrap();
+        if self.replaced.load(Ordering::SeqCst) {
+            return Err(JoinError::Replaced);
+        }
+        // The room's restart ticket has been issued (`ticket_access`, under
+        // this same lock): its members are being sent away to the next
+        // process, and anyone let in now would only lose their ticket.
+        if epochs.handed_over {
+            return Err(JoinError::HandedOver);
+        }
         if generation.is_some_and(|g| g != epochs.access.generation) {
             return Err(JoinError::Rekeyed);
         }
@@ -1503,6 +1556,9 @@ pub enum RestoreOutcome {
     Restored(std::sync::Arc<Room>),
     /// The room is already back, restored by another of its members.
     AlreadyLive,
+    /// The room was live from an older ticket, and this newer one replaced
+    /// it (audit S6). Its old connections are being closed as a restart.
+    Replaced(std::sync::Arc<Room>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1516,10 +1572,33 @@ pub enum RestoreError {
     AtCapacity,
 }
 
+/// How long a tombstone is kept. It exists to refuse restart tickets, and
+/// none it could refuse outlives it: a ticket lasts ten minutes from its
+/// `issued`, which may be up to a minute ahead of this process's clock, and
+/// the room it describes was restored here, and ended, after that. Ids are
+/// 128-bit and random, so refusing a reissued one is not what it is for.
+pub const TOMBSTONE_LIFETIME: Duration = Duration::from_secs(15 * 60);
+
+/// A room this process ended, kept so no ticket brings it back while one
+/// could still be presented.
+struct Tombstone {
+    at: std::time::Instant,
+    /// The ended room's `restored_from`. A ticket issued after it describes a
+    /// later state than the one that was ended here, and replaces it like it
+    /// would replace the live room (audit S6).
+    restored_from: u64,
+}
+
 pub struct RoomRegistry {
     rooms: DashMap<[u8; 16], std::sync::Arc<Room>>,
     names: DashMap<String, [u8; 16]>,
-    retired: DashMap<[u8; 16], std::time::Instant>,
+    retired: DashMap<[u8; 16], Tombstone>,
+    /// Every tombstone in the order it was written, so they expire from the
+    /// front in O(1) each. They used to be trimmed only past 24
+    /// hours, by a scan of the whole table on every removal once it held
+    /// `max_retired`, so nothing bounded the table but the rate rooms could be
+    /// made and shredded. Never held with any other lock.
+    retired_order: Mutex<std::collections::VecDeque<([u8; 16], std::time::Instant)>>,
     max_rooms: usize,
     max_retired: usize,
     log_budget: std::sync::Arc<LogBudget>,
@@ -1548,12 +1627,22 @@ impl RoomRegistry {
             rooms: DashMap::new(),
             names: DashMap::new(),
             retired: DashMap::new(),
+            retired_order: Mutex::new(std::collections::VecDeque::new()),
             log_budget: std::sync::Arc::new(LogBudget::new(total_log_bytes)),
             max_rooms: max_rooms.max(1),
-            // Retired ids exist only to stop id reuse; bound the tombstones
-            // so they cannot become their own memory leak.
-            max_retired: max_rooms.saturating_mul(8).max(1024),
+            // A hard cap on live rooms and tombstones together. Reaching it
+            // refuses new rooms rather than dropping a tombstone early, which
+            // would let a held ticket undo a shred. A tombstone is well under
+            // a hundred bytes, so the default cap costs a few megabytes.
+            max_retired: max_rooms.saturating_mul(64).max(65_536),
         }
+    }
+
+    /// A registry whose cap on live rooms and tombstones together is `cap`,
+    /// for tests that fill it.
+    #[cfg(test)]
+    pub(crate) fn with_tombstone_cap(max_rooms: usize, cap: usize) -> Self {
+        RoomRegistry { max_retired: cap, ..RoomRegistry::with_capacity(max_rooms) }
     }
 
     pub fn max_rooms(&self) -> usize {
@@ -1609,7 +1698,7 @@ impl RoomRegistry {
         auth_max: u32,
         max_peers: usize,
     ) -> Result<std::sync::Arc<Room>, CreateError> {
-        if self.rooms.len() >= self.max_rooms {
+        if self.at_capacity() {
             return Err(CreateError::AtCapacity);
         }
         let mut id = random_room_id();
@@ -1662,16 +1751,30 @@ impl RoomRegistry {
     ) -> Result<(std::sync::Arc<Room>, String), CreateError> {
         let normalized = names::normalize(name);
         names::validate(&normalized).map_err(CreateError::NameInvalid)?;
-        if self.rooms.len() >= self.max_rooms {
+        if self.at_capacity() {
             return Err(CreateError::AtCapacity);
         }
+        // The id is drawn first so the name can be claimed for it in one
+        // step: `entry` holds the name's shard while it checks and inserts.
+        // A check with `contains_key` and a later `insert` let two creates of
+        // the same name both pass the check, and both got a room (audit S8).
+        // Nothing else is locked while the entry is held, and nothing below
+        // can fail, so a claimed name always gets its room.
+        let id = random_room_id();
+        let claim = |candidate: &str| match self.names.entry(candidate.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(_) => false,
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                v.insert(id);
+                true
+            }
+        };
         let final_name = if suffix {
             // Bounded search: the suffix space is 16 bits, so an unbounded
             // loop here is a request that never returns once it saturates.
             let mut found = None;
             for _ in 0..64 {
                 let candidate = format!("{}-{}", normalized, random_suffix());
-                if !self.names.contains_key(&candidate) {
+                if claim(&candidate) {
                     found = Some(candidate);
                     break;
                 }
@@ -1680,12 +1783,11 @@ impl RoomRegistry {
                 Some(c) => c,
                 None => return Err(CreateError::NameTaken),
             }
-        } else if self.names.contains_key(&normalized) {
-            return Err(CreateError::NameTaken);
-        } else {
+        } else if claim(&normalized) {
             normalized.clone()
+        } else {
+            return Err(CreateError::NameTaken);
         };
-        let id = random_room_id();
         let room = std::sync::Arc::new(Room::with_budget(
             id,
             RoomClass::Named(final_name.clone()),
@@ -1703,18 +1805,32 @@ impl RoomRegistry {
             max_peers,
             self.log_budget.clone(),
         ));
+        // The name already leads here. Until this insert it resolves to
+        // nothing, as if it were still free, which is what a lookup in this
+        // instant would have seen anyway.
         self.rooms.insert(id, room.clone());
-        self.names.insert(final_name.clone(), id);
         Ok((room, final_name))
     }
 
     /// Recreate a room the previous process vouched for in a restart ticket,
     /// under its old id and name, with an empty log (amendment I).
     ///
-    /// Only this process's tombstones can refuse it: a room shredded or
-    /// expired here stays gone. One shredded before the restart never got a
-    /// ticket, because tickets are issued only for rooms alive at the moment
-    /// the old process stopped.
+    /// The newest ticket wins (audit S6). A ticket only ever says how the room
+    /// stood when some process stopped, and nothing on disk says which stop
+    /// was last, so `issued` decides: a ticket issued after the one a live
+    /// room was restored from replaces that room, whose connections are closed
+    /// as a restart. One issued at the same moment (a fellow member's, from
+    /// the same stop) or earlier changes nothing and finds the room live. A
+    /// room made in this process was never carried over, and no ticket
+    /// replaces it.
+    ///
+    /// This process's tombstones refuse a ticket the same way: a room ended
+    /// here stays ended against every ticket issued no later than the one it
+    /// was restored from. A ticket from a later stop than that describes a
+    /// later state and brings the room back, or a removed member could end
+    /// the room for everyone by restoring it from an older ticket first and
+    /// shredding it alone. What no process can refuse without disk is a
+    /// ticket for a room ended in a process that has itself stopped since.
     #[allow(clippy::too_many_arguments)]
     pub fn restore(
         &self,
@@ -1735,33 +1851,47 @@ impl RoomRegistry {
         max_peers: usize,
         epoch: u32,
         root_epoch: u32,
+        issued: u64,
     ) -> Result<RestoreOutcome, RestoreError> {
         if let Some(n) = name {
             names::validate(n).map_err(|_| RestoreError::NameInvalid)?;
         }
-        if self.rooms.contains_key(&id) {
-            return Ok(RestoreOutcome::AlreadyLive);
-        }
-        if self.retired.contains_key(&id) {
+        // A ticket issued at 0 could never be newer than anything; refuse it
+        // rather than let 0 mean "made in this process" in two ways.
+        if issued == 0 {
             return Err(RestoreError::Retired);
         }
-        // Checked before any entry is held: DashMap's len() takes every
-        // shard's lock, and would deadlock against an entry we held.
-        if self.rooms.len() >= self.max_rooms {
-            return Err(RestoreError::AtCapacity);
-        }
-        let dashmap::mapref::entry::Entry::Vacant(slot) = self.rooms.entry(id) else {
-            // Another member's ticket got here first.
-            return Ok(RestoreOutcome::AlreadyLive);
+        let supersedes = |live: &Room| {
+            let from = live.restored_from();
+            let same_class = match (&live.class, name) {
+                (RoomClass::Named(n), Some(m)) => n == m,
+                (RoomClass::Unlisted, None) => true,
+                _ => false,
+            };
+            from != 0 && issued > from && same_class
         };
-        let class = match name {
-            Some(n) => match self.names.entry(n.to_string()) {
-                dashmap::mapref::entry::Entry::Occupied(_) => return Err(RestoreError::NameTaken),
-                dashmap::mapref::entry::Entry::Vacant(v) => {
-                    v.insert(id);
-                    RoomClass::Named(n.to_string())
+        match self.get(&id) {
+            Some(live) if !supersedes(&live) => return Ok(RestoreOutcome::AlreadyLive),
+            Some(_) => {}
+            None => {
+                if let Some(t) = self.retired.get(&id) {
+                    if t.restored_from == 0 || issued <= t.restored_from {
+                        return Err(RestoreError::Retired);
+                    }
                 }
-            },
+                // Checked before any entry is held: DashMap's len() takes
+                // every shard's lock, and would deadlock against an entry we
+                // held. Only the cap on live rooms: the room was live a moment
+                // ago in the process before, so the cap that counts tombstones
+                // too, which keeps new rooms from piling them up, does not
+                // apply, and the total stays bounded by `max_rooms` past it.
+                if self.rooms.len() >= self.max_rooms {
+                    return Err(RestoreError::AtCapacity);
+                }
+            }
+        }
+        let class = match name {
+            Some(n) => RoomClass::Named(n.to_string()),
             None => RoomClass::Unlisted,
         };
         let room = std::sync::Arc::new(Room::with_budget(
@@ -1784,7 +1914,41 @@ impl RoomRegistry {
         room.ttl_extension_secs
             .store(ttl_extension_secs.min(MAX_TTL_EXTENSION_SECS), Ordering::SeqCst);
         room.restore_epochs(epoch, root_epoch);
-        slot.insert(room.clone());
+        room.restored_from.store(issued, Ordering::SeqCst);
+        match self.rooms.entry(id) {
+            dashmap::mapref::entry::Entry::Vacant(slot) => {
+                if let Some(n) = name {
+                    match self.names.entry(n.to_string()) {
+                        // Still leading to this id, with no room under it:
+                        // the name is this room's own, not taken. A removal
+                        // frees the name before the room leaves, so this is
+                        // a backstop rather than a path taken today.
+                        dashmap::mapref::entry::Entry::Occupied(o) if *o.get() == id => {}
+                        dashmap::mapref::entry::Entry::Occupied(_) => return Err(RestoreError::NameTaken),
+                        dashmap::mapref::entry::Entry::Vacant(v) => {
+                            v.insert(id);
+                        }
+                    }
+                }
+                slot.insert(room.clone());
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut slot) => {
+                // Checked again under the entry: another member's ticket may
+                // have got here first, with the same `issued` or a later one.
+                if !supersedes(slot.get()) {
+                    return Ok(RestoreOutcome::AlreadyLive);
+                }
+                // A named room's name already leads to this id, and the
+                // class matched, so the name map is left as it is.
+                let old = slot.insert(room.clone());
+                drop(slot);
+                old.retire_replaced();
+                return Ok(RestoreOutcome::Replaced(room));
+            }
+        }
+        // Restored over a tombstone from an older state: the tombstone no
+        // longer describes anything.
+        self.retired.remove_if(&id, |_, t| t.restored_from < issued);
         Ok(RestoreOutcome::Restored(room))
     }
 
@@ -1807,8 +1971,7 @@ impl RoomRegistry {
         drain_grace: Duration,
         idle_ceiling: Duration,
     ) -> Vec<(std::sync::Arc<Room>, &'static str)> {
-        let cutoff = std::time::Instant::now() - Duration::from_secs(7 * 24 * 3600);
-        self.retired.retain(|_, t| *t > cutoff);
+        self.expire_tombstones(std::time::Instant::now());
         let mut out = Vec::new();
         for entry in self.rooms.iter() {
             let room = entry.value();
@@ -1856,20 +2019,92 @@ impl RoomRegistry {
     }
 
     pub fn remove_room(&self, id: &[u8; 16]) -> Option<(std::sync::Arc<Room>, Option<String>)> {
-        let removed = self.rooms.remove(id).map(|(_, r)| r);
-        let name = removed.as_ref().and_then(|room| match &room.class {
+        let room = self.get(id)?;
+        self.remove_exact(&room)
+    }
+
+    /// Take `room` out of the registry and leave a tombstone, but only while
+    /// the registry still holds that very room. A room a newer ticket has
+    /// replaced (audit S6) can still be purged by one of its own connections
+    /// or by the scheduler, and removing by id alone would have removed the
+    /// room that replaced it.
+    pub fn remove_exact(
+        &self,
+        room: &std::sync::Arc<Room>,
+    ) -> Option<(std::sync::Arc<Room>, Option<String>)> {
+        let id = &room.id;
+        let at = std::time::Instant::now();
+        self.expire_tombstones(at);
+        // Decided under the room's entry: only if the registry holds this
+        // very room is anything changed. The tombstone is written and the
+        // name freed before the room leaves, so a restore never finds the id
+        // in neither map (and brings back a room just purged), and never
+        // finds the name still leading to an id that is no longer live. A
+        // room that is not ours to end (a newer ticket replaced it, or it is
+        // already gone) leaves `retired` and `names` untouched. Lock order:
+        // `rooms`, then `retired` or `names`, as in `restore`; nothing takes
+        // either of them and then `rooms` (`restore` reads `retired` with no
+        // `rooms` guard held, `create_named` claims a name with no `rooms`
+        // guard held, and `sweep_candidates` takes them in turn).
+        let removed = match self.rooms.entry(*id) {
+            dashmap::mapref::entry::Entry::Occupied(e) if std::sync::Arc::ptr_eq(e.get(), room) => {
+                self.retired.insert(*id, Tombstone { at, restored_from: room.restored_from() });
+                // Only while the name still leads to this room. Removing it
+                // whatever it led to unmapped a live room that held the name
+                // after a race of two creates, and freed its name for anyone
+                // (audit S8).
+                if let RoomClass::Named(n) = &room.class {
+                    self.names.remove_if(n, |_, owner| owner == id);
+                }
+                e.remove()
+            }
+            _ => return None,
+        };
+        // Queued after the entry is dropped, so the queue's lock is never
+        // held with another. Until then the tombstone is simply not yet due.
+        self.retired_order.lock().unwrap().push_back((*id, at));
+        let name = match &removed.class {
             RoomClass::Named(n) => Some(n.clone()),
             RoomClass::Unlisted => None,
-        });
-        if let Some(n) = &name {
-            self.names.remove(n);
+        };
+        Some((removed, name))
+    }
+
+    /// Whether a new room would take the registry past one of its caps: live
+    /// rooms, or live rooms and tombstones together, so that every live room
+    /// has room for the tombstone it leaves. Expires what is due first. Call
+    /// with no entry of either map held.
+    fn at_capacity(&self) -> bool {
+        self.expire_tombstones(std::time::Instant::now());
+        let live = self.rooms.len();
+        live >= self.max_rooms || live + self.retired.len() >= self.max_retired
+    }
+
+    /// Drop every tombstone older than `TOMBSTONE_LIFETIME` at `now`, from
+    /// the front of the queue. A queued tombstone that has since been
+    /// replaced (the id ended again) or removed (a newer ticket brought the
+    /// room back) is matched by its time and left alone.
+    pub fn expire_tombstones(&self, now: std::time::Instant) {
+        let due: Vec<([u8; 16], std::time::Instant)> = {
+            let mut order = self.retired_order.lock().unwrap();
+            let mut due = Vec::new();
+            while let Some(&(id, at)) = order.front() {
+                if now.saturating_duration_since(at) < TOMBSTONE_LIFETIME {
+                    break;
+                }
+                order.pop_front();
+                due.push((id, at));
+            }
+            due
+        };
+        for (id, at) in due {
+            self.retired.remove_if(&id, |_, t| t.at == at);
         }
-        if self.retired.len() >= self.max_retired {
-            let cutoff = std::time::Instant::now() - Duration::from_secs(24 * 3600);
-            self.retired.retain(|_, t| *t > cutoff);
-        }
-        self.retired.insert(*id, std::time::Instant::now());
-        removed.map(|r| (r, name))
+    }
+
+    /// Tombstones held now, expired or not.
+    pub fn tombstone_count(&self) -> usize {
+        self.retired.len()
     }
 
     pub fn room_count(&self) -> usize {
@@ -2320,7 +2555,7 @@ mod scheduler_tests {
 
         crate::surtr::purge(&registry, &room.id, "ttl-expired").await;
         assert!(registry.get(&room.id).is_none(), "room must be removed from the registry");
-        assert!(registry.retired_contains(&room.id), "id must never be reissued");
+        assert!(registry.retired_contains(&room.id), "the ended room must leave a tombstone");
     }
 }
 
@@ -3244,5 +3479,266 @@ mod evict_tests {
         let h = CloseFlag::default();
         h.set(WireCode::RateLimited);
         assert_eq!(h.get(), Some(WireCode::ProtocolError), "any other code is read as a protocol error");
+    }
+}
+
+#[cfg(test)]
+mod name_claim_tests {
+    use super::*;
+
+    fn create(reg: &RoomRegistry, name: &str) -> Result<(std::sync::Arc<Room>, String), CreateError> {
+        reg.create_named(
+            name,
+            false,
+            Ttl { kind: TtlKind::IdlePeers, secs: 3600 },
+            false,
+            [1u8; 32],
+            65536,
+            3,
+            1,
+            test_salt(),
+            None,
+            1024 * 1024,
+            5,
+            32,
+        )
+    }
+
+    /// Two creates of the same name at the same moment must not both get it
+    /// (audit S8). The check and the insert were two steps, so both could
+    /// pass the check, both got a room, and the name led to whichever was
+    /// inserted last.
+    #[test]
+    fn many_creates_of_one_name_at_once_have_exactly_one_winner() {
+        const NAMES: usize = 300;
+        const RACERS: usize = 8;
+        let reg = std::sync::Arc::new(RoomRegistry::with_capacity(NAMES * RACERS));
+        let mut doubled = Vec::new();
+        for i in 0..NAMES {
+            let name = format!("race-{i}");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(RACERS));
+            let handles: Vec<_> = (0..RACERS)
+                .map(|_| {
+                    let (reg, barrier, name) = (reg.clone(), barrier.clone(), name.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        create(&reg, &name).is_ok()
+                    })
+                })
+                .collect();
+            let winners = handles.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count();
+            assert!(winners >= 1, "nobody got {name}");
+            if winners > 1 {
+                doubled.push((name, winners));
+            }
+        }
+        assert!(doubled.is_empty(), "names granted to more than one room: {doubled:?}");
+        assert_eq!(reg.room_count(), NAMES, "a losing create still made a room");
+        assert_eq!(reg.name_count(), NAMES);
+    }
+
+    /// Removing a room takes its name away only while the name still leads
+    /// to that room (audit S8). After the race above, removing either room
+    /// unmapped the name even when it pointed at the other, leaving a live
+    /// room nobody could reach by name and its name free to take.
+    #[test]
+    fn removing_a_room_leaves_its_name_alone_once_it_leads_elsewhere() {
+        let reg = RoomRegistry::new();
+        let (a, _) = create(&reg, "shared-notes").unwrap();
+        let other = [0x55u8; 16];
+        reg.names.insert("shared-notes".to_string(), other);
+        reg.remove_room(&a.id).expect("the room was live");
+        assert_eq!(reg.names.get("shared-notes").map(|v| *v), Some(other), "removing a room took a name that led elsewhere");
+
+        let (b, _) = create(&reg, "my-notes").unwrap();
+        reg.remove_room(&b.id).unwrap();
+        assert!(reg.names.get("my-notes").is_none(), "a removed room's own name must be freed");
+    }
+}
+
+#[cfg(test)]
+mod newest_ticket_tests {
+    use super::*;
+
+    fn restore(reg: &RoomRegistry, id: [u8; 16], verifier: [u8; 32], issued: u64) -> RestoreOutcome {
+        reg.restore(
+            id,
+            None,
+            unix_now(),
+            Ttl { kind: TtlKind::IdlePeers, secs: 3600 },
+            0,
+            false,
+            verifier,
+            65536,
+            3,
+            1,
+            test_salt(),
+            None,
+            1 << 20,
+            5,
+            8,
+            0,
+            0,
+            issued,
+        )
+        .unwrap()
+    }
+
+    /// A ticket presented while its room is being purged finds the room
+    /// either still live or tombstoned, never neither. `remove_exact` took
+    /// the room out of the registry before it wrote the tombstone, and a
+    /// restore landing between the two brought back a room just purged.
+    #[test]
+    fn a_restore_racing_a_removal_never_brings_the_room_back() {
+        // Room for every tombstone the loop leaves, so no removal pays for a
+        // sweep of the tombstone table.
+        let reg = std::sync::Arc::new(RoomRegistry::with_capacity(4096));
+        let mut revived = 0;
+        for i in 0..20_000u32 {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            let RestoreOutcome::Restored(room) = restore(&reg, id, [1u8; 32], 1_000) else { panic!("restored") };
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let remover = {
+                let (reg, barrier) = (reg.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    reg.remove_exact(&room).is_some()
+                })
+            };
+            barrier.wait();
+            let outcome = reg.restore(
+                id, None, unix_now(), Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, 0, false, [1u8; 32],
+                65536, 3, 1, test_salt(), None, 1 << 20, 5, 8, 0, 0, 1_000,
+            );
+            assert!(remover.join().unwrap());
+            if matches!(outcome, Ok(RestoreOutcome::Restored(_))) {
+                revived += 1;
+            }
+        }
+        assert_eq!(revived, 0, "a room removed while its own ticket was presented came back {revived} times");
+    }
+
+    /// A tombstone refuses its ticket for as long as a ticket could still be
+    /// presented, and is gone after. They used to stay for a day and were
+    /// only trimmed by a scan once the table was full, so nothing but the
+    /// rate of room churn bounded them.
+    #[test]
+    fn a_tombstone_lasts_as_long_as_a_ticket_can_and_then_expires() {
+        let reg = RoomRegistry::new();
+        let id = [0x51u8; 16];
+        let RestoreOutcome::Restored(room) = restore(&reg, id, [1u8; 32], 1_000) else { panic!("restored") };
+        let ended = std::time::Instant::now();
+        assert!(reg.remove_exact(&room).is_some());
+        assert_eq!(reg.tombstone_count(), 1);
+
+        reg.expire_tombstones(ended + Duration::from_secs(11 * 60));
+        assert!(reg.retired_contains(&id), "expired while a ticket for it could still be presented");
+        assert!(matches!(
+            reg.restore(
+                id, None, unix_now(), Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, 0, false, [1u8; 32],
+                65536, 3, 1, test_salt(), None, 1 << 20, 5, 8, 0, 0, 1_000,
+            ),
+            Err(RestoreError::Retired)
+        ));
+
+        reg.expire_tombstones(ended + TOMBSTONE_LIFETIME + Duration::from_secs(1));
+        assert!(!reg.retired_contains(&id));
+        assert_eq!(reg.tombstone_count(), 0);
+    }
+
+    /// A tombstone that was replaced, or removed by a newer ticket, is not
+    /// taken out by the queue entry of the one before it.
+    #[test]
+    fn an_expiring_queue_entry_leaves_a_later_tombstone_for_the_same_id_alone() {
+        let reg = RoomRegistry::new();
+        let id = [0x52u8; 16];
+        let RestoreOutcome::Restored(first) = restore(&reg, id, [1u8; 32], 1_000) else { panic!() };
+        let t0 = std::time::Instant::now();
+        reg.remove_exact(&first).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let RestoreOutcome::Restored(second) = restore(&reg, id, [2u8; 32], 2_000) else { panic!() };
+        reg.remove_exact(&second).unwrap();
+        // Only the first tombstone is due.
+        reg.expire_tombstones(t0 + TOMBSTONE_LIFETIME + Duration::from_millis(2));
+        assert!(reg.retired_contains(&id), "the later tombstone went with the earlier one's queue entry");
+    }
+
+    /// Live rooms and tombstones together are capped, and a full table
+    /// refuses new rooms rather than dropping a tombstone early, which would
+    /// let a held ticket undo a shred. Expired tombstones make room again.
+    #[test]
+    fn a_full_tombstone_table_refuses_new_rooms_until_tombstones_expire() {
+        let reg = RoomRegistry::with_tombstone_cap(8, 4);
+        let make = |reg: &RoomRegistry| {
+            reg.create_unlisted(
+                Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, false, [1u8; 32], 65536, 3, 1, test_salt(), None,
+                1 << 20, 5, 8,
+            )
+        };
+        let a = make(&reg).unwrap();
+        let b = make(&reg).unwrap();
+        let ended = std::time::Instant::now();
+        reg.remove_exact(&a).unwrap();
+        reg.remove_exact(&b).unwrap();
+        let c = make(&reg).unwrap();
+        let _d = make(&reg).unwrap();
+        assert!(matches!(make(&reg), Err(CreateError::AtCapacity)), "two rooms and two tombstones fill a cap of 4");
+        // Ending a live room always keeps its tombstone, even at the cap.
+        reg.remove_exact(&c).unwrap();
+        assert_eq!(reg.tombstone_count(), 3);
+        assert!(matches!(make(&reg), Err(CreateError::AtCapacity)));
+        reg.expire_tombstones(ended + TOMBSTONE_LIFETIME + Duration::from_secs(1));
+        assert!(make(&reg).is_ok(), "expired tombstones did not make room");
+    }
+
+    /// A restore is held only to the cap on live rooms, not the cap that
+    /// counts tombstones too: the room was live a moment ago in the process
+    /// before, and the total stays bounded by `max_rooms` beyond the cap.
+    #[test]
+    fn a_full_tombstone_table_still_lets_a_room_come_back_from_its_ticket() {
+        let reg = RoomRegistry::with_tombstone_cap(8, 4);
+        let make = |reg: &RoomRegistry| {
+            reg.create_unlisted(
+                Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, false, [1u8; 32], 65536, 3, 1, test_salt(), None,
+                1 << 20, 5, 8,
+            )
+        };
+        let a = make(&reg).unwrap();
+        let b = make(&reg).unwrap();
+        reg.remove_exact(&a).unwrap();
+        reg.remove_exact(&b).unwrap();
+        let _c = make(&reg).unwrap();
+        let _d = make(&reg).unwrap();
+        assert!(matches!(make(&reg), Err(CreateError::AtCapacity)));
+        assert!(matches!(restore(&reg, [0x61u8; 16], [1u8; 32], 1_000), RestoreOutcome::Restored(_)));
+    }
+
+    /// What was meant for a replaced room stays with it (audit S6): its
+    /// connections are dropped, nobody can join it, and purging it (as one of
+    /// its own connections or the scheduler still could) leaves the room that
+    /// replaced it alone and leaves no tombstone.
+    #[tokio::test]
+    async fn a_replaced_room_cannot_be_joined_and_purging_it_spares_its_replacement() {
+        let reg = RoomRegistry::new();
+        let id = [0x31u8; 16];
+        let RestoreOutcome::Restored(old) = restore(&reg, id, [1u8; 32], 1_000) else { panic!("restored") };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        old.add_peer(None, None, PeerTx::new(tx, 1 << 20)).unwrap();
+
+        let RestoreOutcome::Replaced(new) = restore(&reg, id, [2u8; 32], 2_000) else { panic!("replaced") };
+        assert!(old.is_replaced());
+        assert!(rx.recv().await.is_none(), "the old room's connection was not dropped");
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        assert_eq!(old.add_peer(None, None, PeerTx::new(tx, 1 << 20)).unwrap_err(), JoinError::Replaced);
+
+        assert!(!crate::surtr::purge_room(&reg, &old, "shred-consensus").await);
+        // A purge of the old room that had already begun when the newer
+        // ticket arrived gets as far as the removal; that must miss too.
+        assert!(reg.remove_exact(&old).is_none());
+        assert!(std::sync::Arc::ptr_eq(&reg.get(&id).unwrap(), &new), "purging the old room removed its replacement");
+        assert!(!reg.retired_contains(&id));
+        assert!(crate::surtr::purge_room(&reg, &new, "shred-consensus").await);
+        assert!(reg.retired_contains(&id));
     }
 }

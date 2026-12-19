@@ -408,8 +408,8 @@ serves bad JavaScript.
 
 | Leak | Why | Mitigation |
 |---|---|---|
-| Your IP address | It is a TCP connection | Never logged. Rate limits hold only a keyed pseudonym (HMAC under a key drawn at startup and never written), dropped about one limiter window after you go quiet; a restart makes every earlier pseudonym unlinkable. Whoever captures the live process holds the key too and can test a suspected address, so this bounds exposure in time rather than removing it. Over Tor the server never learns an address at all; through an onion service each circuit is limited on its own, and no forwarded-for header is believed there |
-| That a room exists and when | Routing | Unlisted room IDs are 128-bit and unguessable; identical responses for "wrong password" and "no such room". Named rooms give this up by construction. |
+| Your IP address | It is a TCP connection | Never logged, and neither is any text a client sends: room ids, names and request ids stay out of the log too. Rate limits hold only a keyed pseudonym (HMAC under a key drawn at startup and never written), dropped about one limiter window after you go quiet; a restart makes every earlier pseudonym unlinkable. Whoever captures the live process holds the key too and can test a suspected address, so this bounds exposure in time rather than removing it. Over Tor the server never learns an address at all; through an onion service each circuit is limited on its own, and no forwarded-for header is believed there |
+| That a room exists and when | Routing | Unlisted room IDs are 128-bit and unguessable; identical responses for "wrong password" and "no such room", whatever a socket sends first, and a guess at either costs the same against the per-address limit. Named rooms give this up by construction. |
 | Number of connected peers | Relay fan-out | Not hideable in a client-server relay |
 | Approximate document size | Ciphertext length | Padding to 256-byte buckets |
 | Edit cadence and typing rhythm | Frame timing, the frame type in the clear header, and frame size | Edits are coalesced on an 80 ms timer. The optional Steady mode sends exactly one frame of typing activity (an edit or a cursor) every 400 ms while it is on: every edit not yet sent, merged into one update, otherwise the latest cursor position, otherwise cover, each padded to at least 512 bytes of plaintext so all three are the same length on the wire. Edits queued while the connection was down or while the tab waited for a key handover go out merged into the next tick's update. A tab waiting for a key handover sends nothing at all, so the stream stops for the length of the wait, and that gap shows. Frames that are not typing still go out when they happen: liveness pings, snapshots, sync requests, and shred, removal and key frames. That hides keystroke timing within a tick, how many keystrokes a small edit took, and when the cursor moves, from a network observer watching what the browser sends. Browsers slow timers in a tab that is not in front, so the tick rate drops when someone switches away, and that shows. It does not hide which ticks carried an edit. The server must read the frame type to store edits and not presence, so it learns when someone wrote, to the nearest 400 ms, and a network observer who also sees the replies can tell the same from the server's acknowledgement of each stored edit and from the 8-byte log index on the copy relayed to the others. Any update larger than about 508 bytes, such as a big paste or a backlog merged after a reconnect or a key handover, goes out larger, padded to 256-byte buckets, so its size shows. Session length shows either way. When someone leaves the room, typing not yet sent is dropped: up to 400 ms held for the next tick, plus anything still queued because the connection was down or a key had not arrived. Steady costs about 1.4 KB a second of upload |
@@ -497,10 +497,44 @@ server writing anything down. What makes that safe is what a ticket cannot do:
 - **It cannot open a room.** It recreates one with the verifier it had, so
   joining still takes the key. A leaked ticket lets its holder recreate an
   empty room nobody can enter without the key, and only for ten minutes.
-- **It cannot undo a shred.** Tickets are issued when the process stops, only
-  for rooms still alive at that moment, so a room shredded before then has
-  none. One shredded after it was brought back is a tombstone in the new
-  process, which refuses the ticket.
+- **It cannot undo a shred, except across two restarts inside ten minutes,
+  and then only as an empty room.** Tickets are issued when the process
+  stops, only for rooms still alive at that moment, so a room shredded before
+  then has none. One shredded after it was brought back is a tombstone in the
+  new process, which refuses every ticket issued no later than the one the
+  room was brought back from. A ticket from a later stop than that still
+  brings it back, as the next point says, so a room brought back from an
+  older stop's ticket and shredded returns if someone who was there at a
+  later stop presents theirs, a member whose tab was away at the shred, say.
+  A tombstone lives only in memory, though. If that process stops too before the first stop's tickets expire,
+  ten minutes after it, the next process has never heard of the shred, and a
+  ticket from the first stop brings the room back, empty, under its old link
+  or passphrase. Nothing that was written comes back, since the server never
+  held anything it could read, but the old link opens a room again. Closing
+  this would take writing tombstones to disk, and the server writes nothing.
+- **The newest ticket wins.** A process that brought a room back from one
+  ticket replaces it when a ticket from a later stop arrives: the room takes
+  the later ticket's way in, settings and epochs, and every connection that
+  joined under the older one is closed and has to join again with what it
+  holds. A ticket from the same stop or an earlier one changes nothing. A
+  page presents a ticket it was handed before it joins again, so a member
+  from the later stop replaces the room even when the older ticket's way in
+  would still let them in. So a person removed from a room (amendment K), who
+  still holds a ticket from before the removal, can bring the room back under
+  their old passphrase after two quick restarts only until someone who was
+  there at the later stop presents theirs. If nobody does within ten minutes,
+  or the later stop was a crash, which hands out no tickets, the removed
+  person's empty room stands under the old way in, and the others need a new
+  room. If that room is still standing when the server stops a third time,
+  the removed person is handed a ticket from that stop, newer than everyone
+  else's, and theirs wins from then on; that takes three restarts inside ten
+  minutes with nobody from the second stop presenting in between. Tickets are
+  ordered by the server's clock in whole seconds, so two stops within the
+  same second count as one. If the clock steps backwards between two stops (a
+  time correction, or a virtual machine restored or moved), the earlier
+  stop's tickets rank as the newer ones and win, and a ticket stamped up to
+  60 seconds in the future is still accepted, to allow for small clock
+  differences.
 - **It cannot be minted without the key.** `RUNA_RESTART_KEY` is operator
   configuration, kept out of the world-readable env file. Someone who has it
   can recreate rooms of their choosing under chosen ids and names, but every

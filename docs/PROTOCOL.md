@@ -93,6 +93,22 @@ route.
 Wrong passphrase and missing room are deliberately the same code (4001) with
 identical timing (250 ms floor on the auth path).
 
+The same holds for everything a socket can send before its key is checked. A
+first message that is not a binary JOIN for the room in the path (a Ping, a
+Text frame, a Close, a malformed header, or nothing within 10 s) gets the floor
+delay and then 4001, whether or not the room exists. The floor is counted
+from the moment the first message arrives, and every refusal answers when it
+ends, so work done before the answer (a live room parses the JOIN and checks
+its key, a missing room does neither) does not show in its timing. A JOIN over
+`RUNA_MAX_FRAME` is answered with 4004 at once, before the room is looked up,
+so it says nothing about the room either. Every well-formed JOIN is charged one
+attempt against the per-address limit (30 a minute) before the room is
+looked up, and the attempt is refunded only when the key is accepted, so a
+guess at a missing id costs the same as a guess at a live one. Before the fix
+for audit S1 (December 2026) a live room dropped those first messages at once,
+answered an oversized JOIN with 4004 where a missing room answered 4001, and
+charged the limit only for live rooms, and each of those told the two apart.
+
 **JOIN_ACK's expiry fields.** For an absolute expiry, `ttl.secs` is the time
 *remaining*, and `elapsed_secs` is the room's age by the server's clock. It is
 sent rather than computed by the client, so a difference between the two clocks
@@ -325,9 +341,24 @@ members had shredded.
 - Issued at the very end, not with the warning, so a room shredded during the
   countdown leaves nobody holding a way back. Nothing is written to disk: the
   key is configuration, and the tickets live in members' tabs.
+- From the moment the tickets start going out, the stopping process takes
+  nobody in. A new socket is closed with 1012 before anything on it is read,
+  the same for every room id, and a JOIN for a room whose ticket has been
+  issued is closed with 1012 too. A client keeps its ticket across a JOIN_ACK
+  that carries the `log_id` it held when the ticket arrived, and drops it only
+  on a JOIN_ACK with a new one, so a JOIN_ACK from the stopping process cannot
+  cost it the ticket. Before the fix for audit H1 (December 2026) the stopping
+  process kept taking JOINs for up to three seconds while any connection was
+  open, and a page that reconnected in that time joined the frozen room,
+  dropped its ticket and reached the next process with nothing to present.
+- A client presenting its ticket before a JOIN (below) that is answered 503
+  or 429 waits and presents it again, with the ticket kept, rather than
+  joining. A presentation gets 8 s to be answered, and one that never reached
+  a server lets the JOIN go ahead as before.
 - A member whose JOIN is refused with 4001 while holding a ticket presents it
-  to `POST /api/rooms/restore {ticket}`. 201 means restored and 200 means
-  another member got there first; either way it joins again. 400 or 410 mean
+  to `POST /api/rooms/restore {ticket}`. 201 means restored (or, below,
+  replaced) and 200 means another member got there first; either way it
+  joins again. 400 or 410 mean
   the room is not coming back (a bad or expired ticket, a room shredded or
   expired in the new process, an absolute TTL that ran out during the
   restart, or no key); 409 means its name was taken in between; 429 and 503
@@ -341,8 +372,47 @@ members had shredded.
   anyone has restored the room.
 - Only members connected when the process stopped are handed tickets. A room
   with nobody in it at that moment still ends, as before.
+- Every ticket is issued first, then all of them are sent at once. The
+  process waits up to 2 s for any member whose outbound queue has no room for
+  its ticket, all such members at the same time, so the whole handover takes
+  at most that long however many members are slow. A member whose queue stays
+  full that long gets no ticket and ends with the process. Before the fix for
+  audit S4 (December 2026) members were waited for one at a time, so members
+  whose queues were kept full could delay every room after theirs past the
+  service's stop timeout.
 - Tickets are bearer tokens for recreating a room, not for entering one: the
   restored room holds the old verifier, so joining still takes the key.
+- The newest ticket wins (audit S6, December 2026). A process remembers the
+  `issued` of the ticket each room was restored from. A ticket for a live room
+  restored from a ticket issued earlier replaces that room: the response is
+  201, the room takes the newer ticket's verifier, salt, config blob, expiry
+  and epochs with a new, empty log, and every connection to the old room is
+  closed with 1012, so the member joins again with what it holds. A ticket
+  whose `issued` is the same (every ticket from one stop carries the same
+  moment) or earlier changes nothing and gets 200. A room created in this
+  process is never replaced. A room ended in this process refuses every
+  ticket issued no later than the one it was restored from, and a ticket from
+  a later stop brings it back like any other. A client holding a ticket from a
+  restart close presents it before its next JOIN, not only after a 4001, so a
+  newer ticket wins even when the older one's way in still opens the room.
+  `issued` is the stopping process's clock in whole seconds, and a ticket
+  issued up to 60 s in the future is accepted, so a clock that steps backwards
+  between stops can rank an earlier stop's tickets as newer. A tombstone's age
+  is kept on the monotonic clock while a ticket's expiry is read off the wall
+  clock, so a wall clock that steps back by more than about four minutes while
+  a tombstone is alive lets a ticket outlive the tombstone meant to refuse it.
+- A process keeps a tombstone for 15 minutes, longer than any ticket it could
+  refuse can still be presented (ten minutes from `issued`, which may be up to
+  a minute ahead), and then drops it. Live rooms and tombstones together are
+  capped (64 per allowed room, at least 65,536); at the cap the process
+  refuses new rooms with 503 rather than drop a tombstone early, which would
+  let a held ticket undo a shred. A restore is held only to the cap on live
+  rooms, since the room was live a moment before in the process that stopped.
+- A tombstone lives only in the process that ended the room. If that process
+  stops within ten minutes of the stop before it, the next process accepts
+  the earlier stop's tickets for a room that was shredded in between, and the
+  room comes back empty under its old way in. That cannot be refused without
+  writing to disk.
 
 **J · Epochs, EPOCH_KEY (0x20) and key agreement.** The epoch field and the
 EPOCH_KEY frame type were in the first version of this protocol with nothing

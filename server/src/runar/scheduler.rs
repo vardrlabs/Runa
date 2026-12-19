@@ -17,7 +17,7 @@ pub async fn run_scheduler(
     loop {
         tick.tick().await;
         for (room, reason) in registry.sweep_candidates(drain_grace, idle_ceiling) {
-            if surtr::purge(&registry, &room.id, reason).await {
+            if surtr::purge_room(&registry, &room, reason).await {
                 tracing::info!(reason = reason, "scheduled purge executed");
             }
         }

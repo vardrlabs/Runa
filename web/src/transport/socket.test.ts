@@ -72,6 +72,7 @@ async function makeSocket(
     heartbeatMs?: number;
     compact?: (w: Uint8Array[]) => Uint8Array[];
     epochOverlapMs?: number;
+    presentTicket?: (ticket: string) => Promise<"restored" | "retry" | "gone" | "name-taken">;
   } = {},
 ) {
   const key = await crypto.subtle.importKey("raw", new Uint8Array(32).fill(9), { name: "AES-GCM" }, false, [
@@ -95,6 +96,7 @@ async function makeSocket(
     ackTimeoutMs: opts.ackTimeoutMs,
     heartbeatMs: opts.heartbeatMs,
     compactUpdates: opts.compact,
+    presentTicket: opts.presentTicket,
     events: {
       onJoinAck: noop,
       onDocUpdate: noop,
@@ -538,6 +540,111 @@ describe("a restart that hands the room over", () => {
     back.open();
     back.deliver(joinAck());
     await waitFor(() => socket.heldRestartTicket() === null);
+  });
+
+  /// A ticket held from a restart close is presented before the next JOIN
+  /// (audit S6). It used to be presented only after a 4001, so when a room
+  /// brought back from an older stop's ticket still took this member's key,
+  /// the member joined it, dropped its newer ticket unpresented, and the room
+  /// stayed at the older stop's state.
+  async function restartWith(present: (ticket: string) => Promise<"restored" | "retry" | "gone" | "name-taken">) {
+    const seen: { ticket: string; socketsAtCall: number }[] = [];
+    const { socket } = await makeSocket({
+      presentTicket: (ticket) => {
+        seen.push({ ticket, socketsAtCall: FakeWebSocket.all.length });
+        return present(ticket);
+      },
+    });
+    const first = latest();
+    first.open();
+    first.deliver(joinAck());
+    first.deliver(buildJsonFrame(FT.RESTART_TICKET, ROOM, 0, { ticket: "abc.def" }));
+    first.close(1012);
+    await waitFor(() => FakeWebSocket.all.length === 2);
+    const back = latest();
+    back.open();
+    return { socket, seen, back };
+  }
+
+  it("presents a held ticket before it joins again after a restart close", async () => {
+    const { seen, back } = await restartWith(async () => "restored");
+    expect(seen).toEqual([{ ticket: "abc.def", socketsAtCall: 1 }]);
+    expect(back.sent[0][3]).toBe(FT.JOIN);
+  });
+
+  it("joins as usual once the server took the ticket, whether it found the room live or replaced it", async () => {
+    // The API reads both 200 (live, from a fellow member's ticket) and 201
+    // (restored or replaced) as "restored".
+    const { socket, seen, back } = await restartWith(async () => "restored");
+    expect(seen).toHaveLength(1);
+    expect(back.sent[0][3]).toBe(FT.JOIN);
+    back.deliver(joinAck({ log_id: "new" }));
+    await waitFor(() => socket.heldRestartTicket() === null);
+  });
+
+  it("falls back to joining when the ticket could not be presented, and presents it again next time", async () => {
+    let calls = 0;
+    const { socket, seen, back } = await restartWith(async () => {
+      calls += 1;
+      if (calls === 1) throw new TypeError("network down");
+      return "restored";
+    });
+    expect(back.sent[0][3]).toBe(FT.JOIN);
+    expect(socket.heldRestartTicket()?.ticket).toBe("abc.def");
+    back.close();
+    await waitFor(() => FakeWebSocket.all.length === 3);
+    expect(seen.map((s) => s.socketsAtCall)).toEqual([1, 2]);
+  });
+
+  it("presents nothing on a reconnect once a join has dropped the ticket, as after a replaced room's close", async () => {
+    const seen: string[] = [];
+    await makeSocket({
+      presentTicket: async (t) => {
+        seen.push(t);
+        return "restored";
+      },
+    });
+    const first = latest();
+    first.open();
+    first.deliver(joinAck());
+    first.close(1012);
+    await waitFor(() => FakeWebSocket.all.length === 2);
+    expect(seen).toEqual([]);
+  });
+
+  /// A JOIN_ACK from the stopping process (same log) keeps the ticket; only
+  /// a JOIN_ACK for the room as it came back (a new log) ends it (audit H1).
+  /// The ticket used to go on any JOIN_ACK, so a page that reconnected to the
+  /// old process in its last seconds arrived at the new one with nothing to
+  /// present, and was told the room was gone.
+  it("keeps its ticket across a JOIN_ACK from the process that issued it, and drops it once the room is back", async () => {
+    const { socket } = await makeSocket();
+    const first = latest();
+    first.open();
+    first.deliver(joinAck({ log_id: "old-log" }));
+    first.deliver(buildJsonFrame(FT.RESTART_TICKET, ROOM, 0, { ticket: "abc.def" }));
+    first.close(1012);
+    await waitFor(() => FakeWebSocket.all.length === 2);
+    const stale = latest();
+    stale.open();
+    stale.deliver(joinAck({ log_id: "old-log" }));
+    await sleep(20);
+    expect(socket.heldRestartTicket()?.ticket).toBe("abc.def");
+    stale.close();
+    await waitFor(() => FakeWebSocket.all.length === 3);
+    const back = latest();
+    back.open();
+    back.deliver(joinAck({ log_id: "new-log" }));
+    await waitFor(() => socket.heldRestartTicket() === null);
+  });
+
+  it("waits and presents again, with the ticket kept, when the server asks it to retry", async () => {
+    const answers: ("retry" | "restored")[] = ["retry", "restored"];
+    const { socket, seen, back } = await restartWith(async () => answers.shift() ?? "restored");
+    expect(seen.map((x) => x.socketsAtCall)).toEqual([1, 1]);
+    expect(FakeWebSocket.all).toHaveLength(2);
+    expect(back.sent[0][3]).toBe(FT.JOIN);
+    expect(socket.heldRestartTicket()?.ticket).toBe("abc.def");
   });
 
   it("can replace the whole backlog with one update, for a room whose log is new", async () => {

@@ -238,5 +238,5 @@ async fn hand_over(state: &crate::AppState) {
     while state.live_connections() > 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    tracing::info!(rooms, "handed every open room a ticket to the next process; stopping");
+    tracing::info!(rooms, "handed open rooms their tickets to the next process; stopping");
 }

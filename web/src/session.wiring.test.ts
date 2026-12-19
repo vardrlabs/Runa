@@ -451,6 +451,12 @@ describe("Session.create wiring: a left-out tab stops (amendment K)", () => {
     expect(way.secret.every((x) => x === 0)).toBe(true);
   });
 
+  it("hands the socket the way to present a restart ticket before it joins (audit S6)", async () => {
+    const restoreRoom = async () => "restored" as const;
+    const { socket } = await joined({ restoreRoom });
+    expect((socket.opts as unknown as { presentTicket?: unknown }).presentTicket).toBe(restoreRoom);
+  });
+
   it("is not brought back by a restart carry-over", async () => {
     let restores = 0;
     const restoreRoom = async () => {

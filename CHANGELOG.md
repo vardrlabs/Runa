@@ -229,6 +229,111 @@ section, so this file is not documentation of the release, it is part of it.
   server could run code for anyone who could reach it over the network,
   `ws`, `cross-spawn`, `semver`, and `minimatch` through typescript-eslint.
   None of them ships in the page.
+- **The server no longer lets on whether an unlisted room exists when a
+  socket's first message is something other than a JOIN.** A wrong key and a
+  missing room have always been meant to get the same answer: 4001 after the
+  same quarter-second pause. That held for a JOIN, but not for anything else.
+  If someone holding a room id sent a Ping, a Text frame or a Close first, or
+  nothing at all for ten seconds, a live room dropped the connection at once
+  while a missing one waited and sent 4001. An oversized JOIN got 4004 at once
+  from a live room and 4001 from a missing one. And the 30-a-minute limit on
+  guesses from one address was charged only for live rooms, which someone could
+  read back by using up their own budget on rooms they made themselves. None of
+  this needed the key or cost anything, so a room could be polled to learn when
+  it ended. It never revealed anything written in a room. Every one of those
+  answers is now the same for a live room and a missing one, and a guess costs
+  the same either way. This was in every release since 0.2.0-rc.2.
+- **Members who stop reading can no longer hold up everyone else's restart
+  ticket.** When the server restarts, it hands every member of every open room
+  a ticket that brings the room back on the next process. It used to send them
+  one member at a time and wait up to two seconds for each, with no limit on
+  the total. Someone could fill a room of their own with connections that asked
+  for its history and then stopped reading, and each of those cost the handover
+  two seconds. On a local run with 28 such connections, 8 of 10 honest rooms
+  got their tickets 54 seconds after the countdown ended. The reference
+  deployment leaves 30 seconds between the end of the countdown and systemd
+  stopping the process, and a room whose members get no ticket ends. The
+  server now issues every ticket first and sends them all at once, waiting at
+  most two seconds in all, so a slow member only costs its own ticket. This was
+  in every release with restart tickets, from 0.5.0.
+- **A client can no longer write lines of its own into the server's log.**
+  When everyone in a room agrees to destroy it, the server logged the request
+  id the clients had acked, exactly as the client sent it. Someone alone in a
+  room they made is everyone in it, so they could choose that id, and a newline
+  in it started a new log line. Under systemd each line is its own journal
+  entry, so they could add lines that looked like the server's, including one
+  that seemed to log a visitor's address, which the threat model says never
+  happens. Terminal escape codes went through too. It only ever wrote the
+  sender's own text, never anyone else's data. The server no longer logs the
+  id. I went through every other log line as well: none of them carries
+  anything a client chose, and none logs an address. This was in every release
+  since 0.2.0-rc.2.
+- **Two people creating a shared room with the same name at the same moment
+  can no longer both get it.** The server checked whether the name was free
+  and then claimed it as two separate steps, so two creates arriving together
+  could both pass the check. Both got a room, and the name led to whichever was
+  stored last, so one of them shared a name that opened the other's room and
+  refused their passphrase. Removing either room later took the name away even
+  when it led to the other one, which left a live room nobody could find by
+  name and its name free for anyone to take. It needed someone's exact name and
+  timing to the microsecond, and it never exposed what was written in a room.
+  A name is now claimed in one step, and a room takes its name with it only
+  while the name still leads to that room. This was in every release since
+  0.2.0-rc.2.
+- **A room brought back after a restart now follows the newest ticket.** When
+  the server restarts, each member is handed a ticket that brings their room
+  back on the next process, and a room that is destroyed after that is
+  remembered so the ticket can't bring it back. That memory is only in the
+  running process, and tickets last ten minutes. So if the server restarted
+  twice inside ten minutes, a ticket from the first restart still worked on
+  the third process: a room destroyed in between came back, empty, under its
+  old link. With removals, which aren't released yet, someone removed in
+  between could have used their older ticket to bring the room back under the
+  passphrase they were removed from, and everyone holding the new one would
+  have been refused. Now a ticket from a later restart replaces a room brought
+  back from an earlier one, and closes the connections that joined it under
+  the old way in, so they join again with what they hold. The page now hands
+  its ticket to the server before it joins again, not only after being turned
+  away, so the newer ticket wins even when the older one would still let it
+  in. A ticket from the same restart or an earlier one changes nothing. The
+  destroyed-room case can't be closed without the server writing to disk,
+  which it never does, so the threat model now says plainly that two restarts
+  inside ten minutes can bring a destroyed room back as an empty room under
+  its old link. Nothing that was written in it comes back. This was in every
+  release with restart tickets, from 0.5.0.
+- **A page that reconnects in the last seconds of a restart no longer loses
+  its room.** After handing out the restart tickets, the stopping server kept
+  answering for up to three seconds while anyone was still connected, and it
+  still let people join. A page reconnects a quarter of a second after being
+  told about the restart, so it often joined the room on the old server, and
+  that successful join made it throw its ticket away. The old server then
+  stopped, and the page reached the new one with nothing to present, so it was
+  told the room was gone. Everyone in a room reconnects on the same schedule,
+  so the whole room ended, which is what the tickets exist to prevent. One
+  idle connection from anyone was enough to keep the old server answering for
+  those three seconds. Now the server takes nobody in once the tickets start
+  going out, the page keeps its ticket until it joins the room as it came back
+  on the new server, a page told to wait tries again later instead of
+  joining, and presenting a ticket gives up after eight seconds instead of
+  leaving the page on "connecting". This was in every release with restart
+  tickets, from 0.5.0.
+- **The server's memory of destroyed rooms is bounded now.** The server
+  remembers each room it destroys, at first so its id was never reused and,
+  since 0.5.0, so a restart ticket for it is refused. It kept those records for
+  a day and only began trimming them, by scanning all of them on every
+  removal, once it held a few thousand. Below a day nothing
+  was ever dropped, so the only limit was how fast rooms could be made and
+  destroyed. Someone with a large IPv6 range, which is free to get, could stay
+  inside the per-address limits and pile up millions of records over a day,
+  close to the reference deployment's memory limit, and every removal past the
+  threshold got slower. A record only has to outlive the tickets it refuses,
+  which last ten minutes, so the server now keeps each for fifteen minutes and
+  drops them in order, at constant cost. Live rooms and records together are
+  capped, and when the cap is reached the server refuses new rooms for a while
+  instead of forgetting a record early, which would let a held ticket bring
+  back a destroyed room. Room ids are random 128-bit values, so nothing else
+  depends on the records. I found this in review and have not reproduced the
+  memory growth. This was in every release since 0.2.0-rc.2.
 
 ## 0.5.4
 

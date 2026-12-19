@@ -53,8 +53,19 @@ fn error_frame(room_id: [u8; 16], code: WireCode) -> Bytes {
     json_frame(room_id, FT_ERROR, &serde_json::json!({ "code": u16::from(code) }))
 }
 
-async fn floor_delay(floor: Duration) {
-    tokio::time::sleep(floor).await;
+/// The one answer to a join that does not get in before its key is accepted:
+/// wait until `answer_at`, the floor after the first message arrived, then
+/// ERROR 4001. A missing room, a room mid-purge, a throttled room, a wrong
+/// key, a malformed JOIN and a first message that is not a JOIN at all all end
+/// here, at the same instant after it arrived, so none of them can be told
+/// from another by what was done before the answer.
+async fn refuse_join<S>(sink: &mut S, room_id: [u8; 16], answer_at: tokio::time::Instant) -> ConnResult
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    tokio::time::sleep_until(answer_at).await;
+    let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::AuthFailed))).await;
+    Err(WireCode::AuthFailed)
 }
 
 #[derive(Deserialize, Default)]
@@ -242,6 +253,14 @@ impl ConnLimits {
 }
 
 pub async fn handle_socket(mut socket: WebSocket, state: AppState, room_hex: String, ip: String) {
+    // The restart tickets are out: this process takes nobody in, whatever the
+    // room, so a page reconnecting after its 1012 cannot join the stopping
+    // process and throw its ticket away (audit H1). Answered before anything
+    // is read and the same for every room id, so it says nothing about any.
+    if state.is_handing_over() {
+        refuse(&mut socket, WireCode::ServiceRestart).await;
+        return;
+    }
     // Process-wide first: the per-IP guard bounds one address, not the sum.
     let max = state.cfg.max_connections;
     if state
@@ -327,65 +346,58 @@ async fn run_connection(
         return Err(WireCode::ProtocolError);
     };
 
-    // Read the first frame BEFORE revealing whether the room exists: a
-    // probe that connects and sends nothing must be indistinguishable from
-    // one aimed at a live room (both wait up to JOIN_TIMEOUT in silence).
+    // Nothing before the room lookup below may depend on whether the room
+    // exists, and nothing after it may answer differently for a missing room
+    // than for a wrong key (audit S1). Every refusal up to the key check is
+    // the same: the floor delay, then ERROR 4001, whatever the room. The one
+    // exception is a JOIN over the frame limit, which is refused with 4004
+    // before the room is looked at, so it says nothing about the room either.
     let first = match timeout(JOIN_TIMEOUT, stream.next()).await {
         Ok(Some(Ok(Message::Binary(b)))) => b,
+        // A Ping, a Text frame, a Close, a broken stream or ten seconds of
+        // silence. A live room used to drop these at once, without a frame,
+        // while a missing room waited out the floor and sent 4001, so any of
+        // them told the two apart for free.
         _ => {
-            // Identical silence-then-close for existing and missing rooms.
-            if state.rooms.get(&room_id).is_none() {
-                floor_delay(cfg.auth_floor).await;
-                let _ = sink
-                    .send(Message::Binary(error_frame(room_id, WireCode::AuthFailed)))
-                    .await;
-                return Err(WireCode::AuthFailed);
-            }
-            return Err(WireCode::ProtocolError);
+            let answer_at = tokio::time::Instant::now() + cfg.auth_floor;
+            return refuse_join(&mut sink, room_id, answer_at).await;
         }
     };
-    let header = Header::decode(&first);
-    let valid_join_header = matches!(
-        header,
-        Some(ref h) if h.version == VERSION && h.frame_type == FT_JOIN && h.room_id == room_id
-    );
+    // Every refusal from here to the key check answers at this instant, not
+    // a floor after whatever work came before it. A live room parses the JOIN
+    // body and decodes its key before refusing, and a missing room does
+    // neither, so sleeping the floor after the work let a large body tell
+    // the two apart by a few milliseconds.
+    let answer_at = tokio::time::Instant::now() + cfg.auth_floor;
+    if first.len() > cfg.max_frame_bytes {
+        let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::FrameTooLarge))).await;
+        return Err(WireCode::FrameTooLarge);
+    }
+    let is_join = Header::decode(&first)
+        .is_some_and(|h| h.version == VERSION && h.frame_type == FT_JOIN && h.room_id == room_id);
+    if !is_join {
+        return refuse_join(&mut sink, room_id, answer_at).await;
+    }
+
+    // Every attempt that gets this far is charged one guess before the room
+    // is looked at, and refunded only if it gets in. The charge used to come
+    // after the lookup, so a guess at a missing id cost nothing while a guess
+    // at a live one cost a token, and an address could read which it had hit
+    // from whether its own next join, at a room it made, was refused.
+    if !state.auth_per_ip.check(&ip) {
+        return refuse_join(&mut sink, room_id, answer_at).await;
+    }
 
     let Some(room) = state.rooms.get(&room_id) else {
-        floor_delay(cfg.auth_floor).await;
-        let _ = sink
-            .send(Message::Binary(error_frame(room_id, WireCode::AuthFailed)))
-            .await;
-        return Err(WireCode::AuthFailed);
+        return refuse_join(&mut sink, room_id, answer_at).await;
     };
-
-    if !valid_join_header {
-        floor_delay(cfg.auth_floor).await;
-        let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::AuthFailed))).await;
-        return Err(WireCode::AuthFailed);
-    }
-    let header = header.expect("validated above");
-        #[allow(unused_variables)]
-        let header_ref = &header;
 
     // A room mid-purge is, from outside, indistinguishable from one that was
     // never here. Peers already inside learn about the purge over their live
     // socket; a new connection gets the same answer as any bad id.
     match room.current_state() {
         RoomState::Active | RoomState::Draining => {}
-        _ => {
-            floor_delay(cfg.auth_floor).await;
-            let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::AuthFailed))).await;
-            return Err(WireCode::AuthFailed);
-        }
-    }
-    if first.len() > cfg.max_frame_bytes {
-        let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::FrameTooLarge))).await;
-        return Err(WireCode::FrameTooLarge);
-    }
-    let header = Header::decode(&first).ok_or(WireCode::ProtocolError)?;
-    if header.version != VERSION || header.frame_type != FT_JOIN || header.room_id != room_id {
-        let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::ProtocolError))).await;
-        return Err(WireCode::ProtocolError);
+        _ => return refuse_join(&mut sink, room_id, answer_at).await,
     }
 
     let join: JoinBody = serde_json::from_slice(&first[HEADER_LEN..]).unwrap_or_default();
@@ -397,9 +409,7 @@ async fn run_connection(
     // guesses at a real room id flipped the code to RateLimited, while a
     // missing id answered 4001 forever. Same code, same delay, either way.
     if !room.auth_allowed(&ip) {
-        floor_delay(cfg.auth_floor).await;
-        let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::AuthFailed))).await;
-        return Err(WireCode::AuthFailed);
+        return refuse_join(&mut sink, room_id, answer_at).await;
     }
 
     let presented = join.auth_key.as_deref().unwrap_or("");
@@ -410,18 +420,10 @@ async fn run_connection(
     let auth_ok = auth.is_some();
     drop(presented_bytes);
 
-    if !state.auth_per_ip.check(&ip) {
-        floor_delay(cfg.auth_floor).await;
-        let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::AuthFailed))).await;
-        return Err(WireCode::AuthFailed);
-    }
-
     if !auth_ok {
         let backoff = room.record_auth_failure();
         tracing::info!(backoff_secs = backoff.as_secs(), "auth failed");
-        floor_delay(cfg.auth_floor).await;
-        let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::AuthFailed))).await;
-        return Err(WireCode::AuthFailed);
+        return refuse_join(&mut sink, room_id, answer_at).await;
     }
     room.auth_success(&ip);
     // Only guesses count against an address. Charging successful joins too
@@ -477,14 +479,23 @@ async fn run_connection(
         // The room's link changed between the key check and now: the key
         // this JOIN presented no longer opens it.
         Err(JoinError::Rekeyed) => {
-            floor_delay(cfg.auth_floor).await;
-            let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::AuthFailed))).await;
-            return Err(WireCode::AuthFailed);
+            return refuse_join(&mut sink, room_id, answer_at).await;
         }
         Err(JoinError::AuthLockedOut(_)) => {
-            floor_delay(cfg.auth_floor).await;
-            let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::AuthFailed))).await;
-            return Err(WireCode::AuthFailed);
+            return refuse_join(&mut sink, room_id, answer_at).await;
+        }
+        // A newer restart ticket replaced the room after it was looked up
+        // (audit S6), or the room's ticket has been issued and this process
+        // is stopping (audit H1). Closed as a restart, so the client joins
+        // again: the room that replaced it, or the next process.
+        Err(JoinError::Replaced) | Err(JoinError::HandedOver) => {
+            let _ = sink
+                .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                    code: u16::from(WireCode::ServiceRestart),
+                    reason: "".into(),
+                })))
+                .await;
+            return Err(WireCode::ServiceRestart);
         }
     };
     let peer_id = entry.peer_id;
@@ -666,7 +677,17 @@ async fn run_connection(
                             break;
                         }
                     }
-                    None => break,
+                    // The room dropped this connection. If a newer restart
+                    // ticket replaced the room (audit S6), say so with the
+                    // restart code: the client joins again with what it holds
+                    // and either gets into the room that replaced it or is
+                    // told its key no longer opens it.
+                    None => {
+                        if room.is_replaced() {
+                            conn_ok = Err(WireCode::ServiceRestart);
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -1041,9 +1062,13 @@ async fn process_frame(
                 }
                 match room.note_purge_ack(&request_id, sender) {
                     PurgeAckStatus::Pending => {}
-                    PurgeAckStatus::AllAcked(id) => {
-                        tracing::info!(request = %id, "all connected peers acked; purging");
-                        surtr::purge(&state.rooms, &room.id, "shred-consensus").await;
+                    // The request id is the client's own text, so it is
+                    // not logged (audit S7). Written with `%` it put
+                    // newlines and terminal escapes into the log as sent, and
+                    // a lone member of a room it made is the whole cohort.
+                    PurgeAckStatus::AllAcked(_) => {
+                        tracing::info!("all connected peers acked; purging");
+                        surtr::purge_room(&state.rooms, room, "shred-consensus").await;
                     }
                 }
             }
@@ -1109,6 +1134,33 @@ fn envelop_entry(entry: &LogEntry, index: Option<u64>) -> Bytes {
 /// and no timing: each state is set up first, then every kind of frame is
 /// processed as that sender, and nothing may reach anyone else, the log, the
 /// epoch or the room's timers.
+#[cfg(test)]
+mod refusal_timing_tests {
+    use super::*;
+
+    /// A refusal answers at the deadline taken when the first message
+    /// arrived, however long the work before it took (audit S1). It used to
+    /// sleep the floor after the work, so a live room, which parses the JOIN
+    /// body before refusing, answered later than a missing room by however
+    /// long a large body took to parse.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_answers_at_its_deadline_whatever_the_work_before_it() {
+        let floor = Duration::from_millis(250);
+        for work in [Duration::ZERO, Duration::from_millis(3), Duration::from_millis(40)] {
+            let arrived = tokio::time::Instant::now();
+            let answer_at = arrived + floor;
+            tokio::time::sleep(work).await;
+            let mut sink = futures_util::sink::drain::<Message>();
+            assert_eq!(refuse_join(&mut sink, [0u8; 16], answer_at).await, Err(WireCode::AuthFailed));
+            assert_eq!(
+                tokio::time::Instant::now() - arrived,
+                floor,
+                "with {work:?} of work before it, the refusal did not answer at the floor"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod closing_sender_tests {
     use super::*;
