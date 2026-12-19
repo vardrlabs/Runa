@@ -96,7 +96,10 @@ identical timing (250 ms floor on the auth path).
 The same holds for everything a socket can send before its key is checked. A
 first message that is not a binary JOIN for the room in the path (a Ping, a
 Text frame, a Close, a malformed header, or nothing within 10 s) gets the floor
-delay and then 4001, whether or not the room exists. A JOIN over
+delay and then 4001, whether or not the room exists. The floor is counted
+from the moment the first message arrives, and every refusal answers when it
+ends, so work done before the answer (a live room parses the JOIN and checks
+its key, a missing room does neither) does not show in its timing. A JOIN over
 `RUNA_MAX_FRAME` is answered with 4004 at once, before the room is looked up,
 so it says nothing about the room either. Every well-formed JOIN is charged one
 attempt against the per-address limit (30 a minute) before the room is

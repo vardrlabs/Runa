@@ -52,19 +52,17 @@ fn error_frame(room_id: [u8; 16], code: WireCode) -> Bytes {
     json_frame(room_id, FT_ERROR, &serde_json::json!({ "code": u16::from(code) }))
 }
 
-async fn floor_delay(floor: Duration) {
-    tokio::time::sleep(floor).await;
-}
-
 /// The one answer to a join that does not get in before its key is accepted:
-/// the floor delay, then ERROR 4001. A missing room, a room mid-purge, a
-/// throttled room, a wrong key, a malformed JOIN and a first message that is
-/// not a JOIN at all all end here, so none of them can be told from another.
-async fn refuse_join<S>(sink: &mut S, room_id: [u8; 16], floor: Duration) -> ConnResult
+/// wait until `answer_at`, the floor after the first message arrived, then
+/// ERROR 4001. A missing room, a room mid-purge, a throttled room, a wrong
+/// key, a malformed JOIN and a first message that is not a JOIN at all all end
+/// here, at the same instant after it arrived, so none of them can be told
+/// from another by what was done before the answer.
+async fn refuse_join<S>(sink: &mut S, room_id: [u8; 16], answer_at: tokio::time::Instant) -> ConnResult
 where
     S: futures_util::Sink<Message> + Unpin,
 {
-    floor_delay(floor).await;
+    tokio::time::sleep_until(answer_at).await;
     let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::AuthFailed))).await;
     Err(WireCode::AuthFailed)
 }
@@ -351,8 +349,17 @@ async fn run_connection(
         // silence. A live room used to drop these at once, without a frame,
         // while a missing room waited out the floor and sent 4001, so any of
         // them told the two apart for free.
-        _ => return refuse_join(&mut sink, room_id, cfg.auth_floor).await,
+        _ => {
+            let answer_at = tokio::time::Instant::now() + cfg.auth_floor;
+            return refuse_join(&mut sink, room_id, answer_at).await;
+        }
     };
+    // Every refusal from here to the key check answers at this instant, not
+    // a floor after whatever work came before it. A live room parses the JOIN
+    // body and decodes its key before refusing, and a missing room does
+    // neither, so sleeping the floor after the work let a large body tell
+    // the two apart by a few milliseconds.
+    let answer_at = tokio::time::Instant::now() + cfg.auth_floor;
     if first.len() > cfg.max_frame_bytes {
         let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::FrameTooLarge))).await;
         return Err(WireCode::FrameTooLarge);
@@ -360,7 +367,7 @@ async fn run_connection(
     let is_join = Header::decode(&first)
         .is_some_and(|h| h.version == VERSION && h.frame_type == FT_JOIN && h.room_id == room_id);
     if !is_join {
-        return refuse_join(&mut sink, room_id, cfg.auth_floor).await;
+        return refuse_join(&mut sink, room_id, answer_at).await;
     }
 
     // Every attempt that gets this far is charged one guess before the room
@@ -369,11 +376,11 @@ async fn run_connection(
     // at a live one cost a token, and an address could read which it had hit
     // from whether its own next join, at a room it made, was refused.
     if !state.auth_per_ip.check(&ip) {
-        return refuse_join(&mut sink, room_id, cfg.auth_floor).await;
+        return refuse_join(&mut sink, room_id, answer_at).await;
     }
 
     let Some(room) = state.rooms.get(&room_id) else {
-        return refuse_join(&mut sink, room_id, cfg.auth_floor).await;
+        return refuse_join(&mut sink, room_id, answer_at).await;
     };
 
     // A room mid-purge is, from outside, indistinguishable from one that was
@@ -381,7 +388,7 @@ async fn run_connection(
     // socket; a new connection gets the same answer as any bad id.
     match room.current_state() {
         RoomState::Active | RoomState::Draining => {}
-        _ => return refuse_join(&mut sink, room_id, cfg.auth_floor).await,
+        _ => return refuse_join(&mut sink, room_id, answer_at).await,
     }
 
     let join: JoinBody = serde_json::from_slice(&first[HEADER_LEN..]).unwrap_or_default();
@@ -393,7 +400,7 @@ async fn run_connection(
     // guesses at a real room id flipped the code to RateLimited, while a
     // missing id answered 4001 forever. Same code, same delay, either way.
     if !room.auth_allowed(&ip) {
-        return refuse_join(&mut sink, room_id, cfg.auth_floor).await;
+        return refuse_join(&mut sink, room_id, answer_at).await;
     }
 
     let presented = join.auth_key.as_deref().unwrap_or("");
@@ -407,7 +414,7 @@ async fn run_connection(
     if !auth_ok {
         let backoff = room.record_auth_failure();
         tracing::info!(backoff_secs = backoff.as_secs(), "auth failed");
-        return refuse_join(&mut sink, room_id, cfg.auth_floor).await;
+        return refuse_join(&mut sink, room_id, answer_at).await;
     }
     room.auth_success(&ip);
     // Only guesses count against an address. Charging successful joins too
@@ -463,14 +470,10 @@ async fn run_connection(
         // The room's link changed between the key check and now: the key
         // this JOIN presented no longer opens it.
         Err(JoinError::Rekeyed) => {
-            floor_delay(cfg.auth_floor).await;
-            let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::AuthFailed))).await;
-            return Err(WireCode::AuthFailed);
+            return refuse_join(&mut sink, room_id, answer_at).await;
         }
         Err(JoinError::AuthLockedOut(_)) => {
-            floor_delay(cfg.auth_floor).await;
-            let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::AuthFailed))).await;
-            return Err(WireCode::AuthFailed);
+            return refuse_join(&mut sink, room_id, answer_at).await;
         }
         // A newer restart ticket replaced the room after it was looked up
         // (audit S6). Closed as a restart, so the client joins again and
@@ -1121,6 +1124,33 @@ fn envelop_entry(entry: &LogEntry, index: Option<u64>) -> Bytes {
 /// and no timing: each state is set up first, then every kind of frame is
 /// processed as that sender, and nothing may reach anyone else, the log, the
 /// epoch or the room's timers.
+#[cfg(test)]
+mod refusal_timing_tests {
+    use super::*;
+
+    /// A refusal answers at the deadline taken when the first message
+    /// arrived, however long the work before it took (audit S1). It used to
+    /// sleep the floor after the work, so a live room, which parses the JOIN
+    /// body before refusing, answered later than a missing room by however
+    /// long a large body took to parse.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_answers_at_its_deadline_whatever_the_work_before_it() {
+        let floor = Duration::from_millis(250);
+        for work in [Duration::ZERO, Duration::from_millis(3), Duration::from_millis(40)] {
+            let arrived = tokio::time::Instant::now();
+            let answer_at = arrived + floor;
+            tokio::time::sleep(work).await;
+            let mut sink = futures_util::sink::drain::<Message>();
+            assert_eq!(refuse_join(&mut sink, [0u8; 16], answer_at).await, Err(WireCode::AuthFailed));
+            assert_eq!(
+                tokio::time::Instant::now() - arrived,
+                floor,
+                "with {work:?} of work before it, the refusal did not answer at the floor"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod closing_sender_tests {
     use super::*;

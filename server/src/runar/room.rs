@@ -1994,7 +1994,27 @@ impl RoomRegistry {
         room: &std::sync::Arc<Room>,
     ) -> Option<(std::sync::Arc<Room>, Option<String>)> {
         let id = &room.id;
-        let removed = self.rooms.remove_if(id, |_, r| std::sync::Arc::ptr_eq(r, room)).map(|(_, r)| r)?;
+        // The tombstone goes in first. Taken out of `rooms` before it was
+        // written, the room was in neither map for a moment, and a restore
+        // landing then found nothing refusing its ticket and brought back a
+        // room that had just been purged.
+        if self.retired.len() >= self.max_retired {
+            let cutoff = std::time::Instant::now() - Duration::from_secs(24 * 3600);
+            self.retired.retain(|_, t| t.at > cutoff);
+        }
+        let at = std::time::Instant::now();
+        let ours = room.restored_from();
+        let previous = self.retired.insert(*id, Tombstone { at, restored_from: ours });
+        let Some(removed) = self.rooms.remove_if(id, |_, r| std::sync::Arc::ptr_eq(r, room)).map(|(_, r)| r)
+        else {
+            // A newer ticket replaced this room, or it was already gone: it
+            // was not ours to end, so the tombstone comes back out.
+            self.retired.remove_if(id, |_, t| t.at == at && t.restored_from == ours);
+            if let Some(p) = previous {
+                self.retired.entry(*id).or_insert(p);
+            }
+            return None;
+        };
         let name = match &removed.class {
             RoomClass::Named(n) => Some(n.clone()),
             RoomClass::Unlisted => None,
@@ -2005,14 +2025,6 @@ impl RoomRegistry {
         if let Some(n) = &name {
             self.names.remove_if(n, |_, owner| owner == id);
         }
-        if self.retired.len() >= self.max_retired {
-            let cutoff = std::time::Instant::now() - Duration::from_secs(24 * 3600);
-            self.retired.retain(|_, t| t.at > cutoff);
-        }
-        self.retired.insert(
-            *id,
-            Tombstone { at: std::time::Instant::now(), restored_from: removed.restored_from() },
-        );
         Some((removed, name))
     }
 
@@ -3491,6 +3503,39 @@ mod newest_ticket_tests {
             issued,
         )
         .unwrap()
+    }
+
+    /// A ticket presented while its room is being purged finds the room
+    /// either still live or tombstoned, never neither. `remove_exact` took
+    /// the room out of the registry before it wrote the tombstone, and a
+    /// restore landing between the two brought back a room just purged.
+    #[test]
+    fn a_restore_racing_a_removal_never_brings_the_room_back() {
+        let reg = std::sync::Arc::new(RoomRegistry::new());
+        let mut revived = 0;
+        for i in 0..2_000u32 {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            let RestoreOutcome::Restored(room) = restore(&reg, id, [1u8; 32], 1_000) else { panic!("restored") };
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let remover = {
+                let (reg, barrier) = (reg.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    reg.remove_exact(&room).is_some()
+                })
+            };
+            barrier.wait();
+            let outcome = reg.restore(
+                id, None, unix_now(), Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, 0, false, [1u8; 32],
+                65536, 3, 1, test_salt(), None, 1 << 20, 5, 8, 0, 0, 1_000,
+            );
+            assert!(remover.join().unwrap());
+            if matches!(outcome, Ok(RestoreOutcome::Restored(_))) {
+                revived += 1;
+            }
+        }
+        assert_eq!(revived, 0, "a room removed while its own ticket was presented came back {revived} times");
     }
 
     /// What was meant for a replaced room stays with it (audit S6): its

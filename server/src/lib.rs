@@ -66,14 +66,14 @@ impl AppState {
     }
 }
 
-/// How often per-client limiter state that no longer limits anything is
-/// dropped. Short beside every window it serves (a minute to an hour), so a
-/// visit is remembered for at most about one window after it ends.
 /// The longest the restart handover waits for any one member's queue to take
 /// its ticket. Every member is waited for at the same time, so this is also
 /// the longest the handover waits in all.
 pub const TICKET_SEND_WAIT: Duration = Duration::from_secs(2);
 
+/// How often per-client limiter state that no longer limits anything is
+/// dropped. Short beside every window it serves (a minute to an hour), so a
+/// visit is remembered for at most about one window after it ends.
 pub const FORGET_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl AppState {
@@ -148,7 +148,8 @@ impl AppState {
 
     /// Hand every member of every live room its room's restart ticket, which
     /// also closes their connection as a restart (amendment I). Returns how
-    /// many rooms got one; zero without a restart key.
+    /// many rooms had at least one member take its ticket; zero without a
+    /// restart key.
     ///
     /// Issued at the very end, not with the warning: a room shredded during
     /// the countdown must not leave its members holding a way to bring it
@@ -167,8 +168,10 @@ impl AppState {
             return 0;
         };
         let now = runar::room::unix_now();
+        // One entry per member: the index of its room in `issued`, its queue
+        // and its room's ticket.
         let mut sends = Vec::new();
-        let mut handed = 0;
+        let mut issued = 0;
         for room in self.rooms.all() {
             if !matches!(room.current_state(), runar::room::RoomState::Active) {
                 continue;
@@ -187,13 +190,29 @@ impl AppState {
                 continue;
             }
             let frame = crate::bifrost::restart_ticket(room.id, &ticket);
-            sends.extend(peers.into_iter().map(|tx| (tx, frame.clone())));
-            handed += 1;
+            sends.extend(peers.into_iter().map(|tx| (issued, tx, frame.clone())));
+            issued += 1;
         }
-        futures_util::future::join_all(sends.iter().map(|(tx, frame)| {
+        let results = futures_util::future::join_all(sends.iter().map(|(_, tx, frame)| {
             tokio::time::timeout(TICKET_SEND_WAIT, tx.send_backpressured(frame.clone()))
         }))
         .await;
+        // A room counts as handed over once at least one of its members has
+        // its ticket in their queue: that member can bring the room back for
+        // everyone. A room none of whose members took one in time ends here.
+        let mut delivered = vec![false; issued];
+        for ((room, _, _), result) in sends.iter().zip(&results) {
+            if matches!(result, Ok(Ok(()))) {
+                delivered[*room] = true;
+            }
+        }
+        let handed = delivered.iter().filter(|d| **d).count();
+        if handed < issued {
+            tracing::warn!(
+                rooms = issued - handed,
+                "no member of these rooms took its restart ticket in time; they end with this process"
+            );
+        }
         handed
     }
 }
@@ -267,7 +286,7 @@ mod hand_over_tests {
         let started = tokio::time::Instant::now();
         let handed = state.hand_over().await;
         let took = started.elapsed();
-        assert_eq!(handed, 5, "every room with members was handed a ticket");
+        assert_eq!(handed, 4, "the count is of rooms a member took a ticket for, so the stalled room is not one");
         for rx in &mut honest {
             let frame = rx.try_recv().expect("an honest member has its ticket when the handover ends");
             assert_eq!(frame[3], crate::bifrost::frame::FT_RESTART_TICKET);
