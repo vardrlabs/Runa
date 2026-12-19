@@ -121,8 +121,9 @@ layer copies every frame it writes into a buffer that it empties but never
 shrinks, so a connection that has once been sent a full frame keeps that much
 for as long as it is open. A joined connection that completes no message for
 three minutes is closed with 4015 (the page sends a presence update every 10
-seconds and pings every 15), and so is one that has not taken a frame the
-server is writing to it within three minutes, so nobody holds those bytes
+seconds and pings every 15), and one that has not taken a frame the server
+is writing to it within three minutes is dropped without a close frame, so
+nobody holds those bytes
 for long without using the connection. While it is open, they count.
 
 The shipped values, 400 MB of history and 200 concurrent connections, work

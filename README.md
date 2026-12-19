@@ -745,9 +745,9 @@ fragment's buffer as soon as its header arrives, each up to a little over
 `RUNA_MAX_FRAME`. The third is the websocket layer's write buffer, which it
 empties but never shrinks, so it stays as large as the largest frame the
 connection has been sent. A joined connection that completes no message for
-three minutes is closed with 4015, and so is one that has not taken a frame
-the server is writing to it within three minutes, so nobody can sit on those
-bytes indefinitely (the page sends a presence update every 10 seconds and
+three minutes is closed with 4015, and one that has not taken a frame the
+server is writing to it within three minutes is dropped without a close
+frame, so nobody can sit on those bytes indefinitely (the page sends a presence update every 10 seconds and
 pings every 15). A log replay for a member who has just
 joined reads the log as the queue drains, so it holds nothing beyond the
 queue.

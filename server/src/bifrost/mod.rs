@@ -592,10 +592,10 @@ async fn run_connection(
 
     loop {
         tokio::select! {
-            () = &mut idle => {
-                conn_ok = Err(WireCode::Idle);
-                break;
-            }
+            // A message that has arrived is read before the idle deadline is
+            // checked, so a connection whose presence frames waited unread
+            // behind a slow write is not closed as idle when both are ready.
+            biased;
             inbound = stream.next() => {
                 match inbound {
                     Some(Ok(Message::Binary(data))) => {
@@ -655,6 +655,10 @@ async fn run_connection(
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => break,
                 }
+            }
+            () = &mut idle => {
+                conn_ok = Err(WireCode::Idle);
+                break;
             }
             outbound = rx.recv() => {
                 match outbound {
