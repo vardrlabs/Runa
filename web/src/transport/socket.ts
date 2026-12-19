@@ -188,27 +188,49 @@ const COMPLETED_PARTS_REMEMBERED = 256;
 const COMPACT_WHILE_OFFLINE_AT = 256;
 
 /// Split updates being put back together, across all senders, bound memory
-/// here; one sender may hold only a few at a time. An honest sender has one
-/// open at a time, so the per-sender bound only ever removes a sender's own,
-/// and one member's orphaned parts cannot push out another member's update.
-/// Through 0.5.5 the bound was 32 groups in all, oldest first, so a member
-/// who sent 32 one-part orphans between the parts of someone else's large
-/// paste made every receiver drop the paste, live and on every replay.
+/// here; one sender (one connection, so one peer id) may hold only a few at a
+/// time. An honest sender has one open at a time, so the per-sender bound
+/// only ever removes a sender's own, and one connection's orphaned parts
+/// cannot push out another's update. Through 0.5.5 the bound was 32 groups
+/// in all, oldest first, so a member who sent 32 one-part orphans between the
+/// parts of someone else's large paste made every receiver drop the paste,
+/// live and on every replay. A group's list of part slots counts toward the
+/// byte bound as well as the data.
 const REASSEMBLY_MAX_BYTES = 64 * 1024 * 1024;
 const REASSEMBLY_MAX_GROUPS = 128;
 const REASSEMBLY_MAX_GROUPS_PER_SENDER = 4;
-/// A message whose parts stop arriving is abandoned after this long. Parts
-/// can be orphaned legitimately: a sender whose connection died mid-message,
-/// or a snapshot that compacted away the first parts of one already applied.
-/// Its log indexes then count as taken, as an unreadable entry's do: nobody
-/// can apply half an update, and a sender still holding it sends all of it
-/// again (SPLIT_RESTART_GAP_MS), so a snapshot covering them loses nothing.
+const REASSEMBLY_SLOT_BYTES = 8;
+/// A message none of whose parts has arrived for this long, counted on the
+/// page's awake clock (`aliveNow`), lapses. The first time, nothing is
+/// counted: the log is asked for again from its first part, since the rest
+/// may well be there (this page was busy, or a key was late). Only a message
+/// that lapses again after that, or whose log was asked for three times with
+/// nothing coming back, has its entries counted as taken (`lapse`). Through
+/// 0.5.5 a lapsed message was dropped and never counted, so its first part
+/// held the watermark for the room's life.
 const REASSEMBLY_STALE_MS = 120_000;
-/// A split update whose parts stop going out for this long (a frozen tab, a
-/// machine asleep with its connection still up) starts again from its first
-/// part, well inside the time receivers wait for the next one. Without this a
-/// part sent after receivers had given the rest up could never complete.
-const SPLIT_RESTART_GAP_MS = 60_000;
+/// The awake clock only counts the time between two looks at it that are at
+/// most this far apart, on whichever of performance.now() and Date.now()
+/// moved further. A page that is frozen, asleep or offline is not waiting
+/// for parts it could have received. A hidden tab that Chrome wakes about
+/// once a minute is still counted as awake.
+const ALIVE_GAP_MS = 75_000;
+/// How many times the log is asked for again for a lapsed message before its
+/// entries are counted with nothing having come back.
+const REASKS_BEFORE_COUNTING = 3;
+/// Asks for the log again go out at most this often; the lowest index
+/// wanted meanwhile is asked for.
+const REASK_MIN_MS = 10_000;
+/// Lapsed messages remembered, so a later part of one asks for the log again
+/// from its first part instead of starting a message that cannot complete.
+const GIVEN_UP_REMEMBERED = 1024;
+/// A split update whose previous part went out this long ago, on whichever
+/// of the two clocks moved further (the monotonic one stops while some
+/// machines sleep), starts again from its first part. It sits below the 120 s
+/// receivers wait, less a margin for delivery, and well above the minute a
+/// hidden tab's throttled timers can take between parts, so a throttled tab
+/// still makes progress. Each such gap restarts it once.
+const SPLIT_RESTART_GAP_MS = 100_000;
 
 /// A DOC_UPDATE too large for one frame travels as parts. Each part's
 /// plaintext opens with a length no real payload can have, so a client that
@@ -297,8 +319,22 @@ interface Pending {
   sent: number;
   /// The log refused it. Resending cannot help.
   refused: boolean;
-  /// For a split update: when its last part went out on this connection.
-  partAt?: number;
+  /// For a split update: when its last part went out on this connection,
+  /// on both clocks.
+  partAt?: { perf: number; wall: number };
+}
+
+/// A split update this page lapsed (`lapse`).
+interface GivenUp {
+  sender: string;
+  /// Where the log is asked for again from.
+  first: number;
+  /// Entries not yet counted; empty once counted.
+  indexes: number[];
+  counted: boolean;
+  /// On the awake clock: when it lapsed or was last asked for.
+  at: number;
+  asks: number;
 }
 
 interface Group {
@@ -308,8 +344,12 @@ interface Group {
   total: number;
   parts: (Uint8Array | undefined)[];
   have: number;
+  /// Part data plus the part-slot list.
   bytes: number;
+  /// On the awake clock (`aliveNow`).
   at: number;
+  /// Lapsed before and asked for again (`lapse`).
+  struck: boolean;
   /// Log indexes of the entries that carried these parts, reported once the
   /// whole update has been applied, or once it is given up.
   indexes: number[];
@@ -366,6 +406,14 @@ export class RunaSocket {
   /// A document entry under an epoch ahead of the keyring arrived and could
   /// not be read yet.
   private missedAhead = false;
+  /// Lapsed split updates, oldest first.
+  private givenUp = new Map<string, GivenUp>();
+  /// The lowest index the log is to be asked for again from, and when it
+  /// last was, on the awake clock.
+  private askFrom: number | null = null;
+  private askedAt = -Infinity;
+  /// The awake clock (`aliveNow`).
+  private alive = { ms: 0, perf: 0, wall: 0, on: false };
   /// The log the half-received updates above came from (amendment I).
   private reassemblyLog: string | null = null;
   private completedParts: string[] = [];
@@ -568,6 +616,7 @@ export class RunaSocket {
   /// Everything a connection held that dies with it. Queued updates survive:
   /// they are resent on the next connection.
   private connectionLost(): void {
+    this.aliveNow();
     this.joined = false;
     this.replay = null;
     this.generation += 1;
@@ -729,6 +778,7 @@ export class RunaSocket {
   }
 
   private async handleMessage(bytes: Uint8Array): Promise<void> {
+    this.aliveNow();
     const parsed = parseFrame(bytes);
     if (!parsed) return;
     const { header } = parsed;
@@ -776,7 +826,9 @@ export class RunaSocket {
       } catch {
         return;
       }
+      this.aliveNow();
       this.joined = true;
+      this.aliveNow();
       this.restartTicket = null;
       this.replay = null;
       this.joinLogLen = typeof ack.log_len === "number" && Number.isSafeInteger(ack.log_len) && ack.log_len >= 0 ? ack.log_len : 0;
@@ -831,8 +883,11 @@ export class RunaSocket {
         if (this.reassemblyLog !== null && ack.log_id !== this.reassemblyLog) this.clearReassembly();
         this.reassemblyLog = ack.log_id;
       }
-      // The sync request every join sends covers whatever was missed before.
+      // The sync request every join sends covers whatever was missed before,
+      // and resumes from the watermark, which is below every message not
+      // yet counted.
       this.missedAhead = false;
+      this.askFrom = null;
       this.compactOutbox();
       if (this.acksEnabled || this.heartbeat) this.startLiveness();
       this.events.onJoinAck(ack);
@@ -1139,8 +1194,8 @@ export class RunaSocket {
   /// still arriving, and the log indexes that are taken in once it is applied.
   ///
   /// An incomplete split update holds back its indexes, and so the watermark
-  /// at its first part, until it completes or is given up. Given up, its
-  /// indexes count as taken (`abandonGroup`).
+  /// at its first part, until it completes, or until it has lapsed twice and
+  /// its entries are counted (`lapse`).
   private acceptPlaintext(
     pt: Uint8Array,
     index: number | null,
@@ -1168,17 +1223,30 @@ export class RunaSocket {
         total: part.total,
         parts: new Array(part.total),
         have: 0,
-        bytes: 0,
-        at: performance.now(),
+        bytes: part.total * REASSEMBLY_SLOT_BYTES,
+        at: this.aliveNow(),
+        struck: false,
         indexes: [],
       };
+      this.reassemblyBytes += group.bytes;
+      // A part of a message this page gave up: the earlier parts are asked
+      // for again, and its entries not yet counted wait for this message.
+      const before = this.givenUp.get(key);
+      if (before) {
+        this.givenUp.delete(key);
+        group.struck = true;
+        group.indexes.push(...before.indexes);
+        this.askFor(before.first);
+      }
       this.reassembly.set(key, group);
     }
-    group.indexes.push(...own);
+    // A part read again (a replay, or a restarted round) arrives at an index
+    // already held or at a new one; each entry is listed once.
+    for (const i of own) if (!group.indexes.includes(i)) group.indexes.push(i);
     // Any part keeps it alive, one already held too: a sender starting again
     // from its first part (SPLIT_RESTART_GAP_MS) resends parts this one has,
     // and the group must not lapse while they arrive.
-    group.at = performance.now();
+    group.at = this.aliveNow();
     if (group.parts[part.index]) return { whole: null, taken: [] };
     group.parts[part.index] = part.data;
     group.have += 1;
@@ -1202,22 +1270,104 @@ export class RunaSocket {
     this.reassemblyBytes -= group.bytes;
   }
 
-  /// Give a split update up, and count the entries its parts came in as
-  /// taken. Through 0.5.5 they were dropped with it and never counted, so the
-  /// watermark stopped at the first of them for good: no snapshot covered
-  /// anything after it, every sync resumed from it and replayed it, and the
-  /// room's log grew until it refused edits. One part from a tab closed
-  /// halfway through a large paste was enough.
+  /// The awake clock: milliseconds this page has spent joined and looking,
+  /// for timing out half-received messages. Each look adds the time since
+  /// the one before, on whichever of performance.now() and Date.now() moved
+  /// further, but only when this page was joined at the earlier look and the
+  /// two looks are at most ALIVE_GAP_MS apart. A page frozen, asleep or
+  /// offline across a gap has not been waiting for parts it could receive,
+  /// and through the first H2 fix it counted that time and gave messages up
+  /// that were complete in the log.
+  private aliveNow(): number {
+    const perf = performance.now();
+    const wall = Date.now();
+    const a = this.alive;
+    if (a.on) {
+      const d = Math.max(perf - a.perf, wall - a.wall);
+      if (d > 0 && d <= ALIVE_GAP_MS) a.ms += d;
+    }
+    a.perf = perf;
+    a.wall = wall;
+    a.on = this.joined;
+    return a.ms;
+  }
+
+  /// Ask for the log again from `index`, at most every REASK_MIN_MS, from
+  /// the lowest index wanted meanwhile. Offline, the next join's sync request
+  /// covers it: it resumes from the watermark, which is below every message
+  /// not yet counted.
+  private askFor(index: number): void {
+    if (!this.indexed) return;
+    this.askFrom = this.askFrom === null ? index : Math.min(this.askFrom, index);
+    this.flushAsk();
+  }
+
+  private flushAsk(): void {
+    if (this.askFrom === null || !this.joined) return;
+    const now = this.aliveNow();
+    if (now - this.askedAt < REASK_MIN_MS) return;
+    this.askedAt = now;
+    const from = this.askFrom;
+    this.askFrom = null;
+    this.sendSyncRequest(from);
+  }
+
+  /// Whether a lapsed message may be counted now. Not while this page is
+  /// waiting for a key, or has dropped an entry under a key it does not hold
+  /// yet: the rest of the message may be in what it could not read.
+  private mayCount(): boolean {
+    return !this.awaitingKeys && !this.missedAhead;
+  }
+
+  /// A split update stopped arriving, or a bound pushed it out. The first
+  /// time, its entries stay uncounted and the log is asked for again from
+  /// its first part; the replay brings whatever of it the log holds, which
+  /// starts it again. Its entries are counted as taken only when it lapses
+  /// again after that, or when the log was asked for REASKS_BEFORE_COUNTING
+  /// times and none of it came back.
   ///
-  /// Counting them cannot lose text. A snapshot holds the whole document,
-  /// and what these parts held is not readable without the rest. The rest
-  /// can only come from the sender, which keeps the update until every part
-  /// is stored and sends every part again on a new connection or after a
-  /// stall, at later indexes than these, so it completes from those alone.
-  private abandonGroup(id: string, group: Group): void {
-    this.dropGroup(id, group);
+  /// Counting then cannot lose text the page could have had: the log has
+  /// been read again from its first part, and what it held of the message
+  /// was not enough. The rest can only come from the sender, which keeps the
+  /// update until every part is stored, and sends every part again on a new
+  /// connection and after its parts stall (SPLIT_RESTART_GAP_MS). A later
+  /// part of it, if one comes, asks for the log again from its first part.
+  private lapse(key: string, group: Group): void {
+    this.dropGroup(key, group);
     for (const p of group.parts) p?.fill(0);
-    if (group.indexes.length) this.events.onEntriesTaken?.(group.indexes);
+    if (!this.indexed || group.indexes.length === 0) return;
+    const first = Math.min(...group.indexes);
+    if (group.struck && this.mayCount()) {
+      this.events.onEntriesTaken?.(group.indexes);
+      this.remember(key, { sender: group.sender, first, indexes: [], counted: true, at: this.aliveNow(), asks: 0 });
+      return;
+    }
+    this.remember(key, { sender: group.sender, first, indexes: group.indexes, counted: false, at: this.aliveNow(), asks: 1 });
+    this.askFor(first);
+  }
+
+  private remember(key: string, g: GivenUp): void {
+    this.givenUp.delete(key);
+    this.givenUp.set(key, g);
+    while (this.givenUp.size > GIVEN_UP_REMEMBERED) {
+      // Counted ones go first, oldest first. Then the oldest of the sender
+      // with the most, counted now: only a flood of lapsed messages gets
+      // here, and the flood's own sender holds the most.
+      let victim: [string, GivenUp] | null = null;
+      for (const e of this.givenUp) {
+        if (e[1].counted) {
+          victim = e;
+          break;
+        }
+      }
+      if (!victim) {
+        const load = new Map<string, number>();
+        for (const r of this.givenUp.values()) load.set(r.sender, (load.get(r.sender) ?? 0) + 1);
+        for (const e of this.givenUp) if (!victim || load.get(e[1].sender)! > load.get(victim[1].sender)!) victim = e;
+        if (victim && victim[1].indexes.length) this.events.onEntriesTaken?.(victim[1].indexes);
+      }
+      this.givenUp.delete(victim![0]);
+    }
   }
 
   /// Forget every half-received update without counting anything: for a log
@@ -1226,13 +1376,27 @@ export class RunaSocket {
     for (const g of this.reassembly.values()) for (const p of g.parts) p?.fill(0);
     this.reassembly.clear();
     this.reassemblyBytes = 0;
+    this.givenUp.clear();
+    this.askFrom = null;
   }
 
   private pruneReassembly(): void {
-    const now = performance.now();
+    const now = this.aliveNow();
     for (const [id, g] of this.reassembly) {
-      if (now - g.at > REASSEMBLY_STALE_MS) this.abandonGroup(id, g);
+      if (now - g.at > REASSEMBLY_STALE_MS) this.lapse(id, g);
     }
+    for (const [id, r] of this.givenUp) {
+      if (r.counted || now - r.at <= REASSEMBLY_STALE_MS) continue;
+      if (r.asks < REASKS_BEFORE_COUNTING || !this.mayCount()) {
+        r.asks += 1;
+        r.at = now;
+        this.askFor(r.first);
+      } else {
+        this.events.onEntriesTaken?.(r.indexes);
+        this.givenUp.set(id, { ...r, indexes: [], counted: true });
+      }
+    }
+    this.flushAsk();
   }
 
   /// Keep reassembly inside its bounds after `current` grew. A sender over
@@ -1240,7 +1404,8 @@ export class RunaSocket {
   /// for everyone, the sender holding the most (groups, or bytes when bytes
   /// are the pressure) loses one first, and among equals the smallest and
   /// then the least recently fed group goes, so a large update from someone
-  /// else outlasts a crowd of small orphans.
+  /// else outlasts a crowd of small orphans. A group pushed out lapses
+  /// (`lapse`): it is read again before it can be counted.
   private enforceReassemblyBounds(current: string): void {
     const cur = this.reassembly.get(current);
     if (!cur) return;
@@ -1253,7 +1418,7 @@ export class RunaSocket {
         if (!oldest || e[1].at < oldest[1].at) oldest = e;
       }
       if (!oldest || count < REASSEMBLY_MAX_GROUPS_PER_SENDER) break;
-      this.abandonGroup(oldest[0], oldest[1]);
+      this.lapse(oldest[0], oldest[1]);
     }
     while (this.reassembly.size > REASSEMBLY_MAX_GROUPS || this.reassemblyBytes > REASSEMBLY_MAX_BYTES) {
       const byBytes = this.reassemblyBytes > REASSEMBLY_MAX_BYTES;
@@ -1279,10 +1444,10 @@ export class RunaSocket {
         }
       }
       if (!victim) {
-        this.abandonGroup(current, cur);
+        this.lapse(current, cur);
         return;
       }
-      this.abandonGroup(victim[0], victim[1]);
+      this.lapse(victim[0], victim[1]);
     }
   }
 
@@ -1346,17 +1511,21 @@ export class RunaSocket {
   }
 
   /// Called as each frame goes out. A split update whose previous part went
-  /// out longer than SPLIT_RESTART_GAP_MS ago (the tab was frozen, or the
-  /// machine slept with the connection up) starts again from its first part:
-  /// receivers may have given up on it before this part arrived. Acks still
-  /// due for parts already in flight are counted off first, so the update
-  /// leaves the outbox only once every part of the new round is stored.
+  /// out more than SPLIT_RESTART_GAP_MS ago, on whichever clock moved further
+  /// (the tab was frozen, or the machine slept with the connection up, which
+  /// stops performance.now() on some machines), starts again from its first
+  /// part: receivers may have given up on it before this part arrived. Acks
+  /// still due for parts already in flight are counted off first, so the
+  /// update leaves the outbox only once every part of the new round is
+  /// stored. The restarted round's first part resets the gap, so one long
+  /// gap restarts it once.
   private restartIfStalled(item: Pending): void {
     if (!item.parts) return;
-    const now = performance.now();
+    const now = { perf: performance.now(), wall: Date.now() };
     const last = item.partAt;
     item.partAt = now;
-    if (last === undefined || now - last <= SPLIT_RESTART_GAP_MS || !this.outbox.includes(item)) return;
+    if (last === undefined || !this.outbox.includes(item)) return;
+    if (Math.max(now.perf - last.perf, now.wall - last.wall) <= SPLIT_RESTART_GAP_MS) return;
     item.sent = 0;
     item.acked = -this.inflight.filter((e) => e.item === item).length;
   }
@@ -1556,6 +1725,7 @@ export class RunaSocket {
         this.stopLiveness();
         return;
       }
+      this.aliveNow();
       const now = performance.now();
       const oldest = this.inflight[0];
       if (oldest && now - oldest.sentAt > timeout) {

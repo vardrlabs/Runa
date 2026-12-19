@@ -290,20 +290,30 @@ section, so this file is not documentation of the release, it is part of it.
   from everyone else: a page kept at most 32 unfinished updates and dropped
   the oldest first, so 32 small unfinished pieces sent between the parts of
   someone's paste made every page drop it, and do it again on every reload.
-  The person who pasted saw it on their own screen and nobody else did. Now
-  a page counts the parts of an update it gives up as read, which loses
-  nothing, because nobody can read half an update and the snapshot holds the
-  whole document. For that to hold, the page sending a large update now sends
-  every part again whenever it reconnects, and when its parts stopped going
-  out for a minute, say because the laptop slept, so the update always
-  completes from parts sent after any that other pages gave up. A page now
-  keeps at most four unfinished updates from any one sender, dropping that
-  sender's own oldest first, and when it has to drop one to stay inside its
-  memory limit it takes it from whoever holds the most, so one member's
-  unfinished pieces can't push out someone else's update. A page also no
-  longer waits for every update to finish before it takes a snapshot, since
-  the snapshot already stops short of an unfinished one. Nothing in a room
-  was exposed.
+  The person who pasted saw it on their own screen and nobody else did.
+
+  Now a page that gives up an update doesn't count it straight away. It asks
+  the server for the history again from the update's first part, because the
+  rest may well be there. Only an update that runs out a second time after
+  that, or that three such asks bring nothing more of, is counted as read.
+  That loses nothing the page could have had: it has just read what the
+  history holds of the update, and nobody can read half of one. Time the page
+  spent offline, frozen in the background or asleep doesn't count toward
+  giving up, and it doesn't count anything while it is waiting for a key. A
+  later part of an update the page counted makes it ask for the history
+  again. The page sending a large update now sends every part again whenever
+  it reconnects, and starts again from the first part when more than 100
+  seconds passed since its previous part went out, measured on whichever of
+  its clocks moved further, which covers a laptop that slept with the
+  connection up. A page now keeps at most four unfinished updates from any
+  one connection, dropping that connection's own oldest first, and when it
+  has to drop one to stay inside its memory limit it takes it from whoever
+  holds the most, so one connection's unfinished pieces can't push out
+  someone else's update. Someone holding many connections at once still
+  could. The memory limit now counts each unfinished update's list of parts
+  as well as the data. A page also no longer waits for every update to
+  finish before it takes a snapshot, since the snapshot already stops short
+  of an unfinished one. Nothing in a room was exposed.
 
   A page also used to put an update together from any parts that carried
   its id, whoever sent them. A member who had read the first part of someone

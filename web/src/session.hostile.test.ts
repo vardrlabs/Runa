@@ -427,28 +427,176 @@ describe("a split update that never completes", () => {
     ws.deliver(await memberFrame(key, sender, FT.DOC_UPDATE, pt, { index }));
   }
 
-  it("is given up after two minutes without holding the watermark, so the room still compacts", async () => {
+  /// The server's side of a sync: every DOC_SYNC_REQ not answered yet gets
+  /// the log from its index on, as `tail_from` sends it.
+  function syncServer(log: () => Uint8Array[]) {
+    const answered = new Map<FakeWS, number>();
+    return async (ws: FakeWS) => {
+      const reqs = syncFrom(ws);
+      for (let r = answered.get(ws) ?? 0; r < reqs.length; r++) {
+        const entries = log();
+        for (let k = reqs[r]; k < entries.length; k++) ws.deliver(entries[k]);
+      }
+      answered.set(ws, reqs.length);
+      await sleep(30);
+    };
+  }
+
+  /// Time passes with the page awake and connected: both clocks move in
+  /// 30-second steps, the page looks at its reassembly at each (the snapshot
+  /// loop does that every 30 s), and the server answers any sync request.
+  async function awake(s: Session, ws: FakeWS, serve: (ws: FakeWS) => Promise<void>, ms: number) {
+    for (let t = 0; t < ms; t += 30_000) {
+      perfOffset += 30_000;
+      wallOffset += 30_000;
+      s.socket.readyForSnapshot();
+      await serve(ws);
+    }
+  }
+
+  it("is given up once it has lapsed twice, the second time after the log was read again, and then no longer holds the watermark", async () => {
     const { session, contentKey, ws } = await joined();
-    await relay(ws, contentKey, OTHER, textUpdate("a"), 0);
-    await relay(ws, contentKey, OTHER, orphanPart(1), 1);
-    for (let i = 2; i < 6; i++) await relay(ws, contentKey, HONEST, textUpdate(String(i)), i);
+    const log: Uint8Array[] = [];
+    const add = async (sender: Uint8Array, pt: Uint8Array) => {
+      const f = await memberFrame(contentKey, sender, FT.DOC_UPDATE, pt, { index: log.length });
+      log.push(f);
+      ws.deliver(f);
+    };
+    const serve = syncServer(() => log);
+    await add(OTHER, textUpdate("a"));
+    await add(OTHER, orphanPart(1));
+    for (let i = 2; i < 6; i++) await add(HONEST, textUpdate(String(i)));
     await waitFor(() => expect(session.doc.value.length).toBe(5));
     expect(cursorOf(session)).toBe(1);
-    perfOffset += 121_000;
-    await relay(ws, contentKey, HONEST, textUpdate("6"), 6);
-    await waitFor(() => expect(session.doc.value.length).toBe(6));
+    // The first lapse asks for the log again from the orphan, and counts
+    // nothing.
+    await awake(session, ws, serve, 150_000);
+    expect(syncFrom(ws)).toContain(1);
+    expect(cursorOf(session)).toBe(1);
+    // The replay brought the orphan alone; it lapses again and is counted.
+    await awake(session, ws, serve, 150_000);
+    expect(cursorOf(session)).toBe(6);
     trySnapshot(session);
-    await waitFor(() => expect(snapshotsSent(ws)).toEqual([7]));
-    expect(cursorOf(session)).toBe(7);
+    await waitFor(() => expect(snapshotsSent(ws)).toEqual([6]));
 
     // A reconnect resumes after it, rather than from the orphan again.
     ws.serverClose(1006);
     await waitFor(() => expect(lastWS()).not.toBe(ws), 3000);
     const ws2 = lastWS();
     ws2.open();
-    ws2.deliver(serverFrame(FT.JOIN_ACK, joinAckBody({ log_len: 7 })));
-    await waitFor(() => expect(syncFrom(ws2)).toEqual([7]));
+    ws2.deliver(serverFrame(FT.JOIN_ACK, joinAckBody({ log_len: 6 })));
+    await waitFor(() => expect(syncFrom(ws2)).toEqual([6]));
   });
+
+  /// A paste in three parts between two keystrokes, as the server's log holds it.
+  async function pasteLog(contentKey: CryptoKey) {
+    const paste = textUpdate("PASTE-" + "p".repeat(3000));
+    const parts = splitIntoParts(paste, Math.ceil(paste.length / 3) + 1, new Uint8Array(8).fill(0xaa));
+    expect(parts.length).toBe(3);
+    const plain: [Uint8Array, Uint8Array][] = [
+      [OTHER, textUpdate("a")],
+      [HONEST, parts[0]],
+      [HONEST, parts[1]],
+      [HONEST, parts[2]],
+      [OTHER, textUpdate("b")],
+    ];
+    return Promise.all(plain.map(([who, pt], i) => memberFrame(contentKey, who, FT.DOC_UPDATE, pt, { index: i })));
+  }
+
+  it("P2: the elected member's page frozen for three minutes between two parts still applies the paste, and its snapshot never covers it unread", async () => {
+    const { session, contentKey, ws } = await joined();
+    const log = await pasteLog(contentKey);
+    const serve = syncServer(() => log);
+    ws.deliver(log[0]);
+    ws.deliver(log[1]);
+    await sleep(30);
+    // Frozen: neither clock is looked at for three minutes; the rest sat in
+    // the socket's buffer.
+    perfOffset += 180_000;
+    wallOffset += 180_000;
+    for (let i = 2; i < log.length; i++) ws.deliver(log[i]);
+    await waitFor(() => expect(session.doc.value.includes("PASTE-")).toBe(true));
+    await awake(session, ws, serve, 150_000);
+    trySnapshot(session);
+    await waitFor(() => expect(snapshotsSent(ws)).toEqual([5]));
+    expect(session.doc.value.includes("PASTE-")).toBe(true);
+  });
+
+  it("P2 awake: a part that reaches a live page after it lapsed brings the rest back from the log", async () => {
+    const { session, contentKey, ws } = await joined();
+    const log = await pasteLog(contentKey);
+    // The sender stalls after part 0: the server holds only this much.
+    let stored = 2;
+    const serve = syncServer(() => log.slice(0, stored));
+    ws.deliver(log[0]);
+    ws.deliver(log[1]);
+    await sleep(30);
+    // Awake and connected, but the next part is held up for five minutes.
+    await awake(session, ws, serve, 300_000);
+    expect(session.doc.value.includes("PASTE-")).toBe(false);
+    stored = log.length;
+    for (let i = 2; i < log.length; i++) ws.deliver(log[i]);
+    await sleep(50);
+    await serve(ws);
+    await waitFor(() => expect(session.doc.value.includes("PASTE-")).toBe(true));
+  });
+
+  it("P2c: a page offline for three minutes in the middle of a paste applies it after reconnecting", async () => {
+    const { session, contentKey, ws } = await joined();
+    const log = await pasteLog(contentKey);
+    ws.deliver(log[0]);
+    ws.deliver(log[1]);
+    ws.deliver(log[2]);
+    await sleep(50);
+    ws.serverClose(1006);
+    for (let t = 0; t < 6; t++) {
+      perfOffset += 30_000;
+      wallOffset += 30_000;
+      (session as unknown as { trySnapshot(f: boolean): void }).trySnapshot(false);
+    }
+    await waitFor(() => expect(lastWS()).not.toBe(ws), 3000);
+    const ws2 = lastWS();
+    ws2.open();
+    ws2.deliver(serverFrame(FT.JOIN_ACK, joinAckBody({ log_len: 5 })));
+    await waitFor(() => expect(syncFrom(ws2).length).toBe(1));
+    expect(syncFrom(ws2)[0]).toBe(1);
+    await syncServer(() => log)(ws2);
+    await waitFor(() => expect(session.doc.value.includes("PASTE-")).toBe(true));
+    expect(cursorOf(session)).toBe(5);
+  });
+
+  for (const stepped of [false, true]) {
+    it(`P2b: parts of a paste on either side of a key step this page gets late${stepped ? " (awake meanwhile)" : ""}`, async () => {
+      const { session, contentKey, ws } = await joined();
+      const keyring = (session as unknown as { keyring: Keyring }).keyring;
+      const secret = randomEpochSecret();
+      const next = await stepKeys(keyring.current, secret);
+      const paste = textUpdate("PASTE-" + "p".repeat(2000));
+      const parts = splitIntoParts(paste, Math.ceil(paste.length / 2) + 1, new Uint8Array(8).fill(0xaa));
+      const log = [
+        await memberFrame(contentKey, OTHER, FT.DOC_UPDATE, textUpdate("a"), { index: 0 }),
+        await memberFrame(contentKey, HONEST, FT.DOC_UPDATE, parts[0], { index: 1 }),
+        await memberFrame(next.contentKey, HONEST, FT.DOC_UPDATE, parts[1], { epoch: 1, index: 2 }),
+        await memberFrame(next.contentKey, OTHER, FT.DOC_UPDATE, textUpdate("b"), { epoch: 1, index: 3 }),
+      ];
+      const serve = syncServer(() => log);
+      for (const f of log) ws.deliver(f);
+      await sleep(100);
+      if (stepped) await awake(session, ws, serve, 400_000);
+      else {
+        perfOffset += 150_000;
+        wallOffset += 150_000;
+        trySnapshot(session);
+      }
+      expect(cursorOf(session)).toBeLessThanOrEqual(1);
+      await keyring.applyStep(1, secret, next.confirm);
+      session.keysAdopted(1);
+      await sleep(50);
+      await serve(ws);
+      await waitFor(() => expect(session.doc.value.includes("PASTE-")).toBe(true));
+      expect(cursorOf(session)).toBe(4);
+    });
+  }
 
   it("from one member cannot push another member's large update out of reassembly", async () => {
     for (const orphans of [0, 32, 200]) {

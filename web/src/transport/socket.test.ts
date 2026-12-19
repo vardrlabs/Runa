@@ -521,24 +521,101 @@ describe("a split update that does not arrive whole", () => {
   }
 
   let offset = 0;
+  let wall = 0;
   beforeEach(() => {
     offset = 0;
+    wall = 0;
     const realNow = performance.now.bind(performance);
+    const realDate = Date.now.bind(Date);
     vi.spyOn(performance, "now").mockImplementation(() => realNow() + offset);
+    vi.spyOn(Date, "now").mockImplementation(() => realDate() + wall);
   });
   afterEach(() => vi.restoreAllMocks());
 
-  it("is given up after two minutes and its entries counted as taken", async () => {
+  const syncRequests = (ws: FakeWebSocket) =>
+    ws.sent
+      .filter((f) => f[3] === FT.DOC_SYNC_REQ)
+      .map((f) => (JSON.parse(new TextDecoder().decode(f.slice(HEADER_LEN))) as { from_index: number }).from_index);
+
+  /// Time passes with the page awake and connected, in 30-second steps on
+  /// both clocks; at each the page looks at its reassembly, and `serve`, if
+  /// given, answers the sync requests not yet answered.
+  async function awake(socket: RunaSocket, ws: FakeWebSocket, ms: number, serve?: (from: number) => Promise<void>) {
+    let answered = syncRequests(ws).length;
+    for (let t = 0; t < ms; t += 30_000) {
+      offset += 30_000;
+      wall += 30_000;
+      socket.readyForSnapshot();
+      const reqs = syncRequests(ws);
+      if (serve) for (; answered < reqs.length; answered++) await serve(reqs[answered]);
+      await sleep(10);
+    }
+  }
+
+  it("is counted as taken only after it lapses a second time, after the log was read again", async () => {
     const { socket, key, ws, taken } = await receiver();
-    ws.deliver(await fromMember(OTHER, key, orphan(1), 4));
+    const entry = await fromMember(OTHER, key, orphan(1), 4);
+    ws.deliver(entry);
     await sleep(50);
     expect(taken).toEqual([]);
     // An open part does not stop a snapshot against an indexed server: the
     // watermark stays below it anyway.
     expect(socket.readyForSnapshot()).toBe(true);
-    offset += 121_000;
-    socket.readyForSnapshot();
+    const serve = async (from: number) => {
+      if (from <= 4) ws.deliver(entry);
+    };
+    await awake(socket, ws, 150_000, serve);
+    // Lapsed once: the log is asked for again from it, nothing is counted.
+    expect(syncRequests(ws)).toContain(4);
+    expect(taken).toEqual([]);
+    await awake(socket, ws, 150_000, serve);
     expect(taken).toEqual([4]);
+  });
+
+  it("is never given up while the page is offline, or across a gap in which it was frozen or asleep", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    ws.deliver(await fromMember(OTHER, key, orphan(1), 4));
+    await sleep(50);
+    // Asleep for ten minutes: the wall clock moved, the monotonic one did not.
+    wall += 600_000;
+    socket.readyForSnapshot();
+    // Frozen for ten minutes: both moved, nothing looked.
+    offset += 600_000;
+    wall += 600_000;
+    socket.readyForSnapshot();
+    expect(syncRequests(ws)).toEqual([]);
+    // Offline for ten minutes, looking every 30 s.
+    ws.close();
+    for (let t = 0; t < 20; t++) {
+      offset += 30_000;
+      wall += 30_000;
+      socket.readyForSnapshot();
+    }
+    expect(taken).toEqual([]);
+  });
+
+  it("holds at most what its byte bound allows, counting the slots of a part list as well as the data", async () => {
+    const { socket, key, ws } = await receiver();
+    // One-byte parts of messages that claim 65535 parts, from 200 connections.
+    for (let k = 0; k < 200; k++) {
+      const id = new Uint8Array(8).fill(2);
+      new DataView(id.buffer).setUint16(0, k, false);
+      const part = new Uint8Array(256);
+      const view = new DataView(part.buffer);
+      view.setUint32(0, PART_MARKER, false);
+      part.set(id, 4);
+      view.setUint16(12, 0, false);
+      view.setUint16(14, 65535, false);
+      view.setUint32(16, 1, false);
+      const sender = new Uint8Array(16).fill(0x70);
+      sender[0] = k;
+      ws.deliver(await fromMember(sender, key, part, k));
+    }
+    await sleep(100);
+    const r = socket as unknown as { reassembly: Map<string, unknown>; reassemblyBytes: number };
+    // Each open group's part list (65535 slots) is counted toward the bound.
+    expect(r.reassemblyBytes).toBeGreaterThanOrEqual(r.reassembly.size * 65535 * 8);
+    expect(r.reassemblyBytes).toBeLessThanOrEqual(64 * 1024 * 1024);
   });
 
   it("from one sender never pushes out another sender's, however many it sends", async () => {
@@ -551,11 +628,9 @@ describe("a split update that does not arrive whole", () => {
     ws.deliver(await fromMember(PEER, key, parts[1], i++));
     await waitFor(() => applied.length === 1);
     expect(applied[0]).toEqual(paste);
-    // The orphans the per-sender bound gave up are counted; the last few the
-    // sender is allowed stay open.
-    expect(taken).toContain(0);
-    expect(taken).toContain(301);
-    expect(taken.filter((t) => t >= 1 && t <= 300).length).toBeGreaterThanOrEqual(300 - 4);
+    // The paste's entries are counted. The orphans the per-sender bound gave
+    // up are not yet: each is read again before it can be.
+    expect([...taken].sort((a, b) => a - b)).toEqual([0, 301]);
   });
 
   it("from many senders, gives up the small ones before a large one", async () => {
@@ -611,9 +686,12 @@ describe("a split update that does not arrive whole", () => {
     await waitFor(() => applied.length === 1);
     expect(applied[0]).toEqual(update);
     expect([...taken].sort((a, b) => a - b)).toEqual([12, 13, 14]);
-    // The first connection's half is given up in time and counted too.
-    offset += 121_000;
-    socket.readyForSnapshot();
+    // The first connection's half is given up in time and counted too: the
+    // log read again brings it back alone, and it lapses again.
+    const old = [await fromMember(before, key, parts[0], 10), await fromMember(before, key, parts[1], 11)];
+    await awake(socket, ws, 360_000, async (from) => {
+      for (const [k, f] of old.entries()) if (10 + k >= from) ws.deliver(f);
+    });
     expect([...taken].sort((a, b) => a - b)).toEqual([10, 11, 12, 13, 14]);
   });
 
@@ -706,6 +784,62 @@ describe("sending a split update", () => {
     } finally {
       vi.restoreAllMocks();
     }
+  });
+});
+
+describe("a split update's sender against throttled and sleeping clocks", () => {
+  const LIMIT = 16 * 1024;
+  const big = () => wrapWithLengthAndPad(new Uint8Array(40 * 1024).fill(4));
+  afterEach(() => vi.restoreAllMocks());
+
+  it("P3: starts again from its first part after the machine slept with the connection up, though only the wall clock moved", async () => {
+    const perf = 0;
+    let wall = 0;
+    const realNow = performance.now.bind(performance);
+    const realDate = Date.now.bind(Date);
+    vi.spyOn(performance, "now").mockImplementation(() => realNow() + perf);
+    vi.spyOn(Date, "now").mockImplementation(() => realDate() + wall);
+    const { socket, key } = await makeSocket();
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck({ limits: { max_frame_bytes: LIMIT, frames_per_sec: 2, bytes_per_sec: 64 * 1024 * 1024 } }));
+    await socket.sendUpdate(big());
+    await waitFor(() => docFrames(ws).length >= 2);
+    ws.deliver(docAck());
+    ws.deliver(docAck());
+    await sleep(10);
+    wall += 300_000;
+    for (;;) {
+      const sent = docFrames(ws).length;
+      if (sent >= 6) break;
+      await waitFor(() => docFrames(ws).length > sent, 5000);
+    }
+    const order = await Promise.all(docFrames(ws).map(async (f) => readPart(await readAsPeer(f, key))!.index));
+    expect(order).toEqual([0, 1, 2, 0, 1, 2]);
+    for (let i = 2; i < 6; i++) ws.deliver(docAck());
+    await waitFor(() => socket.readyForSnapshot());
+  });
+
+  it("P4: keeps going when its parts leave a little over a minute apart, as in a hidden tab whose timers wake once a minute", async () => {
+    let perf = 0;
+    const realNow = performance.now.bind(performance);
+    vi.spyOn(performance, "now").mockImplementation(() => realNow() + perf);
+    const { socket, key } = await makeSocket({ ackTimeoutMs: 600_000 });
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck({ limits: { max_frame_bytes: LIMIT, frames_per_sec: 1000, bytes_per_sec: 64 * 1024 * 1024 } }));
+    socket.setSteady(1);
+    await socket.sendUpdate(big());
+    const gaps = [61_000, 63_000, 65_000, 61_000, 65_000];
+    for (const gap of gaps) {
+      await socket.sendQueuedOne();
+      ws.deliver(docAck());
+      await sleep(5);
+      perf += gap;
+    }
+    const order = await Promise.all(docFrames(ws).map(async (f) => readPart(await readAsPeer(f, key))!.index));
+    expect(order).toEqual([0, 1, 2]);
+    expect(socket.readyForSnapshot()).toBe(true);
   });
 });
 
