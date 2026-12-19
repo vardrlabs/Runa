@@ -21,7 +21,7 @@ import {
 import { decodeCommit, decodeRequest, decodeVote, encodeCancel, encodeCommit, encodeRequest, encodeVote, MAX_VOTES, type EvictRequest } from "./frame";
 import { COMMIT_WAIT_MS, MAX_SEEN_REQUESTS, type EvictState } from "./machine";
 import { deriveReRoot, encodeWayIn, newLinkWayIn, newPassWayIn, type WayIn, type WayKind } from "./reroot";
-import { bytesEqual, hexOf, keyDigest, voteStatement } from "./statement";
+import { bytesEqual, hexOf, keyDigest, rosterDigest, voteStatement } from "./statement";
 
 const ROOM = new Uint8Array(16).fill(7);
 const IV = new Uint8Array(12).fill(1);
@@ -2579,5 +2579,60 @@ describe("the person being removed cannot stop a removal by churning connections
     hub.peers.push(await connection(hub, c));
     await release(hub, held, relay);
     expect(b.refusals).toEqual(["roster-mismatch"]);
+  });
+});
+
+describe("a request naming a key nobody here holds says so (audit V4, review M1)", () => {
+  it("tells each member the person is not connected, before the vote and after the commit", async () => {
+    const { hub, peers } = await room(3);
+    const [a, b, c] = peers;
+    // A hostile a names a key nobody in the room holds, under a peer id
+    // nobody has: its handle could be ground to look like anyone's.
+    const stranger = await generateIdentity();
+    const way = newLinkWayIn();
+    const keys = await deriveReRoot(keep(way));
+    const id = crypto.getRandomValues(new Uint8Array(16));
+    const target = crypto.getRandomValues(new Uint8Array(16));
+    const digest = await keyDigest(stranger.publicKeyRaw);
+    const req: EvictRequest = {
+      id,
+      root: 0,
+      target,
+      targetKey: stranger.publicKeyRaw,
+      verifier: keys.verifier,
+      roster: await rosterDigest(hub.members()),
+      policy: "UNANIMOUS",
+      deadline: 60_000,
+      sig: await signPayload(a.identity, voteStatement(ROOM, id, 0, target, digest, a.id, keys.verifier)),
+    };
+    for (const p of [b, c]) await p.ev.receiveFrame(FT.EVICT_REQUEST, a.id, encodeRequest(req));
+    for (const p of [b, c]) {
+      expect(p.refusals).toEqual([]);
+      expect(p.prompts).toHaveLength(1);
+      expect(p.prompts[0].targetAbsent).toBe(true);
+    }
+    const at = hub.sent.length;
+    await answer(b, "APPROVE");
+    await answer(c, "APPROVE");
+    await hub.flush();
+    const votes = hub.sent.slice(at).map((f) => ({ voter: f.from.id, sig: decodeVote(f.pt)!.sig! }));
+    const { h, body } = await forgeCommit(a, req, way, [{ voter: a.id, sig: req.sig }, ...votes], [b, c]);
+    hub.deliver(a, h, body);
+    await hub.flush();
+    for (const p of [b, c]) {
+      expect(p.applied).toHaveLength(1);
+      expect(p.applied[0].targetAbsent).toBe(true);
+    }
+  });
+
+  it("says nothing of the kind for someone who is here", async () => {
+    const { hub, peers } = await room(3);
+    const [a, b, c] = peers;
+    await a.ev.propose(c.view(), newLinkWayIn());
+    await hub.flush();
+    expect(b.prompts[0].targetAbsent).toBe(false);
+    await answer(b, "APPROVE");
+    await hub.flush();
+    for (const p of [a, b]) expect(p.applied[0].targetAbsent).toBe(false);
   });
 });

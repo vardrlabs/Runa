@@ -111,7 +111,7 @@ interface SessionPrivates {
   evictRefused(reason: string): void;
   evictStateChanged(state: string, reason?: string, vote?: { id: string; mine: boolean }): void;
   respondToEviction(id: string, choice: "APPROVE" | "REJECT"): Promise<void>;
-  raiseEvictPrompt(p: { requestId: Uint8Array; proposerKey: Uint8Array; target: Uint8Array | null; targetKey: Uint8Array | null }): Promise<void>;
+  raiseEvictPrompt(p: { requestId: Uint8Array; proposerKey: Uint8Array; target: Uint8Array | null; targetKey: Uint8Array | null; targetAbsent?: boolean }): Promise<void>;
   proposeEviction(targetKey: Uint8Array | null, passphrase?: string): Promise<string | null>;
   sealedConfig(): { ttl: { kind: string; secs: number }; ceilingOptout: boolean; level: string };
   carryOver(): boolean;
@@ -180,6 +180,15 @@ describe("a re-root this tab applied", () => {
     expect(got.fragment).toBeNull();
     expect(got.passphrase).toBe("correct horse battery staple");
     expect(got.removed).toBe(await handleFromPubkey(targetKey));
+    expect((got as { removedAbsent?: boolean }).removedAbsent).toBe(false);
+  });
+
+  it("says the removed person was not connected when nobody held their key (audit V4, review M1)", async () => {
+    const { session, shown } = fakeSession();
+    const { r } = reRooted("link", new Uint8Array(32).fill(42));
+    session.applyReRoot({ ...r, targetAbsent: true } as ReRooted);
+    await vi.waitFor(() => expect(shown.reRooted).toHaveLength(1));
+    expect((shown.reRooted[0] as { removedAbsent?: boolean }).removedAbsent).toBe(true);
   });
 
   it("never throws, and still finishes, when every page callback throws", async () => {
@@ -436,7 +445,17 @@ describe("what the session says about eviction frames", () => {
     const targetKey = new Uint8Array(32).fill(6);
     await session.raiseEvictPrompt({ requestId: new Uint8Array(16), proposerKey, target: new Uint8Array(16), targetKey });
     expect(shown.prompts).toEqual([
-      { id: toB64(new Uint8Array(16)), by: await handleFromPubkey(proposerKey), who: await handleFromPubkey(targetKey) },
+      { id: toB64(new Uint8Array(16)), by: await handleFromPubkey(proposerKey), who: await handleFromPubkey(targetKey), absent: false },
+    ]);
+  });
+
+  it("says when nobody in the room holds the key a request names (audit V4, review M1)", async () => {
+    const { session, shown } = fakeSession();
+    const proposerKey = new Uint8Array(32).fill(5);
+    const targetKey = new Uint8Array(32).fill(6);
+    await session.raiseEvictPrompt({ requestId: new Uint8Array(16), proposerKey, target: new Uint8Array(16), targetKey, targetAbsent: true });
+    expect(shown.prompts).toEqual([
+      { id: toB64(new Uint8Array(16)), by: await handleFromPubkey(proposerKey), who: await handleFromPubkey(targetKey), absent: true },
     ]);
   });
 

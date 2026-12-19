@@ -28,6 +28,8 @@ export interface ReRootView {
   passphrase: string | null;
   fingerprint: string;
   removed: string | null;
+  /// Nobody in the room held the removed key when the request arrived.
+  removedAbsent?: boolean;
   /// The commit also ended other requests this tab asked or was asked about.
   othersEnded?: boolean;
 }
@@ -265,6 +267,8 @@ export function EvictModal(props: {
 export function EvictVotePrompt(props: {
   by: string;
   who: string | null;
+  /// Nobody in the room holds the key the request names.
+  absent?: boolean;
   wayKind: WayKind;
   returnFocus?: FocusFallback;
   onDecide(choice: "APPROVE" | "REJECT"): void;
@@ -283,9 +287,9 @@ export function EvictVotePrompt(props: {
         aria-describedby="evict-vote-body"
       >
         <h2 id="evict-vote-title" className="micro-label">
-          {voteTitle(props.who, props.wayKind)}
+          {voteTitle(props.who, props.wayKind, props.absent === true)}
         </h2>
-        <p id="evict-vote-body">{voteBody(props.by, props.who, props.wayKind)}</p>
+        <p id="evict-vote-body">{voteBody(props.by, props.who, props.wayKind, props.absent === true)}</p>
         <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>
           <button id="evict-reject" ref={rejectRef} onClick={() => props.onDecide("REJECT")}>
             {EVICT_COPY.reject}
@@ -321,7 +325,7 @@ export function ReRootNotice(props: {
   onCopy(text: string): void;
   onDone(): void;
 }) {
-  const { link, passphrase, fingerprint, removed, othersEnded } = props.view;
+  const { link, passphrase, fingerprint, removed, removedAbsent, othersEnded } = props.view;
   const secret = link || passphrase || null;
   const copyRef = useRef<HTMLButtonElement>(null);
   const doneRef = useRef<HTMLButtonElement>(null);
@@ -333,7 +337,7 @@ export function ReRootNotice(props: {
         <h2 id="reroot-title" className="micro-label">
           {isLink ? EVICT_COPY.newLinkTitle : EVICT_COPY.newPassTitle}
         </h2>
-        {removed && <p>{removedLine(removed)}</p>}
+        {removed && <p>{removedLine(removed, removedAbsent === true)}</p>}
         {secret ? <p>{EVICT_COPY.newWayBody}</p> : <p>{noWayText(props.wayKind)}</p>}
         {link ? (
           <code className="mono" data-new-link="" style={{ wordBreak: "break-all" }}>

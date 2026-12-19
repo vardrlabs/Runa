@@ -662,9 +662,15 @@ and another connection under the same key taken its place. The proposer names
 a connection listed under the key when it asks (the one the person chose, if
 it is still listed), and refuses to ask when no connection holds the key.
 A request whose key no listed connection holds removes nobody who is present.
-It still needs the approval of everyone listed, so it does no more than a link
-change, which everyone must also approve; each member is shown the handle of
-the key it names.
+It still needs the approval of everyone listed, so it does little more than a
+link change, which everyone must also approve. The one difference is that a
+connection under that key arriving during the vote is closed with 4014 when
+the commit lands and is told it was removed, where after a link change it
+would be told it was left out; either way it loses access. Each member is
+shown the handle of the key it names and is told, in the prompt and in the
+notice after the commit, that nobody in the room held that key when the
+request arrived, since a handle is short enough for a proposer to grind a key
+whose handle looks like a present member's.
 
 The roster hash a request carries, and the one each member compares it with,
 covers the roster without the target: the canonical roster bytes of the shred

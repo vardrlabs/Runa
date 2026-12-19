@@ -43,6 +43,7 @@ function everyString(): string[] {
   const out: string[] = Object.values(EVICT_COPY);
   out.push(voteTitle("COPPER-LANTERN"), voteTitle(null), voteBody("TIN-HARBOUR", "COPPER-LANTERN"), voteBody("TIN-HARBOUR", null));
   out.push(removedLine("COPPER-LANTERN"), fingerprintLine("A-B-C-D-E-F"), ignoredText("busy"));
+  out.push(voteTitle("COPPER-LANTERN", "link", true), voteBody("TIN-HARBOUR", "COPPER-LANTERN", "pass", true), removedLine("COPPER-LANTERN", true));
   for (const s of ["VOTING", "APPROVED", "REJECTED", "EXPIRED", "CANCELLED", "FAILED", "DONE"]) out.push(evictStateText(s));
   for (const r of FAIL_REASONS) out.push(evictStateText("FAILED", r));
   for (const c of PROPOSE_CODES) out.push(proposeErrorText(c));
@@ -180,5 +181,21 @@ describe("the words a person reads (fix wave 1)", () => {
       expect(t).not.toMatch(/\u2014/);
       expect(t).not.toMatch(/\bwe\b/i);
     }
+  });
+});
+
+describe("a request naming a key nobody here holds (audit V4, review M1)", () => {
+  it("says the person is not connected, in the prompt and in the line afterwards", () => {
+    expect(voteTitle("COPPER-LANTERN", "link", true)).toMatch(/NOT CONNECTED/);
+    const body = voteBody("TIN-HARBOUR", "COPPER-LANTERN", "link", true);
+    expect(body).toMatch(/COPPER-LANTERN is not connected to this room right now/);
+    expect(body).toMatch(/nobody connected now is removed/);
+    expect(removedLine("COPPER-LANTERN", true)).toMatch(/was not connected/);
+  });
+
+  it("leaves the words for someone who is here as they were", () => {
+    expect(voteTitle("COPPER-LANTERN")).toBe("REMOVE COPPER-LANTERN?");
+    expect(voteBody("TIN-HARBOUR", "COPPER-LANTERN", "link", false)).not.toMatch(/not connected/);
+    expect(removedLine("COPPER-LANTERN", false)).toBe("COPPER-LANTERN was removed from this room.");
   });
 });

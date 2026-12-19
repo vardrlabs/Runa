@@ -14,6 +14,8 @@ export interface PromptView {
   id: string;
   by: string;
   who: string | null;
+  /// Nobody in the room held the key the request names.
+  absent?: boolean;
 }
 
 export interface PromptQueue {

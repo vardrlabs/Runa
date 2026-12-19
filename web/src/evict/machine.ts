@@ -151,6 +151,12 @@ export interface Proposal {
   /// Whose approval the policy needs: the roster when the request was made
   /// or received, without the target.
   policySet: RosterEntry[];
+  /// Whether any entry of that roster held the target's signing key. A
+  /// request may name a key nobody here holds (the target is a key, and the
+  /// named connection may have gone), and then each member is told the
+  /// person is not connected rather than shown a handle as if they were.
+  /// False for a link change.
+  targetListed: boolean;
   deadlineAt: number;
   approvedAt: number | null;
 }
@@ -232,11 +238,13 @@ export class EvictMachine {
     // The target, and any other connection holding its signing key (an
     // earlier connection of the same tab not yet gone), neither vote nor get
     // the new way in. The same list the request's roster digest covers.
+    const targetKey = req.target ? req.targetKey : null;
     this.p = {
       request: req,
       targetKeyDigest: targetKeyDigest ? targetKeyDigest.slice() : null,
       proposer: proposer.slice(),
-      policySet: withoutTarget(roster, req.target, req.target ? req.targetKey : null),
+      policySet: withoutTarget(roster, req.target, targetKey),
+      targetListed: targetKey !== null && roster.some((r) => r.pubkey !== undefined && eq(r.pubkey, targetKey)),
       deadlineAt: this.d.now() + req.deadline,
       approvedAt: null,
     };

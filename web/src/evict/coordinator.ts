@@ -88,6 +88,10 @@ export interface ReRooted {
   keys: ReRootKeys;
   target: Uint8Array | null;
   targetKey: Uint8Array | null;
+  /// The request named a key no connection in this member's roster held
+  /// when it arrived: the person is not connected, and nobody present is
+  /// removed. Left out, as false.
+  targetAbsent?: boolean;
 }
 
 export interface EvictPrompt {
@@ -95,6 +99,10 @@ export interface EvictPrompt {
   proposerKey: Uint8Array;
   target: Uint8Array | null;
   targetKey: Uint8Array | null;
+  /// Nobody in this member's roster held `targetKey` when the request
+  /// arrived. A handle is short enough to grind a look-alike key for, so the
+  /// page says the person is not connected. Left out, as false.
+  targetAbsent?: boolean;
 }
 
 /// Which vote a state is about: its request id, and whether it is this
@@ -631,7 +639,8 @@ export class EvictCoordinator {
       if (req.target && (eq(req.target, me) || (req.targetKey && eq(req.targetKey, this.d.identity.publicKeyRaw)))) return;
       const from = this.d.members().find((m) => eq(m.peerId, sender));
       const proposerKey = from?.pubkey;
-      if (proposerKey) this.say(() => this.d.prompt({ requestId: req.id, proposerKey, target: req.target, targetKey: req.targetKey }));
+      const targetAbsent = req.target !== null && v.machine.current()?.targetListed === false;
+      if (proposerKey) this.say(() => this.d.prompt({ requestId: req.id, proposerKey, target: req.target, targetKey: req.targetKey, targetAbsent }));
       return;
     }
     if (frameType !== FT.EVICT_VOTE && frameType !== FT.EVICT_CANCEL) return;
@@ -932,7 +941,7 @@ export class EvictCoordinator {
       this.dropLate();
       this.early.clear();
       this.endVoteFor(clear.requestId);
-      this.d.applyReRoot({ root: tail.root, way, keys, target: clear.target, targetKey });
+      this.d.applyReRoot({ root: tail.root, way, keys, target: clear.target, targetKey, targetAbsent: targetKey !== null && !placed.targetListed });
       handed = true;
     } finally {
       if (!handed) {

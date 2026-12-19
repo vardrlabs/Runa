@@ -293,7 +293,9 @@ export interface SessionEvents {
   /// DONE) for that request ignores a prompt for it that comes after. Answering
   /// one anyway is harmless, since the coordinator refuses a vote for a closed
   /// request.
-  onEvictPrompt?(p: { id: string; by: string; who: string | null }): void;
+  /// `absent`: nobody in the room held the key the request names when it
+  /// arrived, so the person is not connected and nobody present is removed.
+  onEvictPrompt?(p: { id: string; by: string; who: string | null; absent: boolean }): void;
   /// Where a vote to remove someone or change the link stands. `vote` names
   /// the request and says whether it is this tab's own; it is left out only
   /// for a tab left out of a re-root with no vote open.
@@ -301,7 +303,9 @@ export interface SessionEvents {
   /// A request this member ignored, and why.
   onEvictIgnored?(reason: string): void;
   /// The room has a new link or passphrase, to show once.
-  onReRooted?(r: { fragment: string | null; passphrase: string | null; fingerprint: string; removed: string | null }): void;
+  /// `removedAbsent`: nobody in the room held the removed key when the
+  /// request arrived here.
+  onReRooted?(r: { fragment: string | null; passphrase: string | null; fingerprint: string; removed: string | null; removedAbsent: boolean }): void;
   /// The room removed this member. Said once, whether ERROR 4014, a close
   /// with 4014 or a commit naming this tab's key came first.
   onRemoved?(): void;
@@ -1026,6 +1030,7 @@ export class Session {
       wipeWayIn(r.way);
     }
     const targetKey = r.targetKey ? r.targetKey.slice() : null;
+    const removedAbsent = targetKey !== null && r.targetAbsent === true;
     // Outside the queue: naming the removed member awaits a digest.
     void (async () => {
       let removed: string | null = null;
@@ -1034,7 +1039,7 @@ export class Session {
       } catch {
         removed = null;
       }
-      quietly(() => this.events.onReRooted?.({ fragment, passphrase, fingerprint, removed }));
+      quietly(() => this.events.onReRooted?.({ fragment, passphrase, fingerprint, removed, removedAbsent }));
     })();
   }
 
@@ -1090,7 +1095,7 @@ export class Session {
       const who = p.targetKey ? await handleFromPubkey(p.targetKey) : null;
       // The vote may have ended during the awaits above.
       if (this.evict && !this.evict.isVoting(p.requestId)) return;
-      this.events.onEvictPrompt?.({ id: toB64(p.requestId), by, who });
+      this.events.onEvictPrompt?.({ id: toB64(p.requestId), by, who, absent: who !== null && p.targetAbsent === true });
     } catch {
       // A page that cannot show the prompt leaves the vote to its deadline.
     }

@@ -471,6 +471,7 @@ function JoinableRoom(props: RoomProps) {
               passphrase: r.passphrase,
               fingerprint: r.fingerprint,
               removed: r.removed,
+              removedAbsent: r.removedAbsent,
               othersEnded,
             });
           },
@@ -1216,6 +1217,7 @@ function JoinableRoom(props: RoomProps) {
           key={shown.id}
           by={shown.by}
           who={shown.who}
+          absent={shown.absent === true}
           wayKind={wayKind}
           returnFocus={focusFallback}
           onDecide={(choice) => {
