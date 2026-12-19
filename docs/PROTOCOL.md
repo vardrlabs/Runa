@@ -164,6 +164,17 @@ peer can shrink it. A partial set of acks is dropped after 30 seconds: a real
 decision's acks all arrive within a round trip, and a stale set would otherwise
 hold its cohort over the next one.
 
+A shred vote signs only the request id, the room, the epoch and the roster, so
+each client also binds requests and votes to where they came from. It takes a
+SHRED_REQUEST only from the connection of the peer it names as initiator, and a
+SHRED_VOTE only from the connection of the peer it names as voter (the sender
+the relay attached, which the frame's AEAD binds), and either only for its own
+room; a vote must carry the epoch of the request it answers. A request id that
+the client has already made or taken this session (the last 256) is refused, so
+votes cast in one request can never count in another. A vote that has expired,
+been rejected or been approved stays that way: presence changes and late
+ballots do not reopen it.
+
 **B · SNAPSHOT (0x21) with plaintext index extension.** Late joiners need a
 compacted history, which requires the server to truncate at an index it
 cannot read from ciphertext, so the index must travel outside it. Added 0x21 whose body begins

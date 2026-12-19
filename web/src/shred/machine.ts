@@ -132,12 +132,22 @@ interface FrozenRequest extends ShredRequest {
   frozenRoster: RosterEntry[];
 }
 
+/// How many request ids a machine remembers. A vote signs only the request id,
+/// so an id taken twice would let the votes cast in the first request count in
+/// the second. Shred frames are relayed live and never replayed, and a request
+/// id is 16 random bytes, so an honest client never meets the same id twice.
+/// The bound keeps the record from growing without limit; the oldest go first.
+export const SEEN_REQUEST_LIMIT = 256;
+
 export class ShredMachine {
   state: MachineState = "IDLE";
   private frozen: FrozenRequest | null = null;
   private votes = new Map<string, "APPROVE" | "REJECT">();
   private unreachable = new Set<string>();
   private deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+  /// Every request id this session has made or taken, oldest first. Kept
+  /// across reset(), which is what ends one request before the next.
+  private seenRequestIds = new Set<string>();
 
   setMyPeerId(peerIdB64: string): void {
     this.myPeerIdB64 = peerIdB64;
@@ -189,6 +199,7 @@ export class ShredMachine {
       sig: "",
     };
     request.sig = await signObject(this.identity, { ...request });
+    this.rememberRequestId(request.requestId);
     this.frozen = { ...request, frozenRoster: roster };
     this.state = "VOTING";
     this.votes.set(this.myPeerIdB64, "APPROVE");
@@ -199,6 +210,9 @@ export class ShredMachine {
 
   async castMyVote(requestId: string, choice: "APPROVE" | "REJECT"): Promise<ShredVote | null> {
     if (!this.frozen || this.frozen.requestId !== requestId) return null;
+    // A prompt answered after its vote has ended casts nothing. Counting it
+    // would let a late click complete a vote that had already failed closed.
+    if (!this.isOpen()) return null;
     const rosterEntry = this.frozen.frozenRoster.find((r) => toB64(r.peerId) === this.myPeerIdB64);
     if (!rosterEntry?.pubkey || !this.identity.keypair.privateKey) {
       return null;
@@ -225,6 +239,13 @@ export class ShredMachine {
   }
 
   async onRequestIncoming(request: ShredRequest): Promise<boolean> {
+    // Checked before anything else, so a replay cannot even end a settled
+    // vote. Only ids that passed every check below, or that this tab made,
+    // are recorded, so nobody can fill the record with ids they never signed.
+    if (typeof request.requestId === "string" && this.seenRequestIds.has(request.requestId)) {
+      this.hooks.onVoteRejectedByGuard("replayed-request");
+      return false;
+    }
     // A settled vote is not a vote in progress. Refusing every later request
     // until something calls reset() left the room unable to shred at all
     // after one rejection or timeout.
@@ -280,6 +301,7 @@ export class ShredMachine {
       this.hooks.onVoteRejectedByGuard("bad-signature");
       return false;
     }
+    this.rememberRequestId(request.requestId);
     this.frozen = { ...request, frozenRoster: roster };
     this.state = "VOTING";
     // The initiator's approval is implicit in signing the request.
@@ -297,6 +319,11 @@ export class ShredMachine {
     }
     if (this.state !== "VOTING" && this.state !== "STALLED") {
       this.hooks.onVoteRejectedByGuard(`state-${this.state}`);
+      return;
+    }
+    // An honest vote copies both from the request it answers (castMyVote).
+    if (vote.roomIdB64 !== this.frozen.roomIdB64 || vote.epoch !== this.frozen.epoch) {
+      this.hooks.onVoteRejectedByGuard("vote-not-for-request");
       return;
     }
     const voterKey = vote.voterPeerIdB64 as string;
@@ -330,12 +357,19 @@ export class ShredMachine {
     this.evaluate();
   }
 
+  /// Presence only matters to a vote in progress. The session calls these for
+  /// every peer every ten seconds whatever the state, and they used to
+  /// re-evaluate a vote that had expired, which put it back to VOTING with no
+  /// deadline: a held-back approval could then complete it at any later time,
+  /// and every new request was refused as busy.
   noteHeartbeat(peerIdB64: string): void {
+    if (!this.isOpen()) return;
     this.unreachable.delete(peerIdB64);
     this.evaluate();
   }
 
   markUnreachable(peerIdB64: string): void {
+    if (!this.isOpen()) return;
     if (this.frozen && this.frozen.frozenRoster.some((r) => toB64(r.peerId) === peerIdB64)) {
       this.unreachable.add(peerIdB64);
       this.evaluate();
@@ -371,8 +405,24 @@ export class ShredMachine {
       .filter((id) => !this.votes.has(id) && !this.unreachable.has(id));
   }
 
+  private isOpen(): boolean {
+    return this.state === "VOTING" || this.state === "STALLED";
+  }
+
+  private rememberRequestId(requestId: string): void {
+    this.seenRequestIds.delete(requestId);
+    this.seenRequestIds.add(requestId);
+    while (this.seenRequestIds.size > SEEN_REQUEST_LIMIT) {
+      const oldest = this.seenRequestIds.values().next().value;
+      if (oldest === undefined) break;
+      this.seenRequestIds.delete(oldest);
+    }
+  }
+
+  /// Settles only a vote that is still open. A settled vote stays settled:
+  /// nothing after its outcome, a deadline included, may move it again.
   private evaluate(): void {
-    if (!this.frozen) return;
+    if (!this.frozen || !this.isOpen()) return;
     const req = this.frozen;
     const { approvals, rejections, total } = this.tally();
     const undecided = Math.max(0, total - approvals - rejections);

@@ -3,7 +3,14 @@ import fc from "fast-check";
 import { generateIdentity, type Identity } from "../crypto/identity";
 import { rosterHash, type RosterEntry } from "./roster";
 import {
-  cancelApplies, ShredMachine, supermajorityFor, type MachineHooks, type ShredVote } from "./machine";
+  cancelApplies,
+  SEEN_REQUEST_LIMIT,
+  ShredMachine,
+  supermajorityFor,
+  type MachineHooks,
+  type ShredRequest,
+  type ShredVote,
+} from "./machine";
 
 function toB64(bytes: Uint8Array): string {
   let s = "";
@@ -507,6 +514,163 @@ describe("machine hardening", () => {
       expect(responder.state).toBe("IDLE");
     }
     expect(h.hooks.guardRejects).toContain("malformed-request");
+  });
+});
+
+describe("a settled vote stays settled", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  /// A asks under UNANIMOUS, B approves, the third peer holds back, and the
+  /// deadline passes.
+  async function expired() {
+    const h = await makeHarness(3);
+    const keys = [...h.identities.keys()];
+    const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    await h.machine.onVoteIncoming(await makeVote(h, keys[1], req.requestId, "APPROVE"));
+    vi.advanceTimersByTime(60_001);
+    expect(h.machine.state).toBe("EXPIRED");
+    return { h, keys, req };
+  }
+
+  it("an expired vote stays expired across presence ticks", async () => {
+    const { h, keys } = await expired();
+    const stallsBefore = h.hooks.stalls.length;
+    // What the session's ten-second tick does for every roster peer.
+    h.machine.noteHeartbeat(keys[1]);
+    h.machine.noteHeartbeat(keys[2]);
+    expect(h.machine.state).toBe("EXPIRED");
+    h.machine.markUnreachable(keys[2]);
+    expect(h.machine.state).toBe("EXPIRED");
+    h.machine.noteHeartbeat(keys[2]);
+    expect(h.machine.state).toBe("EXPIRED");
+    expect(h.hooks.stalls.length).toBe(stallsBefore);
+  });
+
+  it("an approval held back past the deadline does not complete the vote", async () => {
+    const { h, keys, req } = await expired();
+    h.machine.noteHeartbeat(keys[1]);
+    h.machine.noteHeartbeat(keys[2]);
+    vi.advanceTimersByTime(3_600_000);
+    await h.machine.onVoteIncoming(await makeVote(h, keys[2], req.requestId, "APPROVE"));
+    expect(h.machine.state).toBe("EXPIRED");
+    expect(h.hooks.approvals).toEqual([]);
+    expect(h.hooks.guardRejects).toContain("state-EXPIRED");
+  });
+
+  it("a late click on an expired prompt casts nothing", async () => {
+    const h = await makeHarness(2);
+    const keys = [...h.identities.keys()];
+    const responder = new ShredMachine(h.identities.get(keys[1])!, keys[1], () => h.roster, h.hooks);
+    const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    expect(await responder.onRequestIncoming(req)).toBe(true);
+    vi.advanceTimersByTime(60_001);
+    expect(responder.state).toBe("EXPIRED");
+    // The initiator's approval is implicit, so counting this ballot would
+    // reach two of two and wipe the responder's tab after the deadline.
+    expect(await responder.castMyVote(req.requestId, "APPROVE")).toBeNull();
+    expect(responder.state).toBe("EXPIRED");
+    expect(h.hooks.approvals).toEqual([]);
+  });
+
+  it("takes a new request after an expired one, presence ticks in between", async () => {
+    const { h, keys } = await expired();
+    h.machine.noteHeartbeat(keys[1]);
+    h.machine.markUnreachable(keys[2]);
+    const other = new ShredMachine(h.identities.get(keys[1])!, keys[1], () => h.roster, {
+      ...h.hooks,
+      onApproved() {},
+      onStalled() {},
+    });
+    const next = await other.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    expect(await h.machine.onRequestIncoming(next)).toBe(true);
+    expect(h.machine.state).toBe("VOTING");
+    expect(h.hooks.guardRejects).not.toContain("busy");
+  });
+});
+
+describe("a request id is used once", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  async function pair(peers = 3) {
+    const h = await makeHarness(peers);
+    const keys = [...h.identities.keys()];
+    const responder = new ShredMachine(h.identities.get(keys[1])!, keys[1], () => h.roster, h.hooks);
+    return { h, keys, responder };
+  }
+
+  it("refuses a request it has already taken, after that vote ended", async () => {
+    const { h, responder } = await pair();
+    const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    expect(await responder.onRequestIncoming({ ...req })).toBe(true);
+    // The initiator withdraws it, which resets every receiver.
+    responder.reset();
+    expect(await responder.onRequestIncoming({ ...req })).toBe(false);
+    expect(responder.state).toBe("IDLE");
+    expect(h.hooks.guardRejects).toContain("replayed-request");
+  });
+
+  it("refuses a new request, signed again under another policy, that reuses a settled id", async () => {
+    const { h, keys, responder } = await pair();
+    const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    expect(await responder.onRequestIncoming({ ...req })).toBe(true);
+    await responder.castMyVote(req.requestId, "REJECT");
+    expect(responder.state).toBe("REJECTED");
+
+    const again: ShredRequest = { ...req, policy: "MAJORITY", issuedAt: req.issuedAt + 3_600_000, sig: "" };
+    again.sig = await signAs(h.identities.get(keys[0])!, again);
+    expect(await responder.onRequestIncoming(again)).toBe(false);
+    expect(h.hooks.guardRejects).toContain("replayed-request");
+    // Refused before anything else, so the settled vote is left as it was.
+    expect(responder.state).toBe("REJECTED");
+  });
+
+  it("refuses someone else's request that reuses the id of one this tab made", async () => {
+    const { h, keys, responder } = await pair();
+    const mine = await responder.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    responder.reset();
+    const theirs = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+    const reused: ShredRequest = { ...theirs, requestId: mine.requestId, sig: "" };
+    reused.sig = await signAs(h.identities.get(keys[0])!, reused);
+    expect(await responder.onRequestIncoming(reused)).toBe(false);
+    expect(h.hooks.guardRejects).toContain("replayed-request");
+  });
+
+  it("keeps a bounded record that lets the oldest ids go first", async () => {
+    const { h, responder } = await pair(2);
+    const sent: ShredRequest[] = [];
+    for (let i = 0; i < SEEN_REQUEST_LIMIT + 1; i++) {
+      const req = await h.machine.createRequest("room", 0, "UNANIMOUS", null, 60_000);
+      expect(await responder.onRequestIncoming({ ...req })).toBe(true);
+      responder.reset();
+      sent.push(req);
+    }
+    // The newest is still remembered; the first has been let go.
+    expect(await responder.onRequestIncoming({ ...sent[sent.length - 1] })).toBe(false);
+    expect(await responder.onRequestIncoming({ ...sent[0] })).toBe(true);
+  });
+});
+
+describe("a vote counts only for the request it was cast in", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("refuses a vote naming another room or epoch", async () => {
+    const h = await makeHarness(3);
+    const keys = [...h.identities.keys()];
+    const req = await h.machine.createRequest("room", 0, "MAJORITY", null, 60_000);
+    for (const change of [{ roomIdB64: "another-room" }, { epoch: 7 }]) {
+      const vote = { ...(await makeVote(h, keys[1], req.requestId, "APPROVE")), ...change, sig: "" };
+      vote.sig = await signAs(h.identities.get(keys[1])!, vote);
+      await h.machine.onVoteIncoming(vote);
+      expect(h.machine.state).toBe("VOTING");
+    }
+    expect(h.hooks.approvals).toEqual([]);
+    expect(h.hooks.guardRejects.filter((r) => r === "vote-not-for-request").length).toBe(2);
+    // The same voter's honest vote still counts.
+    await h.machine.onVoteIncoming(await makeVote(h, keys[1], req.requestId, "APPROVE"));
+    expect(h.machine.state).toBe("APPROVED");
   });
 });
 
