@@ -64,19 +64,26 @@ function wayWord(way: WayKind | undefined): string {
   return "link or passphrase";
 }
 
-export function voteTitle(who: string | null, way: WayKind = "link"): string {
-  if (who) return `REMOVE ${who}?`;
+/// `absent`: nobody in the room holds the key the request names. A handle is
+/// two words, short enough to make a look-alike for, so the words say the
+/// person is not here rather than read as if they were.
+export function voteTitle(who: string | null, way: WayKind = "link", absent = false): string {
+  if (who) return absent ? `REMOVE ${who} (NOT CONNECTED)?` : `REMOVE ${who}?`;
   return way === "pass" ? "CHANGE THE PASSPHRASE?" : "CHANGE THE LINK?";
 }
 
-export function voteBody(by: string, who: string | null, way?: WayKind): string {
+export function voteBody(by: string, who: string | null, way?: WayKind, absent = false): string {
   const word = wayWord(way);
+  if (who && absent) {
+    return `${by} asks to remove ${who}. ${who} is not connected to this room right now, so nobody connected now is removed. The room gets a new ${word}, and the old one stops working. Any one person here can refuse.`;
+  }
   return who
     ? `${by} asks to remove ${who} from this room. The room gets a new ${word}, and ${who} cannot come back with the old one. Any one person here can refuse.`
     : `${by} asks to change this room's ${word}. The old one stops working. Any one person here can refuse.`;
 }
 
-export function removedLine(who: string): string {
+export function removedLine(who: string, absent = false): string {
+  if (absent) return `${who}, who was not connected when the request was made, was removed from this room.`;
   return `${who} was removed from this room.`;
 }
 
@@ -178,8 +185,6 @@ export function ignoredText(reason: string, way?: WayKind): string {
       return `${request}, because it was made with a different list of people than this tab sees.`;
     case "unknown-proposer":
       return `${request}, because the person who sent it is not in this tab's list of people.`;
-    case "unknown-target":
-      return `${request}, because the person it names is not in this tab's list of people.`;
     case "target-key-mismatch":
       return `${request}, because it names someone by a key that is not theirs.`;
     case "proposer-is-target":

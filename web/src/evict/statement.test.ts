@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { rosterHash, toB64 } from "../shred/roster";
-import { bytesEqual, hexOf, keyDigest, rosterDigest, voteStatement, ZERO_KEY_DIGEST, ZERO_PEER } from "./statement";
+import { bytesEqual, hexOf, keyDigest, rosterDigest, voteStatement, withoutTarget, ZERO_KEY_DIGEST, ZERO_PEER } from "./statement";
 
 const h = (s: string): Uint8Array => Uint8Array.from(s.match(/../g)!.map((x) => parseInt(x, 16)));
 const seq = (start: number, len: number): Uint8Array => Uint8Array.from({ length: len }, (_, i) => (start + i) & 0xff);
@@ -95,5 +95,27 @@ describe("bytesEqual and hexOf", () => {
     expect(bytesEqual(h("0102"), h("0103"))).toBe(false);
     expect(bytesEqual(h("01"), h("0102"))).toBe(false);
     expect(hexOf(h("00ff10"))).toBe("00ff10");
+  });
+});
+
+describe("withoutTarget", () => {
+  const key = (n: number) => new Uint8Array(32).fill(n);
+  const entry = (id: number, k: number | null, seq: number) => ({ peerId: new Uint8Array(16).fill(id), pubkey: k === null ? undefined : key(k), joinedAtSeq: seq });
+
+  it("leaves out the named target and every other entry under its key, and keeps everyone else", () => {
+    const a = entry(1, 1, 1);
+    const t = entry(2, 9, 2);
+    const t2 = entry(3, 9, 3);
+    const keyless = entry(4, null, 4);
+    const t3 = entry(5, 9, 5);
+    const out = withoutTarget([a, t, t2, keyless, t3], t.peerId, key(9));
+    expect(out).toEqual([a, keyless]);
+  });
+
+  it("covers everyone for a link change", () => {
+    const roster = [entry(1, 1, 1), entry(2, 9, 2)];
+    const out = withoutTarget(roster, null, null);
+    expect(out).toEqual(roster);
+    expect(out).not.toBe(roster);
   });
 });

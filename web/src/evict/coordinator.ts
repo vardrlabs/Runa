@@ -26,7 +26,7 @@ import {
 } from "./frame";
 import { COMMIT_WAIT_MS, EvictMachine, SeenRequests, type EvictState, type Guard, type Proposal } from "./machine";
 import { decodeWayIn, deriveReRoot, encodeWayIn, wayInHolds, wipeWayIn, type ReRootKeys, type WayIn, type WayKind } from "./reroot";
-import { bytesEqual as eq, hexOf, keyDigest, rosterDigest, voteStatement } from "./statement";
+import { bytesEqual as eq, hexOf, keyDigest, rosterDigest, voteStatement, withoutTarget } from "./statement";
 
 /// Removing someone and changing the link, for one session (PROTOCOL.md
 /// amendment K). Everything that touches the network, the clock or the rest
@@ -88,6 +88,10 @@ export interface ReRooted {
   keys: ReRootKeys;
   target: Uint8Array | null;
   targetKey: Uint8Array | null;
+  /// The request named a key no connection in this member's roster held
+  /// when it arrived: the person is not connected, and nobody present is
+  /// removed. Left out, as false.
+  targetAbsent?: boolean;
 }
 
 export interface EvictPrompt {
@@ -95,6 +99,10 @@ export interface EvictPrompt {
   proposerKey: Uint8Array;
   target: Uint8Array | null;
   targetKey: Uint8Array | null;
+  /// Nobody in this member's roster held `targetKey` when the request
+  /// arrived. A handle is short enough to grind a look-alike key for, so the
+  /// page says the person is not connected. Left out, as false.
+  targetAbsent?: boolean;
 }
 
 /// Which vote a state is about: its request id, and whether it is this
@@ -443,10 +451,14 @@ export class EvictCoordinator {
       let targetId: Uint8Array | null = null;
       let targetKey: Uint8Array | null = null;
       if (target) {
-        const entry = members.find((m) => eq(m.peerId, target.peerId));
-        const key = entry?.pubkey;
-        if (!key || (target.pubkey && !eq(target.pubkey, key))) return "bad-target";
-        if (eq(entry.peerId, me) || eq(key, this.d.identity.publicKeyRaw) || !algForPubkey(key)) return "bad-target";
+        // The target is a signing key. The connection the page showed may
+        // have gone while another of theirs is listed, so the request names
+        // whichever is listed now, that one if it still is.
+        const key = target.pubkey ?? members.find((m) => eq(m.peerId, target.peerId))?.pubkey;
+        if (!key || eq(key, myKey) || !algForPubkey(key)) return "bad-target";
+        const holders = members.filter((m) => m.pubkey !== undefined && eq(m.pubkey, key));
+        const entry = holders.find((m) => eq(m.peerId, target.peerId)) ?? holders[0];
+        if (!entry || eq(entry.peerId, me)) return "bad-target";
         targetId = entry.peerId.slice();
         targetKey = key.slice();
       }
@@ -464,7 +476,9 @@ export class EvictCoordinator {
         target: targetId,
         targetKey,
         verifier: keys.verifier,
-        roster: await rosterDigest(members),
+        // Without the target and its other connections, as every member
+        // checks it, so the target's own churn does not change it.
+        roster: await rosterDigest(withoutTarget(members, targetId, targetKey)),
         policy: "UNANIMOUS",
         deadline: deadlineMs,
         sig,
@@ -475,8 +489,14 @@ export class EvictCoordinator {
       if (this.dead || !meNow || !eq(meNow, me)) return "failed";
       if (this.pending !== null || this.overBounds(myKey) || this.d.keyring.rootEpoch !== root) return "busy";
       // Someone joined or left meanwhile: every member would refuse the
-      // request's roster digest, so it is not sent.
-      if (!eq(canonicalRosterBytes(this.d.members()), canonicalRosterBytes(members))) return "roster-changed";
+      // request's roster digest, so it is not sent. Connections under the
+      // target's key coming and going, the named one included, are not
+      // counted: the digest leaves them out, and members take a request
+      // whose named connection has gone.
+      const now = this.d.members();
+      if (!eq(canonicalRosterBytes(withoutTarget(now, targetId, targetKey)), canonicalRosterBytes(withoutTarget(members, targetId, targetKey)))) {
+        return "roster-changed";
+      }
       const machine = this.newMachine();
       machine.start(req, me, members, targetKeyDigest);
       const v: Vote = { id: id.slice(), machine, reported: "IDLE", mine: true, key: myKey.slice() };
@@ -619,7 +639,8 @@ export class EvictCoordinator {
       if (req.target && (eq(req.target, me) || (req.targetKey && eq(req.targetKey, this.d.identity.publicKeyRaw)))) return;
       const from = this.d.members().find((m) => eq(m.peerId, sender));
       const proposerKey = from?.pubkey;
-      if (proposerKey) this.say(() => this.d.prompt({ requestId: req.id, proposerKey, target: req.target, targetKey: req.targetKey }));
+      const targetAbsent = req.target !== null && v.machine.current()?.targetListed === false;
+      if (proposerKey) this.say(() => this.d.prompt({ requestId: req.id, proposerKey, target: req.target, targetKey: req.targetKey, targetAbsent }));
       return;
     }
     if (frameType !== FT.EVICT_VOTE && frameType !== FT.EVICT_CANCEL) return;
@@ -920,7 +941,7 @@ export class EvictCoordinator {
       this.dropLate();
       this.early.clear();
       this.endVoteFor(clear.requestId);
-      this.d.applyReRoot({ root: tail.root, way, keys, target: clear.target, targetKey });
+      this.d.applyReRoot({ root: tail.root, way, keys, target: clear.target, targetKey, targetAbsent: targetKey !== null && !placed.targetListed });
       handed = true;
     } finally {
       if (!handed) {
