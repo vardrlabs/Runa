@@ -178,15 +178,16 @@ section, so this file is not documentation of the release, it is part of it.
   also keeps the last version and says the document is too large to preview.
   A worker that doesn't load in time, on a slow network or a busy phone, is
   tried again after 2, 8 and 30 seconds, and then the preview offers a button
-  to try again, rather than waiting for someone to edit. The PDF is printed
-  from the preview, so the export now checks that the render on screen was
-  drawn from the text in the editor. While it wasn't, because the preview has
-  stopped drawing or hasn't caught up with the latest edits yet, the export
-  says which and prints nothing, because the PDF would quietly leave those
-  edits out; Markdown export still writes what is in the editor. In two
-  Chromium tabs on my machine the longest stall on the other member's tab went
-  from 7.3 seconds to under 100 ms for 50 KB. The pipeline has drawn on the
-  page's thread since 0.2.0.
+  to try again, rather than waiting for someone to edit. The PDF export no
+  longer prints what the preview shows, which can be behind the editor: at the
+  click it draws the text in the editor through the same worker, with the same
+  time limit, size limit and sanitiser, and prints that render. When the text
+  can't be drawn, because it is too complex or too large or the worker failed,
+  the export says so and prints nothing, because a PDF of an older version
+  would quietly leave out every later edit; Markdown export still writes what
+  is in the editor. In two Chromium tabs on my machine the longest stall on
+  the other member's tab went from 7.3 seconds to under 100 ms for 50 KB. The
+  pipeline has drawn on the page's thread since 0.2.0.
 - **A link in the document could act on the room's tab.** The preview stopped
   only links to other sites. A link to a fragment, such as
   `[Open the appendix](#k=...)`, was a navigation within the page, and the page

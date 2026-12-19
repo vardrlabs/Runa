@@ -252,3 +252,75 @@ describe("the preview renderer", () => {
     expect(workers[0].sent.at(-1)?.source).toBe("b");
   });
 });
+
+describe("a render for the PDF export", () => {
+  it("renders the text it was given in the same worker, and answers only the export", async () => {
+    const { r, workers, outcomes } = setup();
+    const result = r.snapshot("# exported");
+    workers[0].ready();
+    expect(workers[0].sent.map((m) => m.source)).toEqual(["# exported"]);
+    workers[0].answer("<h1>exported</h1>");
+    await expect(result).resolves.toEqual({ kind: "rendered", html: "<h1>exported</h1>", source: "# exported" });
+    // The preview did not see it: what it shows is still its own last render.
+    expect(outcomes).toEqual([]);
+  });
+
+  it("goes ahead of preview text waiting, and after the render already in flight", async () => {
+    const { r, workers, outcomes } = setup();
+    r.render("one");
+    workers[0].ready();
+    r.render("two");
+    const result = r.snapshot("now");
+    // The preview's answer for "one" is not the export's.
+    workers[0].answer("<p>one</p>");
+    expect(workers[0].sent.map((m) => m.source)).toEqual(["one", "now"]);
+    workers[0].answer("<p>now</p>");
+    await expect(result).resolves.toEqual({ kind: "rendered", html: "<p>now</p>", source: "now" });
+    expect(workers[0].sent.map((m) => m.source)).toEqual(["one", "now", "two"]);
+    workers[0].answer("<p>two</p>");
+    expect(outcomes.map((o) => (o.kind === "rendered" ? o.source : o.kind))).toEqual(["one", "two"]);
+  });
+
+  it("is held to the same budget, and its stall is the export's alone", async () => {
+    const { r, workers, outcomes } = setup(1500);
+    r.render("fine");
+    workers[0].ready();
+    workers[0].answer("<p>fine</p>");
+    const result = r.snapshot("*_".repeat(25_000));
+    vi.advanceTimersByTime(1500);
+    await expect(result).resolves.toEqual({ kind: "too-complex" });
+    expect(workers[0].terminated).toBe(true);
+    // The preview still shows "fine" and was not told it stalled.
+    expect(outcomes).toEqual([{ kind: "rendered", html: "<p>fine</p>", source: "fine" }]);
+  });
+
+  it("passes on the worker's refusal of HTML that is too large", async () => {
+    const { r, workers } = setup();
+    const result = r.snapshot("[a] ".repeat(1000));
+    workers[0].ready();
+    workers[0].onmessage?.({ data: { type: "too-large", id: workers[0].sent[0].id } });
+    await expect(result).resolves.toEqual({ kind: "too-large" });
+  });
+
+  it("is not dropped when the preview empties, and is not retried as preview text", async () => {
+    const { r, workers, outcomes } = setup();
+    const result = r.snapshot("kept");
+    r.render("");
+    expect(outcomes).toEqual([{ kind: "rendered", html: "", source: "" }]);
+    vi.advanceTimersByTime(10_000);
+    await expect(result).resolves.toEqual({ kind: "not-started", retrying: false });
+    vi.advanceTimersByTime(60_000);
+    expect(workers.flatMap((w) => w.sent.map((m) => m.source))).toEqual(["kept"]);
+    expect(outcomes).toHaveLength(1);
+  });
+
+  it("answers at once for an empty document, and fails once disposed", async () => {
+    const { r, workers } = setup();
+    await expect(r.snapshot("")).resolves.toEqual({ kind: "rendered", html: "", source: "" });
+    const result = r.snapshot("x");
+    r.dispose();
+    await expect(result).resolves.toEqual({ kind: "failed" });
+    await expect(r.snapshot("y")).resolves.toEqual({ kind: "failed" });
+    expect(workers).toHaveLength(1);
+  });
+});

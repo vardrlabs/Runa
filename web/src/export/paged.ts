@@ -1,3 +1,5 @@
+import type { PreviewOutcome } from "../render/preview";
+
 const CONFIRM_COPY =
   "This writes an unencrypted file to your computer. RÚNA cannot shred that copy.";
 
@@ -63,58 +65,41 @@ async function loadPaged(): Promise<PagedModule> {
   return pagedLoader;
 }
 
-/// Said instead of printing while the preview shows an older version
-/// because it stopped drawing.
-export const STALE_PDF_COPY =
-  "The preview couldn't draw the latest version of this document, so a PDF would show an older one. Markdown export writes what is in the editor now.";
+/// Said instead of printing when the text in the editor could not be drawn.
+export const PDF_REFUSED_COPY =
+  "This version of the document couldn't be drawn, so there is no PDF of it. Markdown export writes what is in the editor now.";
 
-/// Said instead of printing while the preview is still drawing the latest
-/// edits.
-export const BEHIND_PDF_COPY =
-  "The preview hasn't caught up with the latest edits yet, so a PDF would leave them out. Try again once it has. Markdown export writes what is in the editor now.";
+/// Said instead of printing a document that draws to nothing.
+export const EMPTY_PDF_COPY = "This document is empty, so there is nothing to put in a PDF.";
 
-/// What a PDF would be printed from.
-export interface PdfPreview {
-  /// The render on screen, and the text it was drawn from.
-  shown: { source: string; html: string };
-  /// The text in the editor now.
-  current: string;
-  /// The preview stopped drawing: the document became too complex to draw in
-  /// time, too large to hold, or failed to draw (`render/preview.ts`).
-  stalled: boolean;
-}
-
-/// Why a PDF can't be printed now, or null when it can.
+/// Prints the text in the editor at the click (`source`), drawn by `draw`:
+/// the preview's own worker, budget, size cap and sanitiser
+/// (`PreviewRenderer.snapshot`), not what the preview happens to show.
 ///
-/// The PDF is printed from the preview's render, so it is exact only when
-/// that render was drawn from the text in the editor now. Otherwise it would
-/// leave out every edit since, with nothing in the PDF to say so. That
-/// happens briefly after every edit, while the preview waits a moment and
-/// then draws (up to about three seconds when a render is already running
-/// and each takes close to the 1.5 s budget), and for good once the preview
-/// has stalled, which any member can bring about at a moment they choose by
-/// appending a slow tail. So the export refuses until the two match, and
-/// says why.
-export function pdfRefusal(preview: PdfPreview): string | null {
-  if (preview.shown.source === preview.current) return null;
-  return preview.stalled ? STALE_PDF_COPY : BEHIND_PDF_COPY;
-}
-
-/// Prints the preview's render, when it was drawn from the text in the
-/// editor now (`pdfRefusal`).
-export async function exportPdf(density: ExportDensity, preview: PdfPreview): Promise<void> {
-  const refusal = pdfRefusal(preview);
-  if (refusal !== null) {
-    window.alert(refusal);
-    return;
-  }
+/// The PDF used to be printed from the preview, so it was exact only once the
+/// preview had caught up with the editor: never while someone kept typing,
+/// and never once the preview had stalled, which any member can bring about
+/// at a moment they choose by appending a slow tail. Every edit since would
+/// have been missing from the PDF with nothing to say so. Now the export
+/// draws the text itself, prints that render and nothing else, and when the
+/// text can't be drawn it prints nothing and says why.
+export async function exportPdf(
+  density: ExportDensity,
+  source: string,
+  draw: (source: string) => Promise<PreviewOutcome>,
+): Promise<void> {
   if (!confirmedThisSession && !window.confirm(CONFIRM_COPY)) return;
   confirmedThisSession = true;
 
-  // The render that was checked above, not whatever the page holds by now.
-  const sourceHtml = preview.shown.html;
+  const outcome = await draw(source);
+  if (outcome.kind !== "rendered" || outcome.source !== source) {
+    window.alert(PDF_REFUSED_COPY);
+    return;
+  }
+  const sourceHtml = outcome.html;
+  // Printing the page instead would print the preview, which may be behind.
   if (!sourceHtml) {
-    window.print();
+    window.alert(EMPTY_PDF_COPY);
     return;
   }
 

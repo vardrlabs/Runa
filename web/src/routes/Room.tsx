@@ -56,7 +56,7 @@ import { ShredModal } from "../ui/ShredModal";
 import type { ShredRequest } from "../shred/machine";
 import { shredRefusalText } from "../shred/refusals";
 import { MissingKey } from "./MissingKey";
-import { exportPdf, pdfRefusal, type ExportDensity, type PdfPreview } from "../export/paged";
+import { exportPdf, type ExportDensity } from "../export/paged";
 import { exportMarkdown } from "../export/markdown";
 import { TOOLBAR_ACTIONS, applyTool } from "../ui/toolbar";
 import { useLineSync } from "../ui/linesync";
@@ -117,9 +117,7 @@ function JoinableRoom(props: RoomProps) {
   const [phase, setPhase] = useState<Phase>({ kind: props.name ? "passphrase" : "connecting" });
   const sessionRef = useRef<Session | null>(null);
   const [markdown, setMarkdown] = useState("");
-  // The render on screen, and the text it was drawn from: the PDF export
-  // prints it only while that is the text in the editor (`pdfRefusal`).
-  const [onScreen, setOnScreen] = useState({ source: "", html: "" });
+  const [html, setHtml] = useState("");
   // Why the preview is showing an older render, if it is.
   const [previewStalled, setPreviewStalled] = useState<Exclude<PreviewOutcome, { kind: "rendered" }> | null>(null);
   const rendererRef = useRef<PreviewRenderer | null>(null);
@@ -549,7 +547,7 @@ function JoinableRoom(props: RoomProps) {
   useEffect(() => {
     const renderer = new PreviewRenderer(createPreviewWorker, (outcome) => {
       if (outcome.kind === "rendered") {
-        setOnScreen({ source: outcome.source, html: outcome.html });
+        setHtml(outcome.html);
         setPreviewStalled(null);
       } else {
         // The last good render stays on screen, with a note saying why.
@@ -572,13 +570,13 @@ function JoinableRoom(props: RoomProps) {
     return () => clearTimeout(id);
   }, [markdown]);
 
-  // What a PDF would print, checked at the click against the editor's text
-  // itself: `markdown` follows the editor a moment behind.
-  const pdfPreview = (): PdfPreview => ({
-    shown: onScreen,
-    current: editorRef.current?.getModel()?.getValue() ?? markdown,
-    stalled: previewStalled !== null,
-  });
+  // The PDF is drawn from the editor's text at the click, by the preview's
+  // own worker (`exportPdf`), never from what the preview shows. The text is
+  // read from the editor itself: `markdown` follows it a moment behind.
+  const printPdf = (density: ExportDensity) =>
+    exportPdf(density, editorRef.current?.getModel()?.getValue() ?? markdown, (source) =>
+      rendererRef.current ? rendererRef.current.snapshot(source) : Promise.resolve({ kind: "failed" }),
+    );
 
   const onEditorMount = useCallback(
     async (editor: MonacoEditor.IStandaloneCodeEditor) => {
@@ -937,7 +935,7 @@ function JoinableRoom(props: RoomProps) {
           {ladder.kind !== "burn" && (
             <>
               <button onClick={() => sessionRef.current?.extendExpiry(1800)}>Extend +30m</button>
-              <button onClick={() => void exportPdf("normal", pdfPreview())}>Export</button>
+              <button onClick={() => void printPdf("normal")}>Export</button>
               <button className="danger" onClick={startShred}>
                 Shred now
               </button>
@@ -1219,7 +1217,7 @@ function JoinableRoom(props: RoomProps) {
             className="preview-body"
             // Sanitised output only: the preview worker runs the whole of
             // pipeline.ts, rehype-sanitize included, before anything comes back.
-            dangerouslySetInnerHTML={{ __html: onScreen.html }}
+            dangerouslySetInnerHTML={{ __html: html }}
           />
         </div>
       </div>
@@ -1315,7 +1313,6 @@ function JoinableRoom(props: RoomProps) {
       )}
       {exportOpen && (
         <ExportDialog
-          pdfRefusal={pdfRefusal({ shown: onScreen, current: markdown, stalled: previewStalled !== null })}
           onClose={() => setExportOpen(false)}
           onMarkdown={() => {
             setExportOpen(false);
@@ -1325,7 +1322,7 @@ function JoinableRoom(props: RoomProps) {
           }}
           onPdf={(density) => {
             setExportOpen(false);
-            void exportPdf(density, pdfPreview());
+            void printPdf(density);
           }}
         />
       )}
@@ -1384,13 +1381,10 @@ function stallText(stall: Exclude<PreviewOutcome, { kind: "rendered" }>): string
 /// to hit. It also leaves room to say what the sizes are for, which a row of
 /// bare labels does not.
 function ExportDialog({
-  pdfRefusal: refusal,
   onClose,
   onMarkdown,
   onPdf,
 }: {
-  /// Why the PDF can't be printed now, or null when it can.
-  pdfRefusal: string | null;
   onClose(): void;
   onMarkdown(): void;
   onPdf(density: ExportDensity): void;
@@ -1417,12 +1411,12 @@ function ExportDialog({
         <div className="export-choice">
           <span className="micro-label">PDF</span>
           <div className="row">
-            <button disabled={refusal !== null} onClick={() => onPdf("compact")}>Compact</button>
-            <button disabled={refusal !== null} onClick={() => onPdf("normal")}>Normal</button>
-            <button disabled={refusal !== null} onClick={() => onPdf("roomy")}>Large</button>
+            <button onClick={() => onPdf("compact")}>Compact</button>
+            <button onClick={() => onPdf("normal")}>Normal</button>
+            <button onClick={() => onPdf("roomy")}>Large</button>
           </div>
           <p className="hint">
-            {refusal ?? "Compact fits roughly twice as much on a page as Large."}
+            Compact fits roughly twice as much on a page as Large.
           </p>
         </div>
         <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>

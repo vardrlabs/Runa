@@ -72,6 +72,10 @@ interface Job {
   timer: ReturnType<typeof setTimeout> | null;
   /// Overtaken by an empty document: its answer is no longer wanted.
   discard: boolean;
+  /// Set for a render the PDF export asked for (`snapshot`): its outcome goes
+  /// to the export alone, never to the preview. Every job has its own id, so
+  /// an answer for one can never be taken for another's.
+  forExport: ((outcome: PreviewOutcome) => void) | null;
 }
 
 export class PreviewRenderer {
@@ -80,6 +84,8 @@ export class PreviewRenderer {
   private startupTimer: ReturnType<typeof setTimeout> | null = null;
   private job: Job | null = null;
   private pending: string | null = null;
+  /// Renders the PDF export is waiting for. They go before preview text.
+  private exports: Array<{ source: string; resolve: (outcome: PreviewOutcome) => void }> = [];
   private nextId = 1;
   private disposed = false;
   /// Workers in a row that did not start; a worker that does resets it.
@@ -99,7 +105,7 @@ export class PreviewRenderer {
     this.cancelRetry();
     if (source === "") {
       this.pending = null;
-      if (this.job) this.job.discard = true;
+      if (this.job && !this.job.forExport) this.job.discard = true;
       this.onOutcome({ kind: "rendered", html: "", source: "" });
       return;
     }
@@ -107,21 +113,53 @@ export class PreviewRenderer {
     this.pump();
   }
 
+  /// Draws this text for the PDF export, in the same worker, under the same
+  /// budget and size cap, with the same sanitiser as the preview, and answers
+  /// only the export: the preview neither shows the result nor hears of a
+  /// stall. It goes ahead of preview text waiting, after the render in
+  /// flight. A worker that does not start is not tried again for it; the
+  /// export says so instead.
+  snapshot(source: string): Promise<PreviewOutcome> {
+    if (this.disposed) return Promise.resolve({ kind: "failed" });
+    if (source === "") return Promise.resolve({ kind: "rendered", html: "", source: "" });
+    return new Promise((resolve) => {
+      this.exports.push({ source, resolve });
+      this.pump();
+    });
+  }
+
   dispose(): void {
     this.disposed = true;
     this.pending = null;
     this.cancelRetry();
+    const job = this.job;
     this.stopWorker();
+    job?.forExport?.({ kind: "failed" });
+    for (const waiting of this.exports.splice(0)) waiting.resolve({ kind: "failed" });
   }
 
   private pump(): void {
-    if (this.disposed || this.job || this.pending === null) return;
-    const source = this.pending;
-    this.pending = null;
+    if (this.disposed || this.job) return;
+    const next = this.exports.shift();
+    let source: string;
+    if (next) {
+      source = next.source;
+    } else if (this.pending !== null) {
+      source = this.pending;
+      this.pending = null;
+    } else {
+      return;
+    }
     const worker = this.worker ?? this.startWorker();
-    this.job = { id: this.nextId++, source, timer: null, discard: false };
+    this.job = { id: this.nextId++, source, timer: null, discard: false, forExport: next?.resolve ?? null };
     worker.postMessage({ id: this.job.id, source });
     if (this.ready) this.armBudget();
+  }
+
+  /// Hands an outcome to whoever asked for this job.
+  private report(job: Job, outcome: PreviewOutcome): void {
+    if (job.forExport) job.forExport(outcome);
+    else if (!job.discard) this.onOutcome(outcome);
   }
 
   private startWorker(): WorkerLike {
@@ -174,7 +212,7 @@ export class PreviewRenderer {
   private complete(job: Job, outcome: PreviewOutcome): void {
     if (job.timer) clearTimeout(job.timer);
     this.job = null;
-    if (!job.discard) this.onOutcome(outcome);
+    this.report(job, outcome);
     this.pump();
   }
 
@@ -183,7 +221,7 @@ export class PreviewRenderer {
   private finish(outcome: PreviewOutcome): void {
     const job = this.job;
     this.stopWorker();
-    if (job && !job.discard) this.onOutcome(outcome);
+    if (job) this.report(job, outcome);
     this.pump();
   }
 
@@ -192,7 +230,8 @@ export class PreviewRenderer {
   /// or the tries are used up.
   private notStarted(): void {
     const job = this.job;
-    const source = job && !job.discard ? job.source : null;
+    // Only preview text is tried again; an export is told at once.
+    const source = job && !job.discard && !job.forExport ? job.source : null;
     this.stopWorker();
     const wait = this.budget.retryMs[this.startupFailures];
     this.startupFailures++;
@@ -203,7 +242,8 @@ export class PreviewRenderer {
         this.render(source);
       }, wait);
     }
-    if (source !== null) this.onOutcome({ kind: "not-started", retrying });
+    if (job?.forExport) job.forExport({ kind: "not-started", retrying: false });
+    else if (source !== null) this.onOutcome({ kind: "not-started", retrying });
     this.pump();
   }
 
