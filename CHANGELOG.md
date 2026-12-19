@@ -428,8 +428,11 @@ section, so this file is not documentation of the release, it is part of it.
   going out, the page keeps its ticket until it joins the room as it came back
   on the new server, a page told to wait tries again later instead of
   joining, and presenting a ticket gives up after eight seconds instead of
-  leaving the page on "connecting". This was in every release with restart
-  tickets, from 0.5.0.
+  leaving the page on "connecting". The new server also makes no new shared
+  rooms for its first minute, so someone watching for a shared room's name
+  can't create it before the members' pages bring the room back; creating a
+  shared room in that minute says to try again in a minute. This was in every
+  release with restart tickets, from 0.5.0.
 - **A room brought back after a restart now follows the newest ticket.** When
   the server restarts, each member is handed a ticket that brings their room
   back on the next process, and a room that is destroyed after that is

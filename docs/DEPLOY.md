@@ -350,6 +350,11 @@ curl -s https://runa.example.com/version
   connections are not reading, and the process then waits up to 3 s for the
   connections to close. `TimeoutStopSec` must cover `RUNA_SHUTDOWN_GRACE_SECS`
   plus that; the shipped 90 s against a 60 s countdown does.
+- **Shared rooms cannot be created for a minute after each start** while a
+  restart key is set: `POST /api/rooms/named` answers 503 `RESTARTING`, and
+  the page says to try again in a minute. That minute is for members bringing
+  their shared rooms back, so nobody watching for a name can take it first.
+  Unlisted rooms and restores are not held.
 - **The first deploy that brings the handover restarts the old binary**, which
   has never heard of tickets, so that one restart still ends open rooms. Every
   restart after it carries them over.

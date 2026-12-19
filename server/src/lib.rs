@@ -38,6 +38,11 @@ pub struct AppState {
     /// a page that joined the stopping process after its ticket arrived
     /// would throw the ticket away (audit H1).
     pub handing_over: Arc<std::sync::atomic::AtomicBool>,
+    /// Until when this process refuses to create named rooms, so members
+    /// restoring theirs from restart tickets get there before anyone who
+    /// polls for the name (`NAME_HOLD_AFTER_BOOT`). None without a restart
+    /// key, where nothing is restored.
+    pub names_held_until: Option<std::time::Instant>,
     pub auth_per_ip: Arc<RateLimiter<String>>,
     pub rooms_created: Arc<RateLimiter<String>>,
     pub named_created: Arc<RateLimiter<String>>,
@@ -62,6 +67,7 @@ impl AppState {
             live_conns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             restart_deadline: Arc::new(std::sync::Mutex::new(None)),
             handing_over: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            names_held_until: cfg.restart_key.as_ref().map(|_| std::time::Instant::now() + NAME_HOLD_AFTER_BOOT),
             auth_per_ip: Arc::new(RateLimiter::new(cfg.auth_attempts_per_ip_per_min, Duration::from_secs(60), 100_000)),
             rooms_created: Arc::new(RateLimiter::new(cfg.rooms_created_per_ip_per_hour, Duration::from_secs(3600), 100_000)),
             named_created: Arc::new(RateLimiter::new(cfg.named_rooms_created_per_ip_per_hour, Duration::from_secs(3600), 100_000)),
@@ -75,6 +81,16 @@ impl AppState {
 /// write its ticket. Every member is waited for at the same time, so this is
 /// also the longest the handover waits in all.
 pub const TICKET_SEND_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a process with a restart key refuses to create named rooms after
+/// it starts. A page backs off while the server is down (up to 15 s between
+/// tries, plus jitter), so after a restart its members can take seconds to
+/// present their tickets, and someone polling for a shared room's name could
+/// create it first: the members' restores then fail with the name taken, and
+/// their room is gone (measured 4 of 4 against a 20 ms poller). A page shows
+/// the 503 RESTARTING a create gets meanwhile as "try again in a minute".
+/// Restores, and unlisted rooms, whose ids the server chooses, are not held.
+pub const NAME_HOLD_AFTER_BOOT: Duration = Duration::from_secs(60);
 
 /// How often per-client limiter state that no longer limits anything is
 /// dropped. Short beside every window it serves (a minute to an hour), so a
@@ -120,6 +136,12 @@ impl AppState {
     pub fn restart_in_secs(&self) -> Option<u64> {
         let deadline = (*self.restart_deadline.lock().unwrap())?;
         Some(deadline.saturating_duration_since(std::time::Instant::now()).as_secs())
+    }
+
+    /// Whether this process is still in its first minute with a restart key,
+    /// in which it creates no named room (`NAME_HOLD_AFTER_BOOT`).
+    pub fn names_held(&self) -> bool {
+        self.names_held_until.is_some_and(|until| std::time::Instant::now() < until)
     }
 
     /// Whether the restart tickets are going out or gone, after which no

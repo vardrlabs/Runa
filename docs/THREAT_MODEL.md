@@ -634,6 +634,17 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   stop's tickets rank as the newer ones and win, and a ticket stamped up to
   60 seconds in the future is still accepted, to allow for small clock
   differences.
+- **A shared room's name is held for its members for a minute.** Someone who
+  knows a shared room's name could create it on the new process before the
+  members' pages, which back off while the server is down, presented their
+  tickets; the restores then failed with the name taken and the room was
+  gone for them (4 of 4 against a 20 ms poller in the second restart audit).
+  A process with a restart key makes no named rooms for its first minute, so
+  members whose pages are open and online get there first. A member whose
+  room nobody brings back in that minute can still lose the name to someone
+  watching for it. Nothing reaches the squatter: the page joins its room by
+  id, and what someone types into the squatter's room is checked by the
+  server and never reaches the squatter.
 - **It cannot be minted without the key.** `RUNA_RESTART_KEY` is operator
   configuration, kept out of the world-readable env file. Someone who has it
   can recreate rooms of their choosing under chosen ids and names, but every

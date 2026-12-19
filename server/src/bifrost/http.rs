@@ -335,7 +335,10 @@ pub async fn create_named(
 ) -> Response {
     // A room created during a restart countdown would be gone within the
     // minute. Say that, rather than hand out a room with seconds to live.
-    if state.is_restarting() {
+    // The same answer for a process that has just started with a restart
+    // key: its members are still bringing their named rooms back, and must
+    // not find their names taken by someone who polled for them.
+    if state.is_restarting() || state.names_held() {
         return code_response(StatusCode::SERVICE_UNAVAILABLE, "RESTARTING");
     }
     let ip = rate_limit_key(state.cfg.trusted_proxy, &headers, addr);

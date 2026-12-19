@@ -545,6 +545,13 @@ members had shredded.
   restart, or no key); 409 means its name was taken in between; 429 and 503
   are retried for up to nine minutes. The ticket's contents must pass exactly
   the validation a new room's would, under the new process's configuration.
+- A process with a restart key refuses to create named rooms for the first
+  60 s after it starts, with 503 `{"code":"RESTARTING"}`, the answer a create
+  gets during a restart countdown. Members' pages back off while the server
+  is down, so they can take seconds to present their tickets, and someone
+  polling `POST /api/rooms/named` could otherwise take a shared room's name
+  first and make every member's restore fail with 409. Restores are not held,
+  and neither are unlisted rooms, whose ids the server chooses.
 - JOIN_ACK carries `log_id`, random per room instance. A restored room keeps
   its id and has a new, empty log, so a member that sees `log_id` change
   replaces everything it had queued with its whole document and resyncs from

@@ -28,10 +28,22 @@ fn config(key: Option<[u8; 32]>) -> runa_server::config::Config {
     }
 }
 
+/// A server that has been up for a while: past the first minute in which a
+/// process with a restart key holds names back for restores.
 async fn spawn(cfg: runa_server::config::Config) -> (String, runa_server::AppState) {
+    let mut state = runa_server::AppState::new(cfg);
+    state.names_held_until = None;
+    serve_state(state).await
+}
+
+/// A process that has just started.
+async fn spawn_fresh(cfg: runa_server::config::Config) -> (String, runa_server::AppState) {
+    serve_state(runa_server::AppState::new(cfg)).await
+}
+
+async fn serve_state(state: runa_server::AppState) -> (String, runa_server::AppState) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let state = runa_server::AppState::new(cfg);
     let app = build_router(state.clone());
     tokio::spawn(async move {
         axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
@@ -950,4 +962,54 @@ async fn a_member_behind_a_backlog_gets_its_ticket_ahead_of_it() {
     assert_eq!(got, Ok(true), "the slow member had no ticket {:?} after the handover began, {updates} updates in", started.elapsed());
     assert_eq!(handing.await.unwrap(), 1, "the room counts as handed over once its member's ticket is written");
     let _ = next_of(&mut insider, 0x16).await;
+}
+
+// ── Squatting a name at a restart ───────────────────────────────────────────
+
+async fn create_named_status(server: &str, name: &str) -> (u16, Value) {
+    let resp = reqwest::Client::new()
+        .post(format!("{server}/api/rooms/named"))
+        .json(&json!({
+            "name": name,
+            "suffix": false,
+            "verifier": B64.encode(random::<32>()),
+            "kdf": { "m_kib": 65536, "t": 3, "p": 1, "salt": B64.encode(random::<16>()) },
+            "ttl": { "kind": "idle-peers", "secs": 3600 },
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    (status, resp.json().await.unwrap_or(Value::Null))
+}
+
+/// Someone who knows a shared room's name could create it on the new process
+/// the moment it came up, before the members' pages had presented their
+/// tickets (they back off while the server is down), and the members found
+/// their room gone (measured 4 of 4 against a 20 ms poller). With a restart
+/// key the new process refuses to create named rooms for its first minute,
+/// with the answer the page already shows as "try again in a minute", while
+/// it restores them from tickets as usual.
+#[tokio::test]
+async fn a_new_process_holds_names_back_for_restores_in_its_first_minute() {
+    let (old_server, old) = spawn(config(Some(KEY))).await;
+    let k = create_named(&old_server, "meow-squat-1").await;
+    let (mut a, _) = joined(&old_server, &k, 1, json!({})).await;
+    old.hand_over().await;
+    let ticket = body_json(&next_of(&mut a, 0x16).await)["ticket"].as_str().unwrap().to_string();
+
+    let (fresh, _) = spawn_fresh(config(Some(KEY))).await;
+    assert_eq!(
+        create_named_status(&fresh, "meow-squat-1").await,
+        (503, json!({ "code": "RESTARTING" })),
+        "a squatter took the name before the members were back"
+    );
+    assert_eq!(restore(&fresh, &ticket).await.0, 201, "restores go ahead meanwhile");
+    assert_eq!(create_named_status(&fresh, "meow-squat-2").await.0, 503);
+    // Unlisted ids are the server's to choose, so nothing is held back there.
+    assert_eq!(create_room(&fresh, json!({ "kind": "idle-peers", "secs": 3600 })).await.room.len(), 32);
+
+    // Without a restart key there is nothing to restore, and nothing is held.
+    let (keyless, _) = spawn_fresh(config(None)).await;
+    assert_eq!(create_named_status(&keyless, "meow-squat-3").await.0, 201);
 }
