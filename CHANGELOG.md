@@ -159,6 +159,24 @@ section, so this file is not documentation of the release, it is part of it.
   down or a key hadn't arrived. Tabs on 0.5.4 and earlier read the padded
   frames as usual. The threat model and the button's tooltip now say exactly
   this.
+- **A link in the document could act on the room's tab.** The preview stopped
+  only links to other sites. A link to a fragment, such as
+  `[Open the appendix](#k=...)`, was a navigation within the page, and the page
+  read a key out of the address again: the writer's key replaced the one the
+  tab held, and the key an everyday room keeps for a refresh was dropped, so the
+  next refresh said the link was missing its key. A link to a path on this
+  server, such as another room's link, took the tab out of the room without
+  asking. Any member could write either, and it took one click by someone else.
+  Nothing was read or sent anywhere, and the open session carried on with the
+  right key. Now every link in the preview goes through one place: a fragment
+  link scrolls the preview and never touches the address, a path on this server
+  opens in a new tab after a question that names it, and another site opens in
+  a new tab after the question the page has always asked. A Cmd- or Ctrl-click
+  on a link in the editor used to skip that question, and it goes through the
+  same place now. As a second line, once a tab holds a room's key, a key that
+  turns up in its address later is cleared and ignored, and the key an everyday
+  room saved is put back. The fragment case affected 0.5.0 through 0.5.4; the
+  path case every release since 0.2.0.
 - **The limits on how fast one connection may send never limited.** Each
   connection is meant to be held to 100 frames and 1 MiB a second, with a burst
   of twice that, and closed with 4002 when it goes past. From 0.2.0 through

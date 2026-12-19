@@ -5,8 +5,49 @@ import * as monacoModule from "monaco-editor";
 import type { editor as MonacoEditor } from "monaco-editor";
 import { clipboardReadAsksEveryTime, openBrowserMenuOnRightClick } from "../ui/contextmenu";
 import { silenceReadOnlyMessage } from "../ui/readonlymessage";
+import { createLinkFollower, type LinkHost } from "../ui/follow-link";
 
 loader.config({ monaco: monacoModule });
+
+/// Every link a member wrote, in the preview or Cmd/Ctrl-clicked in the
+/// editor, goes through the same rules (`ui/follow-link.ts`), and the room
+/// tab never navigates because of one. One follower per page, so the question
+/// about other sites is asked once per page, wherever the link was clicked.
+const followLink = createLinkFollower();
+
+function linkHost(previewEl: HTMLElement | null): LinkHost {
+  return {
+    here: window.location.href,
+    confirm: (message) => window.confirm(message),
+    openNewTab: (url) => {
+      window.open(url, "_blank", "noopener,noreferrer");
+    },
+    scrollToFragment: (id) => {
+      if (!previewEl) return;
+      for (const el of previewEl.querySelectorAll("[id]")) {
+        if (el.id === id) {
+          el.scrollIntoView();
+          return;
+        }
+      }
+    },
+  };
+}
+
+// Monaco opens a Cmd/Ctrl-clicked link itself, straight into a new window,
+// without the question the preview asks. Handled here it gets the same rules;
+// returning true stops Monaco's own opener, which would set
+// `location.href` for any scheme it does not open in a window. Registered
+// once, when the first editor exists, so Monaco's services are not started
+// before the editor is.
+let editorLinksRouted = false;
+function routeEditorLinks(): void {
+  if (editorLinksRouted) return;
+  editorLinksRouted = true;
+  monacoModule.editor.registerLinkOpener({
+    open: (resource) => !followLink(resource.toString(), linkHost(null)),
+  });
+}
 
 self.MonacoEnvironment = {
   getWorker() {
@@ -20,7 +61,7 @@ import {
   passphraseMaterial,
 } from "../keys-session";
 import { Api } from "../api";
-import { renderMarkdown, isExternalHref } from "../render/pipeline";
+import { renderMarkdown } from "../render/pipeline";
 import { type TemperState } from "../ui/temper";
 import { QuorumDial, useAccent } from "../ui/dial";
 import { ShredModal } from "../ui/ShredModal";
@@ -72,7 +113,6 @@ type Stranded = "removed" | "left-out";
 
 let extNoticeShown = false;
 let highestNoticeShown = false;
-let externalConfirmed = false;
 
 export function Room(props: RoomProps) {
   if (props.roomIdHex && props.fragment === undefined) {
@@ -533,6 +573,7 @@ function JoinableRoom(props: RoomProps) {
       // message breaks the page's Trusted Types policy, and the banner or the
       // burn countdown already says why typing does nothing.
       silenceReadOnlyMessage(editor);
+      routeEditorLinks();
       const model = editor.getModel();
       if (!model || !sessionRef.current) return;
       editorRef.current = editor;
@@ -1130,16 +1171,13 @@ function JoinableRoom(props: RoomProps) {
           className="pane-preview"
           ref={previewPaneRef}
           onClickCapture={(e) => {
-            const anchor = (e.target as HTMLElement).closest("a");
-            if (!anchor) return;
-            const href = anchor.getAttribute("href") ?? "";
-            if (!isExternalHref(href)) return;
-            if (externalConfirmed) return;
-            e.preventDefault();
-            if (window.confirm("This leaves RÚNA and tells that site you were here.")) {
-              externalConfirmed = true;
-              window.open(href, "_blank", "noopener,noreferrer");
-            }
+            // Every link, not only those to other sites: a fragment or a path
+            // on this server would otherwise move this tab (see follow-link).
+            const anchor = e.target instanceof Element ? e.target.closest("a") : null;
+            if (!anchor || !e.currentTarget.contains(anchor)) return;
+            const href = anchor.getAttribute("href");
+            if (href === null) return;
+            if (!followLink(href, linkHost(e.currentTarget))) e.preventDefault();
           }}
         >
           <div

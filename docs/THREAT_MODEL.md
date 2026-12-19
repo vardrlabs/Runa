@@ -457,6 +457,19 @@ the key out of the address bar (`web/src/keyhandoff.ts`):
   in or synced with history, and goes with the tab; a browser's session
   restore may keep it on disk until then. A *highest-security* room keeps it
   in memory only, and a refresh forgets it.
+- A link written into the document cannot move the room's tab. Every link
+  in the preview goes through one handler (`web/src/ui/follow-link.ts`): a
+  fragment link scrolls the preview and never reaches the address, a path on
+  this server opens in a new tab without an opener after a question that
+  names the path, and another site opens in a new tab without an opener or a
+  referrer after the question the page asks once. A Cmd- or Ctrl-click on a
+  link in the editor goes through the same handler. Behind that, a key in the
+  address is taken when the page opens, or later only by a tab that holds no
+  key for that room; a tab that holds one clears any later key from the
+  address, ignores it, and puts an everyday room's saved key back on the new
+  history entry. Up to 0.5.4 a fragment link in the document could replace
+  the tab's key this way, and a path link could take the tab into another
+  room.
 
 A shared room has no key in its address, but its address *is* its name, and
 the name in someone's history says which room they were in. Opened from
