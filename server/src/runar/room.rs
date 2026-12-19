@@ -488,7 +488,7 @@ pub struct Room {
     /// guard before locking anything else.
     pub log: std::sync::RwLock<RoomLog>,
     /// See `log` for the lock order. Taken under this guard, and never the
-    /// other way round: `last_peer_left`, `shred_opened`, `purge_acks`,
+    /// other way round: `last_peer_left`, `shred`, `purge_acks`,
     /// `last_edit` (through `extend_ttl`).
     pub peers: Mutex<Vec<ConnectedPeer>>,
     pub next_seq: AtomicU64,
@@ -504,9 +504,8 @@ pub struct Room {
     pub log_id: [u8; 8],
     auth_guard: AuthGuard,
     purge_acks: Mutex<std::collections::HashMap<String, PurgeAckSet>>,
-    /// What the server noted when the latest SHRED_REQUEST was relayed. See
-    /// `ShredOpened`.
-    shred_opened: Mutex<Option<ShredOpened>>,
+    /// What the purge cohort is decided from (amendment A). See `Shred`.
+    shred: Mutex<Shred>,
     /// How many EVICT_COMMIT vote signatures have been verified for this
     /// room. Only counted, so a test can show that a commit the cheap checks
     /// refuse costs no signature work at all.
@@ -525,6 +524,18 @@ pub struct Room {
 struct ShredOpened {
     at: Instant,
     reached: std::collections::HashSet<[u8; 16]>,
+}
+
+/// The latest request's record, and when a connection last left the room
+/// other than by a removal (`drop_listed`). A request that passes within
+/// `SHRED_DEPARTURE_GRACE` of a departure is recorded as reaching nobody,
+/// which voids it: the member who left was not reached, will come back as a
+/// newcomer, and would otherwise not be waited for. Under one lock, taken
+/// under the `peers` guard.
+#[derive(Default)]
+struct Shred {
+    opened: Option<ShredOpened>,
+    last_departure: Option<Instant>,
 }
 
 /// Acks for one request id, with the instant they were first seen so the
@@ -566,6 +577,12 @@ const PURGE_ACK_TTL: Duration = Duration::from_secs(30);
 /// that whole hour, with other people's work in it, once they had joined
 /// after it.
 const SHRED_REQUEST_WINDOW: Duration = Duration::from_secs(180);
+
+/// How long before a SHRED_REQUEST a departure voids it. A member who drops
+/// (a network blip, or a queue the requester filled with its own traffic)
+/// is back within the client's longest reconnect delay, 15 seconds, and is
+/// recorded by any request sent after that.
+const SHRED_DEPARTURE_GRACE: Duration = Duration::from_secs(30);
 
 /// A room may never be extended past this, no matter how many peers ask.
 /// Without it a single peer could pin a room, and its log, in memory
@@ -727,7 +744,7 @@ impl Room {
             },
             auth_guard: AuthGuard::new(auth_max_per_min),
             purge_acks: Mutex::new(std::collections::HashMap::new()),
-            shred_opened: Mutex::new(None),
+            shred: Mutex::new(Shred::default()),
             vote_checks: AtomicU64::new(0),
         }
     }
@@ -947,17 +964,35 @@ impl Room {
 
     /// Take `ids` out of the list while the caller holds the `peers` guard.
     /// Dropping the room's `PeerTx` leaves anything already queued in place,
-    /// so a final error still reaches the connection's writer.
+    /// so a final error still reaches the connection's writer. Any of them
+    /// may come back, so this is a departure for the purge cohort (`Shred`).
     fn drop_listed(&self, peers: &mut Vec<ConnectedPeer>, ids: &[[u8; 16]]) -> bool {
+        self.take_out(peers, ids, true)
+    }
+
+    /// `drop_listed` for connections a commit removes on purpose (amendment
+    /// K): they cannot come back under the old link, so their going is not a
+    /// departure.
+    fn drop_removed(&self, peers: &mut Vec<ConnectedPeer>, ids: &[[u8; 16]]) -> bool {
+        self.take_out(peers, ids, false)
+    }
+
+    /// Lock order: `peers`, then `last_peer_left`, then `shred`, one at a
+    /// time.
+    fn take_out(&self, peers: &mut Vec<ConnectedPeer>, ids: &[[u8; 16]], departure: bool) -> bool {
         if ids.is_empty() {
             return false;
         }
         let before = peers.len();
         peers.retain(|p| !ids.contains(&p.peer_id));
-        if peers.len() != before && peers.is_empty() {
+        let changed = peers.len() != before;
+        if changed && peers.is_empty() {
             *self.last_peer_left.lock().unwrap() = Instant::now();
         }
-        peers.len() != before
+        if changed && departure {
+            self.shred.lock().unwrap().last_departure = Some(Instant::now());
+        }
+        changed
     }
 
     pub fn sender_for(&self, peer_id: &[u8; 16]) -> Option<PeerTx> {
@@ -1134,7 +1169,7 @@ impl Room {
             generation,
         };
         let outbound = envelop(frame, sender);
-        let mut dead = Vec::new();
+        let mut backlogged = Vec::new();
         let mut removed = Vec::new();
         for p in peers.iter() {
             if r.target.is_some_and(|t| t.covers(&p.peer_id, p.pubkey.as_deref())) {
@@ -1147,7 +1182,6 @@ impl Room {
                 // the writer then sends it and closes with 4014. If the
                 // target's queue was full, the connection ends without it.
                 let _ = p.tx.send_final_error(evicted_error.clone(), WireCode::Evicted);
-                dead.push(p.peer_id);
                 removed.push(p.peer_id);
                 continue;
             }
@@ -1155,22 +1189,22 @@ impl Room {
             // closed with 4005, leaves the list now, and gets no commit.
             if p.kx.is_none() {
                 let _ = p.tx.send_final_error(kx_less_error.clone(), WireCode::ProtocolError);
-                dead.push(p.peer_id);
                 removed.push(p.peer_id);
                 continue;
             }
             if p.tx.try_send(outbound.clone()).is_err() {
-                dead.push(p.peer_id);
+                backlogged.push(p.peer_id);
             }
         }
-        self.drop_listed(&mut peers, &dead);
         // The connections the room has just removed, by everyone else's
         // agreement, leave a shred vote's record (amendment A) rather than
-        // void it, so the rest of its cohort can still finish it. One dropped
-        // for a full queue is not removed: it will come back, and it voids
-        // the record as any departure does. Lock order: `epochs`, `peers`,
-        // then `shred_opened`.
-        if let Some(o) = self.shred_opened.lock().unwrap().as_mut() {
+        // void it, so the rest of its cohort can still finish it, and their
+        // going voids no later request. One dropped for a full queue is not
+        // removed: it will come back, and it counts as any departure does.
+        // Lock order: `epochs`, `peers`, then `shred`.
+        self.drop_removed(&mut peers, &removed);
+        self.drop_listed(&mut peers, &backlogged);
+        if let Some(o) = self.shred.lock().unwrap().opened.as_mut() {
             o.reached.retain(|id| !removed.contains(id));
         }
         Ok(epochs.state.epoch())
@@ -1238,10 +1272,18 @@ impl Room {
     }
 
     /// Record every connection live in `peers`, which the caller holds under
-    /// the `peers` guard. Lock order: `peers`, then `shred_opened`.
+    /// the `peers` guard, or nobody if a connection left within
+    /// `SHRED_DEPARTURE_GRACE` before `now` (see `Shred`). Lock order:
+    /// `peers`, then `shred`.
     fn open_shred(&self, peers: &[ConnectedPeer], now: Instant) {
-        let reached = peers.iter().filter(|p| p.tx.close.get().is_none()).map(|p| p.peer_id).collect();
-        *self.shred_opened.lock().unwrap() = Some(ShredOpened { at: now, reached });
+        let mut shred = self.shred.lock().unwrap();
+        let departed = shred.last_departure.is_some_and(|at| now.saturating_duration_since(at) < SHRED_DEPARTURE_GRACE);
+        let reached = if departed {
+            std::collections::HashSet::new()
+        } else {
+            peers.iter().filter(|p| p.tx.close.get().is_none()).map(|p| p.peer_id).collect()
+        };
+        shred.opened = Some(ShredOpened { at: now, reached });
     }
 
     /// The relay itself. `then` runs under the same `peers` guard once the
@@ -1370,7 +1412,7 @@ impl Room {
         //
         // The `peers` guard is held to the end, so an ack is counted only
         // from a member that is not being closed at the moment it counts.
-        // Lock order: `peers`, then `shred_opened`, then `purge_acks`.
+        // Lock order: `peers`, then `shred`, then `purge_acks`.
         let listed = self.peers.lock().unwrap();
         if live(&listed, &peer_id).is_none() {
             return PurgeAckStatus::Pending;
@@ -1393,11 +1435,13 @@ impl Room {
         // back. The record is taken by the server when the request passes
         // through, not claimed by anyone, and counts only for
         // `SHRED_REQUEST_WINDOW`. A closing peer, or a step's 4005, also voids
-        // it, which only ever asks for more acks.
+        // it, which only ever asks for more acks. So does a departure just
+        // before the request (`open_shred` records nobody then): the member
+        // who left was never reached and would come back as a newcomer.
         let connected: std::collections::HashSet<[u8; 16]> =
             listed.iter().filter(|p| p.tx.close.get().is_none()).map(|p| p.peer_id).collect();
-        let opened = self.shred_opened.lock().unwrap();
-        let live = match opened.as_ref() {
+        let shred = self.shred.lock().unwrap();
+        let live = match shred.opened.as_ref() {
             Some(o)
                 if now.saturating_duration_since(o.at) < SHRED_REQUEST_WINDOW
                     && !o.reached.is_empty()
@@ -1407,7 +1451,7 @@ impl Room {
             }
             _ => connected,
         };
-        drop(opened);
+        drop(shred);
 
         let mut acks = self.purge_acks.lock().unwrap();
         acks.retain(|_, set| now.saturating_duration_since(set.opened) < PURGE_ACK_TTL);
@@ -2349,11 +2393,12 @@ mod purge_ack_tests {
         assert_eq!(r.note_purge_ack("consensus", b), PurgeAckStatus::AllAcked("consensus".into()));
     }
 
-    /// The record is taken from the connections the request reached. One
-    /// dropped by the fan-out never saw it, and recorded it would void the
-    /// record the moment it was made.
+    /// A peer the request's own fan-out drops for a full queue never saw it
+    /// and will come back as a newcomer. Leaving it out let a member push a
+    /// slow peer out with its own traffic and then purge alone, so the drop
+    /// voids the record.
     #[test]
-    fn a_peer_the_request_could_not_reach_is_not_recorded() {
+    fn a_peer_the_request_drops_voids_it() {
         let r = room();
         let m = connect_as(&r, 1);
         let a = connect_as(&r, 2);
@@ -2362,9 +2407,53 @@ mod purge_ack_tests {
         r.add_peer(Some(vec![3; 32]), None, PeerTx::new(tx, 1)).unwrap();
         assert!(r.relay_shred_request(&Bytes::from(vec![0x5A; 96]), m));
         assert_eq!(r.peer_count(), 2, "the backlogged peer was dropped by the fan-out");
-        let _late = connect_as(&r, 4);
+        let back = connect_as(&r, 3);
         assert_eq!(r.note_purge_ack("consensus", m), PurgeAckStatus::Pending);
-        assert_eq!(r.note_purge_ack("consensus", a), PurgeAckStatus::AllAcked("consensus".into()));
+        assert_eq!(r.note_purge_ack("consensus", a), PurgeAckStatus::Pending);
+        assert_eq!(r.note_purge_ack("consensus", back), PurgeAckStatus::AllAcked("consensus".into()));
+    }
+
+    /// Audit V2 review r2: a member who left just before the request (a
+    /// blip, or a drop the requester caused) was not recorded, came back as a
+    /// newcomer, and was not waited for. A departure in the 30 seconds before
+    /// a request voids it.
+    #[test]
+    fn a_departure_just_before_the_request_voids_it() {
+        let r = room();
+        let m = connect_as(&r, 1);
+        let a = connect_as(&r, 2);
+        r.remove_peer(&a);
+        let t = Instant::now() + Duration::from_secs(10);
+        r.note_shred_request_at(t);
+        let a_again = connect_as(&r, 2);
+        assert_eq!(
+            r.note_purge_ack_at("consensus", m, t + Duration::from_secs(1)),
+            PurgeAckStatus::Pending,
+            "the requester was alone only because the other member had just dropped"
+        );
+        assert_eq!(
+            r.note_purge_ack_at("consensus", a_again, t + Duration::from_secs(2)),
+            PurgeAckStatus::AllAcked("consensus".into())
+        );
+    }
+
+    /// The bound, in absolute times: a departure 31 seconds before the
+    /// request leaves the record standing.
+    #[test]
+    fn a_departure_more_than_thirty_seconds_before_leaves_the_record() {
+        let r = room();
+        let m = connect_as(&r, 1);
+        let a = connect_as(&r, 2);
+        let gone = connect_as(&r, 3);
+        r.remove_peer(&gone);
+        let t = Instant::now() + Duration::from_secs(31);
+        r.note_shred_request_at(t);
+        let _late = connect_as(&r, 4);
+        assert_eq!(r.note_purge_ack_at("consensus", m, t + Duration::from_secs(1)), PurgeAckStatus::Pending);
+        assert_eq!(
+            r.note_purge_ack_at("consensus", a, t + Duration::from_secs(2)),
+            PurgeAckStatus::AllAcked("consensus".into())
+        );
     }
 
     /// The window, in absolute times: a test measured against the constant
@@ -2639,6 +2728,23 @@ mod evict_tests {
         r.note_evict_request(a.id);
         let frame = Bytes::from(vec![0xC0u8; 40]);
         assert_eq!(commit(&r, &reroot(0, target(t.id, 3), &[(&a, 1), (&b, 2)]), &frame, a.id), Ok(1));
+        let _late = member(&r, 4, true);
+        assert_eq!(r.note_purge_ack("consensus", a.id), PurgeAckStatus::Pending);
+        assert_eq!(r.note_purge_ack("consensus", b.id), PurgeAckStatus::AllAcked("consensus".into()));
+    }
+
+    /// A connection a commit removes on purpose cannot come back under the
+    /// old link, so its going is not a departure that voids a later request.
+    #[test]
+    fn a_removal_just_before_a_shred_request_does_not_void_it() {
+        let r = room();
+        let a = member(&r, 1, true);
+        let b = member(&r, 2, true);
+        let t = member(&r, 3, true);
+        r.note_evict_request(a.id);
+        let frame = Bytes::from(vec![0xC0u8; 40]);
+        assert_eq!(commit(&r, &reroot(0, target(t.id, 3), &[(&a, 1), (&b, 2)]), &frame, a.id), Ok(1));
+        r.note_shred_request();
         let _late = member(&r, 4, true);
         assert_eq!(r.note_purge_ack("consensus", a.id), PurgeAckStatus::Pending);
         assert_eq!(r.note_purge_ack("consensus", b.id), PurgeAckStatus::AllAcked("consensus".into()));

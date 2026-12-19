@@ -136,11 +136,13 @@ The server's half of that is the purge cohort (PROTOCOL.md, amendment A). It
 waits for an ack from every connection the latest shred request reached, and
 it does not wait for someone who arrived after it, because they never saw the
 vote. If any of those connections has gone, whether by a reload, a network
-blip or someone leaving, it waits for everyone connected instead, so a member
-who reloads cannot be left out of a vote. The server cannot read a request, so
-two edges remain. A member alone in the room when it sends a request can purge
-the room alone for the next three minutes, even if others join in that time;
-after three minutes the request no longer counts. And anyone with the link can
+blip or someone leaving, or if anyone left in the 30 seconds before the
+request, it waits for everyone connected instead, so a member who reloads or
+drops cannot be left out of a vote. The server cannot read a request, so two
+edges remain. A member alone in the room when it sends a request, with nobody
+having left in the 30 seconds before, can purge the room alone for the next
+three minutes, even if others join in that time; after three minutes the
+request no longer counts. And anyone with the link can
 keep a room open that everyone else voted to shred, by sending a request of
 their own during the vote, as a member present at the vote can by approving
 and never acknowledging. The others' pages wipe and the server's copy stays.

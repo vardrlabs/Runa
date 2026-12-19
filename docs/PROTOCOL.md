@@ -170,11 +170,16 @@ connection the request reached has gone (left, reloaded, reconnected after a
 network blip, or been dropped by the server), the record is void and every
 connected peer is in the cohort, as with no request in the last 180 seconds:
 the server cannot tell a departure from a reload, and a reload makes a new
-connection and a new signing key. A connection removed by an EVICT_COMMIT
+connection and a new signing key. A request that passes within 30 seconds
+after any connection left the room is recorded as reaching nobody, which voids
+it in the same way: the member who left was not reached, and would come back
+after the request as a newcomer. 30 seconds covers the client's longest
+reconnect delay (15 seconds). A connection removed by an EVICT_COMMIT
 (amendment K), the target or a peer closed with 4005, is taken out of the
-record instead, so the rest of the cohort can still finish the vote. The
-record is the server's own, so no peer can shrink it. Two limits follow. A
-member who is alone in the room when its own request passes can purge the room
+record instead and does not count as leaving, so the rest of the cohort can
+still finish the vote. The record is the server's own, so no peer can shrink
+it. Two limits follow. A member who is alone in the room when its own request
+passes, with nobody having left in the 30 seconds before, can purge the room
 alone for the next 180 seconds, even if others join meanwhile. And anyone in
 the room can keep it open on purpose: a member present at the request can
 approve and never ack, and anyone with the link can send a request of their

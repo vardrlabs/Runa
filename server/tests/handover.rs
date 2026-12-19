@@ -444,6 +444,89 @@ async fn a_member_who_reloads_after_a_shred_request_still_has_to_agree() {
     assert_eq!(body_json(&next_of(&mut a, 0x13).await)["reason"], "shred-consensus");
 }
 
+/// Audit V2 review r2: M makes the server drop a slow peer (A never reads,
+/// standing for a slow downlink) with traffic from M's own extra connections,
+/// sends a junk request while A is out, and acks from all of them once A has
+/// reconnected. A left in the 30 seconds before the request, so the record is
+/// void and the purge waits for A.
+#[tokio::test]
+async fn a_member_who_pushes_another_out_just_before_a_request_cannot_purge_alone() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let (server, _) = spawn(config(None)).await;
+    let k = create_room(&server, json!({ "kind": "idle-peers", "secs": 3600 })).await;
+    let (m, _) = joined(&server, &k, 1, json!({ "heartbeat": true })).await;
+    // Never read from.
+    let (_a, a_ack) = joined(&server, &k, 2, json!({})).await;
+    let a_id = a_ack["peer_id"].as_str().unwrap().to_string();
+    let (mut m_tx, mut m_rx) = m.split();
+    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        while let Some(Ok(msg)) = m_rx.next().await {
+            if let Message::Binary(b) = msg {
+                let _ = seen_tx.send(b.to_vec());
+            }
+        }
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut puppet_tx = Vec::new();
+    for i in 0..8u8 {
+        let (p, _) = joined(&server, &k, 10 + i, json!({})).await;
+        let (mut tx, mut rx) = p.split();
+        tokio::spawn(async move { while let Some(Ok(_)) = rx.next().await {} });
+        let room = k.room.clone();
+        let stop2 = stop.clone();
+        let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        puppet_tx.push(ptx);
+        tokio::spawn(async move {
+            let mut sent = 0u32;
+            loop {
+                tokio::select! {
+                    Some(msg) = prx.recv() => { let _ = tx.send(msg).await; }
+                    _ = tokio::time::sleep(Duration::from_millis(if sent < 3 { 1 } else { 600 })), if !stop2.load(Ordering::SeqCst) => {
+                        let mut f = header(&room, 0x06);
+                        f.extend_from_slice(&vec![0x41u8; 512 * 1024]);
+                        let _ = tx.send(Message::Binary(f.into())).await;
+                        sent += 1;
+                    }
+                }
+            }
+        });
+    }
+    let t0 = std::time::Instant::now();
+    'outer: loop {
+        assert!(t0.elapsed() < Duration::from_secs(60), "A never dropped");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        m_tx.send(json_frame(&k.room, 0x17, json!({}))).await.unwrap();
+        loop {
+            let f = seen.recv().await.unwrap();
+            if f[3] == 0x18 {
+                let roster = body_json(&f)["roster"].as_array().unwrap().clone();
+                if roster.iter().all(|e| e["peer_id"] != a_id) {
+                    break 'outer;
+                }
+                break;
+            }
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+
+    let mut request = header(&k.room, 0x10);
+    request.extend_from_slice(&[0x5A; 64]);
+    m_tx.send(Message::Binary(request.into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // A's client reconnects (same key: a blip) after the request.
+    let (mut a_again, _) = joined(&server, &k, 2, json!({})).await;
+    for p in &puppet_tx {
+        let _ = p.send(json_frame(&k.room, 0x14, json!({ "request_id": "consensus" })));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    m_tx.send(json_frame(&k.room, 0x14, json!({ "request_id": "consensus" }))).await.unwrap();
+    let purged = tokio::time::timeout(Duration::from_secs(2), next_of(&mut a_again, 0x13)).await;
+    assert!(purged.is_err(), "the requester and its own connections alone must not purge the room");
+}
+
 // ── Cross-site requests ─────────────────────────────────────────────────────
 
 async fn ws_with_origin(server: &str, room: &str, origin: &str) -> Result<Ws, String> {
