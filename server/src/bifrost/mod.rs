@@ -587,12 +587,31 @@ async fn run_connection(
     let vote_budget = vote_budget();
     // Frames answering this connection's own requests: DOC_ACK and PONG.
     let mut direct: Vec<Bytes> = Vec::new();
+    // Every limit on a connection counts whole messages, so one that starts a
+    // message and never finishes it holds the websocket layer's buffer, up to
+    // the transport cap, with nothing to end it. Only a complete binary
+    // message counts as progress: control frames may arrive between the
+    // fragments of an unfinished message.
+    let idle = tokio::time::sleep(cfg.socket_idle_limit);
+    tokio::pin!(idle);
+    // The idle timer is only looked at between writes, so a client that stops
+    // reading its socket would otherwise park this loop inside one write for
+    // good, holding its queue, its unfinished inbound message and its slot.
+    // A write gets as long as a connection may stay quiet: a full frame
+    // still goes out in time over a link of about 6 KB a second.
+    let write_limit = cfg.socket_idle_limit;
+    let mut write_stalled = false;
 
     loop {
         tokio::select! {
+            // A message that has arrived is read before the idle deadline is
+            // checked, so a connection whose presence frames waited unread
+            // behind a slow write is not closed as idle when both are ready.
+            biased;
             inbound = stream.next() => {
                 match inbound {
                     Some(Ok(Message::Binary(data))) => {
+                        idle.as_mut().reset(tokio::time::Instant::now() + cfg.socket_idle_limit);
                         // This connection's last frame is queued (ERROR 4005
                         // or 4014): nothing it sends now is acted on, so a
                         // peer the room has just removed cannot slip one
@@ -624,9 +643,17 @@ async fn run_connection(
                         // have.
                         let mut direct_write_failed = false;
                         for frame in direct.drain(..) {
-                            if sink.send(Message::Binary(frame)).await.is_err() {
-                                direct_write_failed = true;
-                                break;
+                            match timeout(write_limit, sink.send(Message::Binary(frame))).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => {
+                                    direct_write_failed = true;
+                                    break;
+                                }
+                                Err(_) => {
+                                    write_stalled = true;
+                                    direct_write_failed = true;
+                                    break;
+                                }
                             }
                         }
                         if direct_write_failed {
@@ -637,9 +664,21 @@ async fn run_connection(
                         conn_ok = Err(WireCode::ProtocolError);
                         break;
                     }
-                    Some(Ok(_)) => {}
+                    // Control frames do not reset the idle deadline, and with the
+                    // inbound arm read first a steady stream of them could keep
+                    // the deadline arm from ever being polled, so look here too.
+                    Some(Ok(_)) => {
+                        if idle.is_elapsed() {
+                            conn_ok = Err(WireCode::Idle);
+                            break;
+                        }
+                    }
                     Some(Err(_)) | None => break,
                 }
+            }
+            () = &mut idle => {
+                conn_ok = Err(WireCode::Idle);
+                break;
             }
             outbound = rx.recv() => {
                 match outbound {
@@ -652,11 +691,16 @@ async fn run_connection(
                             None
                         };
                         let n = bytes.len();
-                        let sent = sink.send(Message::Binary(bytes)).await;
+                        let sent = timeout(write_limit, sink.send(Message::Binary(bytes))).await;
                         // Quota returns once the frame is off our hands.
                         queue_meter.release(n);
-                        if sent.is_err() {
-                            break;
+                        match sent {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => break,
+                            Err(_) => {
+                                write_stalled = true;
+                                break;
+                            }
                         }
                         if is_purge {
                             conn_ok = Err(WireCode::Purged);
@@ -693,13 +737,13 @@ async fn run_connection(
         }
     }
 
-    if let Err(code) = conn_ok {
-        let _ = sink
-            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                code: u16::from(code),
-                reason: "".into(),
-            })))
-            .await;
+    // A client that is not reading would not take the close frame either.
+    if let (Err(code), false) = (conn_ok, write_stalled) {
+        let close = sink.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+            code: u16::from(code),
+            reason: "".into(),
+        })));
+        let _ = timeout(write_limit, close).await;
     }
 
     room.remove_peer(&peer_id);
@@ -855,41 +899,27 @@ async fn process_frame(
                 .ok()
                 .and_then(|v| v.get("from_index").and_then(|x| x.as_u64()))
                 .unwrap_or(0);
-            // The permit caps this at one replay per connection, and is taken
-            // before the log is cloned: without it, a peer could fire sync
-            // requests at the frame limit and have the server clone the whole
-            // log for each one, even while a replay is still running.
+            // The permit caps this at one replay per connection: without it,
+            // a peer could fire sync requests at the frame limit and have the
+            // server walk the whole log for each one, even while a replay is
+            // still running.
             let Ok(permit) = sync_slot.clone().try_acquire_owned() else {
                 return Ok(());
             };
-            // Cloned before `sender_for` sees the sender live, so the chunk
-            // holds nothing written after a commit that removed it. A
-            // connection that is closing never gets here twice: its reader
-            // skips every frame once its last error is queued.
-            let chunk = {
-                let log = room.log.read().unwrap();
-                log.tail_from(from_index)
+            let Some(tx) = room.sender_for(&sender) else {
+                return Ok(());
             };
-            if let Some(tx) = room.sender_for(&sender) {
-                // Spawn off the connection's critical path so `send().await`
-                // exerts real backpressure; the select loop is free to drain
-                // rx concurrently because process_frame has already returned.
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    if let Some(snapshot) = chunk.snapshot {
-                        if tx.send_backpressured(envelop_entry(&snapshot, None)).await.is_err() {
-                            return;
-                        }
-                    }
-                    for (i, entry) in chunk.entries.into_iter().enumerate() {
-                        let index = (tx.indexed && entry.frame_type == FT_DOC_UPDATE)
-                            .then_some(chunk.first_index + i as u64);
-                        if tx.send_backpressured(envelop_entry(&entry, index)).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
+            // The answer stops at the log's length now. Anything written later
+            // reaches this connection live.
+            let end = room.log.read().unwrap().log_len();
+            let room = room.clone();
+            // Spawned off the connection's critical path, so waiting for
+            // queue space is real backpressure while the select loop drains
+            // the queue.
+            tokio::spawn(async move {
+                let _permit = permit;
+                replay(&room, sender, &tx, from_index, end).await;
+            });
             Ok(())
         }
 
@@ -1115,6 +1145,72 @@ fn send_direct(room: &Room, target: [u8; 16], payload: Bytes) {
     let peers = room.peers.lock().unwrap();
     if let Some(p) = peers.iter().find(|p| p.peer_id == target) {
         let _ = p.tx.try_send(payload);
+    }
+}
+
+/// The most a relayed frame grows by: the sender, and the log index for a
+/// connection that asked for indexes.
+const ENVELOPE_BYTES: usize = 24;
+
+/// How long a replay may make no progress, at 20 ms a try, before it decides
+/// the reader has stopped draining and gives up.
+const REPLAY_PATIENCE: u32 = 600;
+
+/// Sends a DOC_SYNC_REQ's answer from `from_index` up to `end`, reading the
+/// log a step at a time and only as much as the connection's queue has room
+/// for (`RoomLog::replay_step`). While it waits it holds nothing, so an entry
+/// a snapshot drops from the log is freed at once instead of staying alive
+/// here outside the budget.
+async fn replay(room: &Room, sender: [u8; 16], tx: &crate::runar::room::PeerTx, from_index: u64, end: u64) {
+    use crate::runar::log::ReplayStep;
+    let mut next = from_index;
+    let mut first = true;
+    let mut stalled = 0u32;
+    loop {
+        let step = room.log.read().unwrap().replay_step(next, end, first, tx.free_bytes(), ENVELOPE_BYTES, 64);
+        // Read before this check, so nothing in `step` was written after a
+        // commit that removed the sender: if the commit had happened first,
+        // the sender would not be live here. The log guard is already
+        // dropped, as the lock order requires. Checked while waiting too, so
+        // a member who has left does not have its queue held open here.
+        if !matches!(step, ReplayStep::Done) && room.sender_for(&sender).is_none() {
+            return;
+        }
+        let progressed = match step {
+            ReplayStep::Done => return,
+            ReplayStep::Wait => false,
+            ReplayStep::Snapshot { entry, resume_at } => {
+                let sent = tx.try_send(envelop_entry(&entry, None)).is_ok();
+                if sent {
+                    next = resume_at;
+                    first = false;
+                }
+                sent
+            }
+            ReplayStep::Entries { entries, first_index } => {
+                let mut sent_any = false;
+                for (i, entry) in entries.iter().enumerate() {
+                    let at = first_index + i as u64;
+                    let index = (tx.indexed && entry.frame_type == FT_DOC_UPDATE).then_some(at);
+                    if tx.try_send(envelop_entry(entry, index)).is_err() {
+                        break;
+                    }
+                    next = at + 1;
+                    first = false;
+                    sent_any = true;
+                }
+                sent_any
+            }
+        };
+        if progressed {
+            stalled = 0;
+            continue;
+        }
+        stalled += 1;
+        if stalled >= REPLAY_PATIENCE || tx.is_closed() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -1447,5 +1543,170 @@ mod closing_sender_tests {
         assert!(!r.roster().iter().any(|p| p.peer_id == k.id), "a peer closed with 4005 is out of the roster at once");
         assert_eq!(r.peer_count(), 2);
         assert_nothing_lands(&s, &r, k.id, &mut [&mut a, &mut b]).await;
+    }
+}
+
+/// DOC_SYNC_REQ replays, driven through `process_frame` with a reader whose
+/// queue the test drains by hand.
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::heimdall::verifier::hash_auth_key;
+    use crate::runar::room::{test_salt, unix_now, PeerTx, QueueMeter, RoomClass, Ttl};
+
+    const ROOM: [u8; 16] = [0x5E; 16];
+    const ENTRY: usize = 16 * 1024;
+
+    struct Reader {
+        id: [u8; 16],
+        rx: mpsc::Receiver<Bytes>,
+        meter: QueueMeter,
+    }
+
+    fn room() -> std::sync::Arc<Room> {
+        std::sync::Arc::new(Room::new(
+            ROOM,
+            RoomClass::Unlisted,
+            unix_now(),
+            Ttl::default(),
+            false,
+            Some(hash_auth_key(&[0x11; 32])),
+            65536,
+            3,
+            1,
+            test_salt(),
+            None,
+            1 << 24,
+            5,
+            32,
+        ))
+    }
+
+    fn frame(ft: u8, body: &[u8]) -> Bytes {
+        let mut f = Header::new(ft, ROOM, 0, [1, 2, 3, 4], 0).encode();
+        f.extend_from_slice(body);
+        Bytes::from(f)
+    }
+
+    /// A writer (first in, so the elected snapshotter) and the entries it
+    /// stored, each kept so the test can see who else still holds it.
+    fn written(r: &Room, n: usize) -> ([u8; 16], Vec<Bytes>) {
+        let (tx, rx) = mpsc::channel(512);
+        std::mem::forget(rx);
+        let writer = r.add_peer(Some(vec![1; 32]), None, PeerTx::new(tx, 1 << 30)).unwrap().peer_id;
+        let kept: Vec<Bytes> = (0..n)
+            .map(|i| {
+                let f = frame(FT_DOC_UPDATE, &vec![i as u8; ENTRY]);
+                r.append_update(&f, writer, 0).unwrap().unwrap();
+                f
+            })
+            .collect();
+        (writer, kept)
+    }
+
+    /// A reader with room for `queue` bytes, which asks for the log from 0.
+    async fn replaying(r: &std::sync::Arc<Room>, queue: usize) -> Reader {
+        let (tx, rx) = mpsc::channel(512);
+        let tx = PeerTx::new(tx, queue).with_indexes(true);
+        let meter = tx.meter();
+        let id = r.add_peer(Some(vec![2; 32]), None, tx).unwrap().peer_id;
+        let state = AppState::new(Config::default());
+        let slot = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let mut direct = Vec::new();
+        let caps = Caps { acks: false, heartbeat: false };
+        let req = frame(FT_DOC_SYNC_REQ, br#"{"from_index":0}"#);
+        process_frame(&state, r, id, &req, &slot, &vote_budget(), caps, &mut direct).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Reader { id, rx, meter }
+    }
+
+    /// Reads everything the reader is sent until nothing comes for 300 ms,
+    /// returning each frame's type and, for an update, its log index.
+    async fn drain(reader: &mut Reader) -> Vec<(u8, Option<u64>)> {
+        let mut got = Vec::new();
+        while let Ok(Some(f)) = tokio::time::timeout(Duration::from_millis(300), reader.rx.recv()).await {
+            reader.meter.release(f.len());
+            let index = (f[3] == FT_DOC_UPDATE)
+                .then(|| u64::from_be_bytes(f[48..56].try_into().unwrap()));
+            got.push((f[3], index));
+        }
+        got
+    }
+
+    #[tokio::test]
+    async fn a_replay_holds_no_entry_the_log_has_let_go() {
+        // S3: the replay cloned the whole tail up front and held every entry
+        // it had not sent yet, waiting up to 12 s each for queue space. A
+        // snapshot then dropped them from the log and released them from the
+        // budget, but the replay kept them alive.
+        let r = room();
+        let (writer, kept) = written(&r, 16);
+        // Four entries fit, with room beside them for the live snapshot.
+        let mut reader = replaying(&r, 4 * (ENTRY + 64) + 512).await;
+        let snap = frame(FT_SNAPSHOT, &[16u64.to_be_bytes().as_slice(), &[0xCD; 64]].concat());
+        assert_eq!(r.apply_snapshot_from(&snap, writer, 0, 16), Some(true));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let held: Vec<usize> = kept.iter().enumerate().filter(|(_, b)| !b.is_unique()).map(|(i, _)| i).collect();
+        assert!(held.is_empty(), "entries the log let go of are still held elsewhere: {held:?}");
+
+        // The reader still ends up with the whole document: what it was sent
+        // before the snapshot, and the snapshot covering the rest.
+        let got = drain(&mut reader).await;
+        assert!(got.iter().any(|(ft, _)| *ft == FT_SNAPSHOT), "the snapshot never arrived: {got:?}");
+        let indexes: Vec<u64> = got.iter().filter_map(|(_, i)| *i).collect();
+        assert_eq!(indexes, (0..indexes.len() as u64).collect::<Vec<_>>(), "updates out of order");
+        assert!(r.sender_for(&reader.id).is_some(), "the reader was dropped");
+    }
+
+    #[tokio::test]
+    async fn a_replay_stops_once_its_member_has_left_the_room() {
+        // The room drops a member whose queue is full by forgetting it; the
+        // connection ends when nothing holds its queue any more. The old
+        // replay held it, so a dropped member stayed connected and was sent
+        // the rest of the log.
+        let r = room();
+        let (_writer, _kept) = written(&r, 16);
+        let mut reader = replaying(&r, 3 * (ENTRY + 64)).await;
+        r.remove_peer(&reader.id);
+        let got = drain(&mut reader).await;
+        assert!(got.len() <= 4, "{} frames sent after the member left", got.len());
+        let ended = tokio::time::timeout(Duration::from_millis(500), reader.rx.recv()).await;
+        assert!(matches!(ended, Ok(None)), "something still holds the departed member's queue");
+    }
+
+    #[tokio::test]
+    async fn a_replay_waiting_on_a_full_queue_lets_a_departed_members_queue_go() {
+        // Nothing drains the queue here, so the replay is waiting for room
+        // when the member leaves. It used to look again only once it had
+        // something to send, holding the queue open for up to 12 s.
+        let r = room();
+        let (_writer, _kept) = written(&r, 16);
+        let reader = replaying(&r, 3 * (ENTRY + 64)).await;
+        r.remove_peer(&reader.id);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(reader.rx.sender_strong_count(), 0, "something still holds the departed member's queue");
+    }
+
+    #[tokio::test]
+    async fn a_replay_through_a_small_queue_still_sends_every_entry_in_order() {
+        let r = room();
+        let (_writer, _kept) = written(&r, 40);
+        let mut reader = replaying(&r, 3 * (ENTRY + 64)).await;
+        let got = drain(&mut reader).await;
+        let indexes: Vec<u64> = got.iter().filter_map(|(_, i)| *i).collect();
+        assert_eq!(indexes, (0..40).collect::<Vec<_>>());
+        assert!(!got.iter().any(|(ft, _)| *ft == FT_SNAPSHOT));
+    }
+
+    #[tokio::test]
+    async fn a_replay_from_the_snapshot_mark_starts_with_the_snapshot() {
+        let r = room();
+        let (writer, _kept) = written(&r, 6);
+        let snap = frame(FT_SNAPSHOT, &[4u64.to_be_bytes().as_slice(), &[0xCD; 64]].concat());
+        assert_eq!(r.apply_snapshot_from(&snap, writer, 0, 4), Some(true));
+        let mut reader = replaying(&r, 1 << 20).await;
+        let got = drain(&mut reader).await;
+        assert_eq!(got, vec![(FT_SNAPSHOT, None), (FT_DOC_UPDATE, Some(4)), (FT_DOC_UPDATE, Some(5))]);
     }
 }

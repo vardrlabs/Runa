@@ -382,14 +382,75 @@ async fn the_process_wide_log_budget_is_enforced_across_rooms() {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // A second, otherwise-empty room must now be refused storage as well.
+    // A second, otherwise-empty room must now be refused storage beyond the
+    // small floor every room is owed (here 96 KiB / 2 / 512 rooms = 96 bytes).
     let b = create(&s).await;
     let mut wb = join(&s, &b).await;
-    wb.send(doc_update(&b.hex, &[0xBB; 8 * 1024])).await.unwrap();
+    wb.send(doc_update(&b.hex, &[0xBB; 12 * 1024])).await.unwrap();
     let err = tokio::time::timeout(Duration::from_secs(3), next_ft(&mut wb, 0x30)).await;
     assert!(err.is_ok(), "storage past the process budget must be refused");
     let v: Value = serde_json::from_slice(&err.unwrap()[32..]).unwrap();
     assert_eq!(v["code"], 4004);
+}
+
+/// S5: one room filling the shared budget used to refuse every other room's
+/// edits, and its own snapshot too, since that reserved its whole size before
+/// releasing what it replaced. Now every room keeps a floor of its own, and a
+/// snapshot that frees space is always taken.
+#[tokio::test]
+async fn a_full_budget_leaves_every_room_its_floor_and_takes_the_snapshot_that_frees_it() {
+    // Four rooms at most: each is owed 96 KiB / 2 / 4 = 12 KiB, and 48 KiB
+    // above the floors are shared.
+    let s = spawn(runa_server::config::Config {
+        max_total_log_bytes: 96 * 1024,
+        max_rooms: 4,
+        ..cfg()
+    })
+    .await;
+    async fn join_acked(server: &str, k: &Keys) -> Ws {
+        let mut ws = connect(server, &k.hex).await;
+        ws.send(json_frame(&k.hex, 0x01, json!({
+            "auth_key": B64.encode(k.auth), "pubkey": B64.encode([7u8; 32]), "acks": true,
+        })))
+        .await
+        .unwrap();
+        let _ = next_ft(&mut ws, 0x02).await;
+        ws
+    }
+    async fn ack(ws: &mut Ws) -> bool {
+        let a = next_ft(ws, 0x09).await;
+        serde_json::from_slice::<Value>(&a[32..]).unwrap()["ok"] == json!(true)
+    }
+
+    let a = create(&s).await;
+    let mut wa = join_acked(&s, &a).await;
+    let mut stored = 0u64;
+    for _ in 0..10 {
+        wa.send(doc_update(&a.hex, &[0xAA; 8 * 1024])).await.unwrap();
+        if ack(&mut wa).await {
+            stored += 1;
+        }
+    }
+    assert!(stored < 10, "the room was meant to fill the shared budget");
+
+    let b = create(&s).await;
+    let mut wb = join_acked(&s, &b).await;
+    wb.send(doc_update(&b.hex, &[0xBB; 8 * 1024])).await.unwrap();
+    assert!(ack(&mut wb).await, "a room's own floor must not be taken by another room");
+
+    // The full room compacts everything it holds into a small snapshot, and
+    // then has room to write again.
+    let mut snap: Vec<u8> = vec![0x52, 0x55, 0x01, 0x21];
+    snap.extend_from_slice(&hex::decode(&a.hex).unwrap());
+    snap.extend_from_slice(&[0u8; 4]);
+    snap.extend_from_slice(&[9, 9, 9, 9]);
+    snap.extend_from_slice(&[0u8; 4]);
+    snap.extend_from_slice(&stored.to_be_bytes());
+    snap.extend_from_slice(&[0xCC; 512]);
+    wa.send(Message::Binary(snap.into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    wa.send(doc_update(&a.hex, &[0xAA; 8 * 1024])).await.unwrap();
+    assert!(ack(&mut wa).await, "the snapshot that frees the budget must be taken");
 }
 
 fn doc_update(room_hex: &str, payload: &[u8]) -> Message {

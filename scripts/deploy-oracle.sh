@@ -26,15 +26,16 @@ SKIP_WEB_BUILD=${RUNA_SKIP_WEB_BUILD:-0}
 
 # Sizing. The cgroup cap and the RUNA_* ceilings must move together, or the
 # kernel kills the process and every live document dies with it:
-#   peak ~= 25 MB + 1.4 x LOG_MB + (CONNECTIONS x QUEUE_KB) + ~32 MB
+#   peak ~= 25 MB + 1.4 x LOG_MB + CONNECTIONS x (QUEUE_KB + 3 x 1 MiB frame) + ~32 MB
+# The queue is never less than two frames (2048 KB), whatever QUEUE_KB says.
 # Defaults suit a host with ~4 GB to spare. Override for a bigger one.
 MEM_MAX=${RUNA_MEM_MAX:-2G}
 MEM_HIGH=${RUNA_MEM_HIGH:-1700M}
-LOG_MB=${RUNA_LOG_MB:-700}
+LOG_MB=${RUNA_LOG_MB:-400}
 MAX_ROOMS=${RUNA_ROOMS:-512}
 MAX_PEERS=${RUNA_PEERS:-32}
-MAX_CONNS=${RUNA_CONNS:-512}
-QUEUE_KB=${RUNA_QUEUE_KB:-1024}
+MAX_CONNS=${RUNA_CONNS:-200}
+QUEUE_KB=${RUNA_QUEUE_KB:-2048}
 
 # A neighbouring service to health-check at the end. Empty = skip. Set it
 # when this host runs something else you would hate to have disturbed.
@@ -273,6 +274,35 @@ $SSH "MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
     echo "installed /etc/runa/runa.env (log=${LOG_MB}MB conns=$MAX_CONNS)"
   else
     echo "kept existing /etc/runa/runa.env — edit it by hand to resize"
+    # The worst case the kept values allow, by the closed form in DEPLOY.md
+    # (Config::worst_case_bytes), against the MemoryHigh this deploy installs.
+    # A file from an older deploy can allow far more than the unit's cap.
+    awk -F= -v high="$MEM_HIGH" '
+      { v = $2; gsub(/["\047]/, "", v) }
+      /^RUNA_MAX_TOTAL_LOG_MB=/ { log_mb = v }
+      /^RUNA_MAX_CONNECTIONS=/  { conns = v }
+      /^RUNA_MAX_QUEUE_KB=/     { queue = v }
+      /^RUNA_MAX_FRAME=/        { frame = v }
+      END {
+        if (log_mb == "") log_mb = 512
+        if (conns == "")  conns = 1024
+        if (queue == "")  queue = 4096
+        if (frame == "")  frame = 1048576
+        fk = frame / 1024
+        if (queue < 2 * fk) queue = 2 * fk
+        worst = 57 + 1.4 * log_mb + conns * (queue + 3 * (fk + 8)) / 1024
+        n = substr(high, 1, length(high) - 1) + 0
+        if (substr(high, length(high)) == "G") n *= 1024
+        printf "  kept values allow about %d MiB at worst; MemoryHigh is %s\n", worst, high
+        if (worst > n) {
+          print  "  ************************************************************"
+          print  "  WARNING: /etc/runa/runa.env allows more memory than MemoryHigh."
+          print  "  Lower RUNA_MAX_CONNECTIONS or RUNA_MAX_TOTAL_LOG_MB there (see"
+          print  "  deploy/runa.env), restart, and check worst_case_mib in the"
+          print  "  server log: sudo journalctl -u runa | grep worst_case_mib"
+          print  "  ************************************************************"
+        }
+      }' /etc/runa/runa.env
   fi
   # The cgroup caps live in the unit, which is always rewritten, so they
   # follow the sizing the deploy was invoked with.

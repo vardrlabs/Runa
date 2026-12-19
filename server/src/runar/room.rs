@@ -181,6 +181,16 @@ impl PeerTx {
         Err(PeerBacklogged)
     }
 
+    /// Bytes this queue would still accept.
+    pub fn free_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.queued.load(Ordering::SeqCst))
+    }
+
+    /// The connection's writer has gone.
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     #[cfg(test)]
     pub fn queued_bytes(&self) -> usize {
         self.queued.load(Ordering::SeqCst)
@@ -1628,7 +1638,7 @@ impl RoomRegistry {
             names: DashMap::new(),
             retired: DashMap::new(),
             retired_order: Mutex::new(std::collections::VecDeque::new()),
-            log_budget: std::sync::Arc::new(LogBudget::new(total_log_bytes)),
+            log_budget: std::sync::Arc::new(LogBudget::with_room_floor(total_log_bytes, max_rooms)),
             max_rooms: max_rooms.max(1),
             // A hard cap on live rooms and tombstones together. Reaching it
             // refuses new rooms rather than dropping a tombstone early, which

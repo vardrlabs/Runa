@@ -172,6 +172,81 @@ section, so this file is not documentation of the release, it is part of it.
   the vhost it appends, and builds and checks the new Caddyfile before
   renaming it into place. A failed accept, such as running out of file
   descriptors, now reaches the log.
+- **The documented memory ceiling wasn't one.** `deploy/runa.env` and
+  `docs/DEPLOY.md` gave the worst case as about 1549 MB under the unit's
+  `MemoryMax=2G`, and a process the cgroup kills takes every live document with
+  it. Three things clients control were missing from that sum. The server
+  raises every connection's queue to at least two frames, so the shipped
+  `RUNA_MAX_QUEUE_KB=1024` was really 2048, and that alone put the sum over
+  2 GB. Each connection could also hold an unfinished message in the websocket
+  layer for as long as it liked, up to twice the frame limit, and twice that
+  again when the message came in fragments: on the counting harness, 60
+  connections held 130 MiB with one unfinished frame each and 253 MiB with
+  fragments. And a member who joined late and asked for the room's history got
+  a copy of the whole log, held until it was sent, even after a snapshot had
+  freed those entries from the log: from one address, in one room it made
+  itself, I measured 398 MiB of heap while the history budget never went past
+  30 MiB. Now the websocket layer takes a message only a little larger than
+  the frame limit, so the same 60 connections hold 70 MiB and 134 MiB. A
+  joined connection that finishes no message for three minutes is closed with
+  the new code 4015; the page sends a presence update every 10 seconds and
+  pings every 15, so it never sees that. A connection that stops reading its
+  socket used to leave the server waiting on one write for good, with the
+  idle timer never looked at; a write that takes longer than three minutes
+  now ends the connection too.
+  The history for a late joiner is read from the log as fast as their
+  connection takes it, so nothing is held outside the log while it waits, and
+  if a snapshot compacts the log partway through, they're sent that snapshot
+  and the rest after it, so they still get the whole document. The same test
+  against the fix peaked at 51 MiB. Part of the old figure was connections the
+  room had already dropped for a full queue: the replay kept them open and
+  kept sending to them until it ran out. A replay now stops as soon as its
+  member has left the room, whether or not it is waiting for queue space.
+  The formula now counts the queue after its floor and three frames beside
+  it for each connection: two of unfinished inbound message, and the
+  websocket layer's write buffer, which it empties but never shrinks, so it
+  stays as large as the largest frame the connection has been sent (on the
+  harness, 60 readers each kept 1.03 MiB after one relayed 1 MiB frame).
+  The server prints its own worst case at boot as `worst_case_mib`. The old
+  deploy values come to about 3.6 GB by it, so the shipped ones are now 400
+  MB of history and 200 connections (50 from one address) with a 2048 KB
+  queue, about 1621 MB, under `MemoryHigh=1700M`; a test fails if `runa.env`
+  and the unit's `MemoryHigh` drift apart. The Dockerfile's defaults said
+  they suited a 256 MB container and allowed about 2 GB; they now come to
+  about 477 MB with 48 connections, and a test holds them to the 512 MB
+  container they say they suit. A server set up before
+  this keeps its own `/etc/runa/runa.env` through a redeploy, so its values
+  have to be changed by hand. All three have been in every release since
+  0.2.0-rc.2.
+- **One address could fill the history budget every room shares, and then no
+  room could take an edit or compact its way out.** The server holds at most
+  `RUNA_MAX_TOTAL_LOG_MB` of history across all rooms. Someone who made rooms
+  of their own, filled each to its 32 MiB limit and left them alone could hold
+  all of it for as long as the rooms lived, which is up to 30 days; at the
+  deploy values that took one address about 70 minutes. From then on every
+  room on the server refused every edit with 4004, and since a refused edit is
+  not relayed either, live editing stopped too. The snapshot that would have
+  freed space was refused as well, because it reserved its own size before
+  giving back the entries it replaced. With a 4 MiB budget I reproduced it:
+  another room's 200-byte edit and the full room's own snapshot were both
+  refused. Now a snapshot asks the budget only for what it adds, and gives
+  back what it frees, so one that makes a room smaller is always taken. And
+  half of the budget is set aside as a floor for each room
+  (`RUNA_MAX_TOTAL_LOG_MB / 2 / RUNA_MAX_ROOMS`, 512 KiB at the defaults): a
+  room always gets its floor, and only what it holds above that comes from
+  the half all rooms share. At the shipped deploy values the floor is 400 KiB.
+  Filling the shared half no longer stops anyone else's room from taking
+  edits up to its floor, but it is still easy: the shared half is 200 MiB at
+  those values, which one address can fill in minutes. While it is full, a
+  room holding more than its floor between snapshots is refused edits until
+  its next snapshot, and a room whose document alone is larger than its
+  floor is refused edits for as long as the shared half stays full, since
+  each edit after a snapshot needs the shared half again. So this keeps
+  small rooms working and ends the stuck snapshot, and it does not make the
+  attack harmless for large documents. I didn't limit how many rooms one
+  address may keep alive, because that would mean remembering addresses for
+  the life of a room, and the server forgets them once its rate limits no
+  longer need them. This has been in every release since 0.2.0-rc.2.
 - **The limits on how fast one connection may send never limited.** Each
   connection is meant to be held to 100 frames and 1 MiB a second, with a burst
   of twice that, and closed with 4002 when it goes past. From 0.2.0 through

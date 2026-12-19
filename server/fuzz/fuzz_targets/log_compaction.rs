@@ -29,7 +29,7 @@ fn entry(seed: u8, len: usize) -> LogEntry {
 }
 
 fuzz_target!(|data: &[u8]| {
-    let budget = Arc::new(LogBudget::new(BUDGET));
+    let budget = Arc::new(LogBudget::with_room_floor(BUDGET, 4));
     let mut log = RoomLog::with_budget(MAX_BYTES, budget.clone());
 
     let mut cursor = 0usize;

@@ -29,16 +29,20 @@ const FT_PONG: u8 = 0x18;
 const RATE_LIMITED: u16 = 4002;
 
 async fn spawn(cfg: runa_server::config::Config) -> String {
+    spawn_with_state(cfg).await.0
+}
+
+async fn spawn_with_state(cfg: runa_server::config::Config) -> (String, runa_server::AppState) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let state = runa_server::AppState::new(cfg);
-    let app = build_router(state);
+    let app = build_router(state.clone());
     tokio::spawn(async move {
         axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
             .await
             .unwrap();
     });
-    format!("http://{addr}")
+    (format!("http://{addr}"), state)
 }
 
 /// Small limits, so a test can cross them with a few frames: 10 frames a
@@ -86,6 +90,12 @@ fn verifier(auth: &[u8; 32]) -> [u8; 32] {
 
 /// Creates a room and joins one peer that asked for PONGs.
 async fn joined_peer(server: &str) -> (Ws, String) {
+    let (room, auth) = new_room(server).await;
+    (join_room(server, &room, &auth).await, room)
+}
+
+/// Creates a room, returning its id and auth key.
+async fn new_room(server: &str) -> (String, [u8; 32]) {
     let auth: [u8; 32] = rand_bytes();
     let salt: [u8; 16] = rand_bytes();
     let verifier = verifier(&auth);
@@ -103,10 +113,15 @@ async fn joined_peer(server: &str) -> (Ws, String) {
     let body: Value = resp.json().await.unwrap();
     let room = body["room_id"].as_str().unwrap().to_string();
 
+    (room, auth)
+}
+
+/// Joins `room` as a peer that asked for PONGs.
+async fn join_room(server: &str, room: &str, auth: &[u8; 32]) -> Ws {
     let url = format!("{}/socket/{room}", server.replacen("http://", "ws://", 1));
     let (mut ws, _) =
         tokio_tungstenite::connect_async(url.into_client_request().unwrap()).await.unwrap();
-    let mut join = header(&room, FT_JOIN);
+    let mut join = header(room, FT_JOIN);
     let pubkey: [u8; 32] = rand_bytes();
     let body = json!({
         "auth_key": B64.encode(auth),
@@ -123,7 +138,7 @@ async fn joined_peer(server: &str) -> (Ws, String) {
             .unwrap();
         if let Message::Binary(b) = msg {
             assert_eq!(b[3], FT_JOIN_ACK, "expected JOIN_ACK, got {:#x}", b[3]);
-            return (ws, room);
+            return ws;
         }
     }
 }
@@ -216,4 +231,109 @@ async fn a_connection_inside_its_limits_is_left_open() {
         Ok(other) => panic!("unexpected frame after the last PONG: {other:?}"),
     }
     drop(sink);
+}
+
+/// Waits up to `secs` for the server to close `ws`, answering nothing.
+/// Returns the close code, or None if it is still open.
+async fn closed_within(ws: &mut Ws, secs: u64) -> Option<Option<u16>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        match tokio::time::timeout_at(deadline, ws.next()).await {
+            Err(_) => return None,
+            Ok(Some(Ok(Message::Close(c)))) => return Some(c.map(|c| u16::from(c.code))),
+            Ok(None) | Ok(Some(Err(_))) => return Some(None),
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+}
+
+const IDLE: u16 = 4015;
+
+fn idle_after_one_second() -> runa_server::config::Config {
+    runa_server::config::Config { socket_idle_limit: Duration::from_secs(1), ..small_limits() }
+}
+
+/// S3: every limit on a connection counts whole messages, and nothing timed
+/// a joined connection out, so one could hold an unfinished message of up to
+/// the transport cap (2 MiB) for good.
+#[tokio::test]
+async fn a_joined_connection_that_completes_no_message_is_closed_with_4015() {
+    let server = spawn(idle_after_one_second()).await;
+    let (mut ws, _room) = joined_peer(&server).await;
+    assert_eq!(closed_within(&mut ws, 4).await, Some(Some(IDLE)));
+}
+
+#[tokio::test]
+async fn a_connection_that_keeps_pinging_is_not_idle() {
+    let server = spawn(idle_after_one_second()).await;
+    let (ws, room) = joined_peer(&server).await;
+    let (mut sink, mut stream) = ws.split();
+    let pinger = tokio::spawn(async move {
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if sink.send(ping(&room, 0)).await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut closed = None;
+    let _ = tokio::time::timeout(Duration::from_millis(3000), async {
+        while let Some(m) = stream.next().await {
+            if let Ok(Message::Close(c)) = m {
+                closed = Some(c.map(|c| u16::from(c.code)));
+                return;
+            }
+        }
+    })
+    .await;
+    pinger.abort();
+    assert_eq!(closed, None, "a connection pinging every 400 ms was closed");
+}
+
+/// A message just over the frame limit is still read and refused with 4004;
+/// one well over it is cut off by the websocket layer before it is buffered.
+#[tokio::test]
+async fn the_transport_cap_is_just_over_the_frame_limit() {
+    let cfg = small_limits();
+    let cap = cfg.transport_message_cap();
+    assert!(cap > cfg.max_frame_bytes && cap <= cfg.max_frame_bytes + 64 * 1024, "cap {cap}");
+    let server = spawn(runa_server::config::Config { bytes_per_conn_per_sec: 4 << 20, ..cfg }).await;
+    let (mut ws, room) = joined_peer(&server).await;
+    let _ = ws.send(ping(&room, cap + 1)).await;
+    let code = closed_within(&mut ws, 5).await.expect("not closed");
+    assert_ne!(code, Some(4004), "a message past the transport cap reached the handler");
+}
+
+/// A member that stops reading its socket used to park the connection inside
+/// a write for good: the idle timer is only looked at between writes, so its
+/// queue, its unfinished inbound message and its slot were held for as long as
+/// it liked. A write that takes longer than the idle limit now ends it.
+#[tokio::test]
+async fn a_member_that_stops_reading_its_socket_is_closed() {
+    let (server, state) = spawn_with_state(runa_server::config::Config {
+        socket_idle_limit: Duration::from_secs(1),
+        frames_per_conn_per_sec: 1000,
+        bytes_per_conn_per_sec: 64 << 20,
+        ..small_limits()
+    })
+    .await;
+    let (room, auth) = new_room(&server).await;
+    let mut writer = join_room(&server, &room, &auth).await;
+    // The reader joins and then never reads again.
+    let reader = join_room(&server, &room, &auth).await;
+    // Far more than the kernel's socket buffers hold, sent while the writer
+    // keeps its own connection busy enough not to be idle.
+    for _ in 0..48 {
+        let mut f = header(&room, 0x03);
+        f.resize(f.len() + 512 * 1024, 0xAB);
+        writer.send(Message::Binary(f.into())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(writer);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while state.live_connections() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(state.live_connections(), 0, "a member that stopped reading is still connected");
+    drop(reader);
 }

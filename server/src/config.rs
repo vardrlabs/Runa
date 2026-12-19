@@ -70,6 +70,13 @@ pub struct Config {
     /// socket. Frames in flight are not retained history, so nothing else
     /// accounts for them.
     pub max_queued_bytes_per_conn: usize,
+    /// How long a joined connection may go without completing a message
+    /// before it is closed with 4015. Every bound on a connection counts
+    /// whole messages, so without this a connection could hold a message it
+    /// never finishes, up to the transport's limit, for as long as it liked.
+    /// The page pings every 15 seconds; browsers slow a background tab's
+    /// timers, and three minutes leaves room for that.
+    pub socket_idle_limit: Duration,
     /// Hard ceiling on concurrent websocket connections, process-wide. The
     /// per-IP limit bounds one address, not the sum of all of them, and each
     /// live connection carries an outbound queue — so without this the memory
@@ -127,6 +134,7 @@ impl Default for Config {
             max_rooms: DEFAULT_MAX_ROOMS,
             max_total_log_bytes: DEFAULT_TOTAL_LOG_BYTES,
             max_queued_bytes_per_conn: 4 * 1024 * 1024,
+            socket_idle_limit: Duration::from_secs(180),
             max_connections: 1024,
             max_config_blob_bytes: 4096,
             allow_ceiling_optout: false,
@@ -219,10 +227,49 @@ impl Config {
         // together are about eleven frames a second before any typing.
         c.frames_per_conn_per_sec = c.frames_per_conn_per_sec.max(25);
         c.max_peers_per_room = c.max_peers_per_room.max(1);
-        // A queue smaller than one frame could never accept anything.
+        // A queue smaller than one frame could never accept anything, and one
+        // of exactly one frame would drop its reader whenever two full frames
+        // arrived together.
         c.max_queued_bytes_per_conn = c.max_queued_bytes_per_conn.max(c.max_frame_bytes * 2);
     }
+
+    /// The largest message the websocket layer will buffer for a
+    /// connection, in one frame or in fragments. A little over the frame
+    /// limit, so a modest overshoot still reaches the handler and is closed
+    /// with 4004, while anything larger is cut off by the transport before it
+    /// is buffered.
+    pub fn transport_message_cap(&self) -> usize {
+        self.max_frame_bytes.saturating_add(TRANSPORT_SLACK)
+    }
+
+    /// The most this configuration lets clients make the process hold, in
+    /// bytes, by the closed form in docs/DEPLOY.md.
+    ///
+    /// Each connection may have its whole queue full, and three transport
+    /// caps besides. Two are inbound: a fragmented message the websocket
+    /// layer is assembling, and the next fragment's buffer, which it reserves
+    /// in full as soon as that fragment's header arrives. The third is
+    /// outbound: the websocket layer copies every frame it writes into a
+    /// buffer it drains but never shrinks, so a connection that has once been
+    /// sent a full frame keeps that much for the rest of its life, and the
+    /// queue stops counting a frame once it is written. A sync replay holds
+    /// nothing outside the queue while it waits, and retained history is the
+    /// log budget, plus the 56-byte record and allocation of every entry.
+    pub fn worst_case_bytes(&self) -> u64 {
+        const MIB: u64 = 1024 * 1024;
+        let per_conn = self.max_queued_bytes_per_conn as u64 + 3 * self.transport_message_cap() as u64;
+        (BASELINE_MIB + LIMITER_TABLES_MIB) * MIB
+            + self.max_total_log_bytes / 10 * 14
+            + self.max_connections as u64 * per_conn
+    }
 }
+
+/// See `Config::transport_message_cap`.
+const TRANSPORT_SLACK: usize = 8 * 1024;
+/// The process before anyone connects.
+const BASELINE_MIB: u64 = 25;
+/// The rate limiters' tables, every one full.
+const LIMITER_TABLES_MIB: u64 = 32;
 
 /// An onion address as `Onion-Location` needs it: scheme, a v3 address (56
 /// base32 characters), and nothing else. Anything looser is refused rather
@@ -266,6 +313,79 @@ mod tests {
         let (frames, bytes) = (usual.frames_per_conn_per_sec, usual.bytes_per_conn_per_sec);
         usual.settle();
         assert_eq!((usual.frames_per_conn_per_sec, usual.bytes_per_conn_per_sec), (frames, bytes), "the defaults are left alone");
+    }
+
+    /// `deploy/runa.env` and the `MemoryHigh` in `deploy/runa.service` must
+    /// move together, and the queue floor once made the shipped queue setting
+    /// twice what it said, which put the real worst case over `MemoryMax`.
+    #[test]
+    fn the_shipped_deploy_values_fit_under_the_units_memory_high() {
+        let env = include_str!("../../deploy/runa.env");
+        let unit = include_str!("../../deploy/runa.service");
+        let get = |key: &str| -> u64 {
+            env.lines()
+                .find_map(|l| l.strip_prefix(&format!("{key}=")))
+                .unwrap_or_else(|| panic!("{key} is not set in runa.env"))
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let mut c = super::Config {
+            max_total_log_bytes: get("RUNA_MAX_TOTAL_LOG_MB") * 1024 * 1024,
+            max_connections: get("RUNA_MAX_CONNECTIONS") as usize,
+            max_queued_bytes_per_conn: get("RUNA_MAX_QUEUE_KB") as usize * 1024,
+            ..super::Config::default()
+        };
+        let asked = c.max_queued_bytes_per_conn;
+        c.settle();
+        assert_eq!(c.max_queued_bytes_per_conn, asked, "runa.env's queue setting is raised by the floor");
+        let high_mib: u64 = unit
+            .lines()
+            .find_map(|l| l.strip_prefix("MemoryHigh="))
+            .and_then(|v| v.trim().strip_suffix('M'))
+            .expect("MemoryHigh=<n>M in runa.service")
+            .parse()
+            .unwrap();
+        let worst_mib = c.worst_case_bytes() / (1024 * 1024);
+        assert!(worst_mib <= high_mib, "worst case {worst_mib} MiB is over MemoryHigh={high_mib}M");
+    }
+
+    /// The Dockerfile's defaults claim a container size in their comment
+    /// ("suit a <n> MB container"); this holds them to it.
+    #[test]
+    fn the_dockerfile_defaults_fit_the_container_they_claim() {
+        let file = include_str!("../../Dockerfile");
+        let get = |key: &str| -> u64 {
+            file.lines()
+                .find_map(|l| l.trim().strip_prefix("ENV ").unwrap_or(l.trim()).strip_prefix(&format!("{key}=")))
+                .unwrap_or_else(|| panic!("{key} is not set in the Dockerfile"))
+                .trim_end_matches('\\')
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let claim_mb: u64 = file
+            .split("suit a ")
+            .nth(1)
+            .and_then(|rest| rest.split(" MB container").next())
+            .and_then(|n| n.trim().parse().ok())
+            .expect("the Dockerfile says which container size its defaults suit");
+        let mut c = super::Config {
+            max_total_log_bytes: get("RUNA_MAX_TOTAL_LOG_MB") * 1024 * 1024,
+            max_rooms: get("RUNA_MAX_ROOMS") as usize,
+            max_connections: get("RUNA_MAX_CONNECTIONS") as usize,
+            max_queued_bytes_per_conn: get("RUNA_MAX_QUEUE_KB") as usize * 1024,
+            ..super::Config::default()
+        };
+        let asked = c.max_queued_bytes_per_conn;
+        c.settle();
+        assert_eq!(c.max_queued_bytes_per_conn, asked, "the Dockerfile's queue setting is raised by the floor");
+        let worst = c.worst_case_bytes();
+        assert!(
+            worst <= claim_mb * 1024 * 1024,
+            "worst case {} MiB does not fit the {claim_mb} MB container the Dockerfile claims",
+            worst / (1024 * 1024)
+        );
     }
 
     #[test]
