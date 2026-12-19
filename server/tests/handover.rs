@@ -641,3 +641,31 @@ async fn after_the_handover_a_new_socket_is_closed_as_a_restart_and_never_joins(
         assert_eq!(outcome, Ok(Some(1012)), "{name} was not closed as a restart");
     }
 }
+
+/// With no countdown (RUNA_SHUTDOWN_GRACE_SECS=0) the handover runs without
+/// a warning first, and the HTTP side must still stop making and restoring
+/// rooms once it starts, or a room made in the last seconds would end with
+/// the process and nobody would hold a ticket for it.
+#[tokio::test]
+async fn a_handover_without_a_countdown_still_stops_creating_and_restoring_rooms() {
+    let (server, state) = spawn(config(Some(KEY))).await;
+    let k = create_room(&server, json!({ "kind": "idle-peers", "secs": 3600 })).await;
+    let (_a, _) = joined(&server, &k, 1, json!({})).await;
+    state.hand_over().await;
+    let created = reqwest::Client::new()
+        .post(format!("{server}/api/rooms/unlisted"))
+        .json(&json!({
+            "verifier": B64.encode(random::<32>()),
+            "kdf": { "m_kib": 65536, "t": 3, "p": 1, "salt": B64.encode(random::<16>()) },
+            "ttl": { "kind": "idle-peers", "secs": 3600 },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 503, "a room was created after the tickets went out");
+    let other: [u8; 32] = random();
+    assert_eq!(
+        restore(&server, &ticket_for(random(), &other, 30)).await,
+        (503, json!({ "code": "RESTARTING" }))
+    );
+}

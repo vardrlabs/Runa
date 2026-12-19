@@ -128,8 +128,12 @@ impl AppState {
         self.handing_over.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Whether a restart has been announced, or the tickets are already going
+    /// out. The second matters with no countdown (`RUNA_SHUTDOWN_GRACE_SECS=0`),
+    /// where the handover runs without an announcement first: rooms made or
+    /// restored in the last seconds would end with the process, unticketed.
     pub fn is_restarting(&self) -> bool {
-        self.restart_deadline.lock().unwrap().is_some()
+        self.is_handing_over() || self.restart_deadline.lock().unwrap().is_some()
     }
 
     /// What a RESTART_NOTICE says: the seconds left, and whether rooms will

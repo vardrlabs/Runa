@@ -397,13 +397,17 @@ members had shredded.
   newer ticket wins even when the older one's way in still opens the room.
   `issued` is the stopping process's clock in whole seconds, and a ticket
   issued up to 60 s in the future is accepted, so a clock that steps backwards
-  between stops can rank an earlier stop's tickets as newer.
+  between stops can rank an earlier stop's tickets as newer. A tombstone's age
+  is kept on the monotonic clock while a ticket's expiry is read off the wall
+  clock, so a wall clock that steps back by more than about four minutes while
+  a tombstone is alive lets a ticket outlive the tombstone meant to refuse it.
 - A process keeps a tombstone for 15 minutes, longer than any ticket it could
   refuse can still be presented (ten minutes from `issued`, which may be up to
   a minute ahead), and then drops it. Live rooms and tombstones together are
   capped (64 per allowed room, at least 65,536); at the cap the process
-  refuses new rooms and restores with 503 rather than drop a tombstone early,
-  which would let a held ticket undo a shred.
+  refuses new rooms with 503 rather than drop a tombstone early, which would
+  let a held ticket undo a shred. A restore is held only to the cap on live
+  rooms, since the room was live a moment before in the process that stopped.
 - A tombstone lives only in the process that ended the room. If that process
   stops within ten minutes of the stop before it, the next process accepts
   the earlier stop's tickets for a room that was shredded in between, and the

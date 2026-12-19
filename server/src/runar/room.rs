@@ -1881,8 +1881,11 @@ impl RoomRegistry {
                 }
                 // Checked before any entry is held: DashMap's len() takes
                 // every shard's lock, and would deadlock against an entry we
-                // held.
-                if self.at_capacity() {
+                // held. Only the cap on live rooms: the room was live a moment
+                // ago in the process before, so the cap that counts tombstones
+                // too, which keeps new rooms from piling them up, does not
+                // apply, and the total stays bounded by `max_rooms` past it.
+                if self.rooms.len() >= self.max_rooms {
                     return Err(RestoreError::AtCapacity);
                 }
             }
@@ -3687,6 +3690,28 @@ mod newest_ticket_tests {
         assert!(matches!(make(&reg), Err(CreateError::AtCapacity)));
         reg.expire_tombstones(ended + TOMBSTONE_LIFETIME + Duration::from_secs(1));
         assert!(make(&reg).is_ok(), "expired tombstones did not make room");
+    }
+
+    /// A restore is held only to the cap on live rooms, not the cap that
+    /// counts tombstones too: the room was live a moment ago in the process
+    /// before, and the total stays bounded by `max_rooms` beyond the cap.
+    #[test]
+    fn a_full_tombstone_table_still_lets_a_room_come_back_from_its_ticket() {
+        let reg = RoomRegistry::with_tombstone_cap(8, 4);
+        let make = |reg: &RoomRegistry| {
+            reg.create_unlisted(
+                Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, false, [1u8; 32], 65536, 3, 1, test_salt(), None,
+                1 << 20, 5, 8,
+            )
+        };
+        let a = make(&reg).unwrap();
+        let b = make(&reg).unwrap();
+        reg.remove_exact(&a).unwrap();
+        reg.remove_exact(&b).unwrap();
+        let _c = make(&reg).unwrap();
+        let _d = make(&reg).unwrap();
+        assert!(matches!(make(&reg), Err(CreateError::AtCapacity)));
+        assert!(matches!(restore(&reg, [0x61u8; 16], [1u8; 32], 1_000), RestoreOutcome::Restored(_)));
     }
 
     /// What was meant for a replaced room stays with it (audit S6): its
