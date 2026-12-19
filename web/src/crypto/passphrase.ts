@@ -491,10 +491,28 @@ export interface PassphraseVerdict {
 /// recognise is scored as random characters. It stops the patterns people
 /// reach for; it cannot promise a typed passphrase is as strong as it scores.
 export function estimatePassphrase(passphrase: string): PassphraseVerdict {
+  const typed = passphrase.trim().slice(0, MAX_INPUT);
   // Compatibility forms folded (full-width "ｐａｓｓ" reads as "pass"), for the
   // estimate only: the passphrase itself, and what the key is derived from,
-  // stay exactly as typed.
-  const trimmed = passphrase.normalize("NFKC").trim().slice(0, MAX_INPUT);
+  // stay exactly as typed. The lower of the two scores counts, because NFKC
+  // also expands some single characters into many ("ﷺ" into eighteen), which
+  // must not buy eighteen characters' worth of bits.
+  const folded = passphrase.normalize("NFKC").trim().slice(0, MAX_INPUT);
+  let bits = scoreText(typed);
+  if (folded !== typed) bits = Math.min(bits, scoreText(folded));
+
+  const tokens = typed.length ? typed.split(/[\s-]+/).filter(Boolean) : [];
+  const dicewareWords =
+    tokens.length > 0 && tokens.every((t) => /^[a-z]+$/.test(t) && LIST.has(t)) ? new Set(tokens).size : 0;
+  return {
+    ok: bits >= MIN_PASSPHRASE_BITS,
+    bits: Math.round(bits),
+    dicewareWords,
+  };
+}
+
+/// The estimate for one form of the passphrase, already trimmed.
+function scoreText(trimmed: string): number {
   const tokens = trimmed.length ? trimmed.split(/[\s-]+/).filter(Boolean) : [];
   let pool = 0;
   for (const p of CHAR_POOLS) if (p.re.test(trimmed)) pool += p.size;
@@ -505,14 +523,7 @@ export function estimatePassphrase(passphrase: string): PassphraseVerdict {
   // "the_cat_sat_on_the_mat" is the same guess as "the cat sat on the mat".
   const apart = pulledApart(trimmed);
   if (apart) bits = Math.min(bits, new Phrase(charBits, true).bits(apart.tokens) + apart.bits);
-
-  const dicewareWords =
-    tokens.length > 0 && tokens.every((t) => /^[a-z]+$/.test(t) && LIST.has(t)) ? new Set(tokens).size : 0;
-  return {
-    ok: bits >= MIN_PASSPHRASE_BITS,
-    bits: Math.round(bits),
-    dicewareWords,
-  };
+  return bits;
 }
 
 /// Whether a person can type this passphrase back exactly as it is shown: in

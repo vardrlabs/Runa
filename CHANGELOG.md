@@ -282,7 +282,8 @@ section, so this file is not documentation of the release, it is part of it.
   capitals, l33t spellings and digits or symbols around them. When a phrase's
   pieces look like words, it also scores it with the words pulled apart at
   marks, underscores, capitals and digits, and keeps the lower score. It reads
-  full-width letters as ordinary ones for the estimate. It's still an estimate
+  full-width letters as ordinary ones for the estimate, and keeps the lower of
+  that score and the score of what was typed. It's still an estimate
   without a full dictionary. A famous phrase of ordinary words can pass, and
   so can a phrase with pieces that don't look like words to it, such as a name
   in mixed case or an abbreviation beside a single word, or a l33t spelling of

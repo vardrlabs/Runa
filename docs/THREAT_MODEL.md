@@ -548,8 +548,9 @@ chooses a new one, and every member's tab checks a new passphrase it receives
 in a removal commit against the same estimate (`web/src/crypto/passphrase.ts`).
 The estimate is a heuristic, not a measurement, and it errs low. It reads
 full-width and other compatibility forms as the ordinary characters (Unicode
-NFKC), for the estimate only; the key is derived from the passphrase exactly
-as typed. It splits the passphrase into words at spaces and hyphens. A word
+NFKC), for the estimate only, and keeps the lower of that score and the score
+of the passphrase as typed, since NFKC also expands some single characters
+into many; the key is derived from the passphrase exactly as typed. It splits the passphrase into words at spaces and hyphens. A word
 from the 2048-word list Generate draws from is worth 11 bits, so five
 different ones, which is what Generate makes, score 55 and always pass. A word
 repeated counts once. A word of letters in one case, or with only its first

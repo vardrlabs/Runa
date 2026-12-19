@@ -349,6 +349,17 @@ describe("second review of the rewritten check", () => {
     }
   });
 
+  it("never scores a character higher for what NFKC expands it to", () => {
+    // One or a few typed characters that expand to many: the score of the
+    // passphrase as typed is kept when it is lower.
+    for (const p of ["\ufdfa", "\ufdfa\ufdfb", "\u2474\u2475\u2476\u2477\u2478", "\u3300\u3301\u3302", "\u0645\u062d\u0645\u062f \ufdfa"]) {
+      expect(estimatePassphrase(p).ok, p).toBe(false);
+    }
+    expect(estimatePassphrase("\ufdfa").bits).toBeLessThan(20);
+    // Folding still lowers what it should.
+    expect(estimatePassphrase("\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44\uff11\uff12\uff13").bits).toBeLessThan(20);
+  });
+
   it("reads full-width letters and digits as the ordinary ones, for the estimate only", () => {
     for (const p of [
       "\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44\uff11\uff12\uff13",
