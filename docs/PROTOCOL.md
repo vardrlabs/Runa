@@ -638,12 +638,16 @@ members had shredded.
   any other ticket, keeps it across a JOIN_ACK with the same `log_id`, and
   presents it before its next JOIN as above, so after a crash the members
   who stayed hold a ticket newer than one a removed member kept from the
-  restart before. Every ticket a process issues for one room has an
-  `issued` later than any the room has had, one second later if the clock
-  has not moved on, and a process compares a ticket with the newest one the
-  room has had, not only the one it was restored from: a ticket issued at or
-  before it neither replaces the live room (200) nor brings back a room that
-  ended here. A room made in this process has had no ticket, so a commit in
+  restart before. Tickets rank by `issued`, then by `seq`, a count that a
+  ticket carries only when the room has already had one in the same second
+  (left out when 0). Every ticket a process issues for one room ranks above
+  any the room has had, and `issued` is never set ahead of the clock to get
+  there: before review R1 (December 2026) each ticket in the same second
+  took the next second, so eighty fast link changes put `issued` 80 s ahead,
+  and the next process refused the handover ticket as from the future. A
+  process compares a ticket with the newest one the room has had, not only
+  the one it was restored from: a ticket ranked at or below it neither
+  replaces the live room (200) nor brings back a room that ended here. A room made in this process has had no ticket, so a commit in
   it hands out none.
 - A tombstone lives only in the process that ended the room. If that process
   stops within ten minutes of the stop before it, the next process accepts

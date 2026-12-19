@@ -484,6 +484,7 @@ pub async fn restore_room(
         ticket.epoch,
         ticket.root_epoch,
         ticket.issued,
+        ticket.seq,
     ) {
         Ok(RestoreOutcome::Restored(_)) => {
             // A valid ticket is not a guess; see the refund after a join.

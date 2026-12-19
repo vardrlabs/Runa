@@ -639,7 +639,7 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   minutes with nobody from the second stop presenting in between. Tickets are
   ordered by the server's clock in whole seconds, so two stops within the
   same second count as one; tickets one process issues for one room are
-  always strictly ordered, a second apart if need be. If the clock steps
+  always strictly ordered, by a count within the second. If the clock steps
   backwards between two stops (a time correction, or a virtual machine
   restored or moved), the earlier stop's tickets rank as the newer ones and
   win, and a ticket stamped up to 60 seconds in the future is still

@@ -722,13 +722,13 @@ pub struct Room {
     /// or 0 for a room made in this process (audit S6). A ticket issued later
     /// replaces the room; one issued at the same moment or before does not.
     restored_from: AtomicU64,
-    /// The newest `issued` any ticket for this room has carried: the one it
-    /// was restored from, and every one this process has issued for it
-    /// since, or 0 for a room made here that has had none (audit T1). A
-    /// ticket issued at or before it describes this room as it was, never a
-    /// later state, so it neither replaces the room nor brings it back once
-    /// it has ended here. Moved only under `epochs`, so tickets issued for
-    /// one room are strictly ordered.
+    /// The rank (`ticket::rank`: `issued`, then `seq`) of the newest ticket
+    /// this room has had: the one it was restored from, and every one this
+    /// process has issued for it since, or 0 for a room made here that has
+    /// had none (audit T1). A ticket ranked at or below it describes this
+    /// room as it was, never a later state, so it neither replaces the room
+    /// nor brings it back once it has ended here. Moved only under `epochs`,
+    /// so tickets issued for one room are strictly ordered.
     newest_ticket: AtomicU64,
     /// Set once a newer ticket has replaced this room in the registry. Its
     /// connections are closed as a restart, and nobody can join it again.
@@ -1107,20 +1107,20 @@ impl Room {
         self.restored_from.load(Ordering::SeqCst)
     }
 
-    /// The newest `issued` any ticket for this room has carried, 0 if none.
+    /// The rank of the newest ticket this room has had, 0 if none.
     pub fn newest_ticket(&self) -> u64 {
         self.newest_ticket.load(Ordering::SeqCst)
     }
 
-    /// The `issued` for a ticket this room hands out now: the wall clock, or
-    /// one second past the newest ticket the room has had if that is not
-    /// later, so two tickets issued in the same second still rank. Call under
-    /// the `epochs` guard (`_epochs` is the proof), so tickets for one room
-    /// are ordered as the states they describe.
-    fn next_ticket_issued(&self, _epochs: &Epochs, now: u64) -> u64 {
-        let issued = now.max(self.newest_ticket().saturating_add(1));
-        self.newest_ticket.store(issued, Ordering::SeqCst);
-        issued
+    /// The `issued` and `seq` for a ticket this room hands out now, ranked
+    /// above every ticket it has had (`ticket::next_after`), without setting
+    /// `issued` ahead of the clock (review R1). Call under the `epochs`
+    /// guard (`_epochs` is the proof), so tickets for one room are ordered
+    /// as the states they describe.
+    fn next_ticket_issued(&self, _epochs: &Epochs, now: u64) -> (u64, u32) {
+        let (issued, seq) = crate::runar::ticket::next_after(self.newest_ticket(), now);
+        self.newest_ticket.store(crate::runar::ticket::rank(issued, seq), Ordering::SeqCst);
+        (issued, seq)
     }
 
     /// Whether a ticket this room has had could still be presented at `now`
@@ -1130,7 +1130,8 @@ impl Room {
     /// does a commit hand the members who stayed a newer one (audit T1).
     fn ticket_outstanding(&self, now: u64) -> bool {
         let newest = self.newest_ticket();
-        newest != 0 && now < newest.saturating_add(crate::runar::ticket::TICKET_LIFETIME_SECS + 60)
+        newest != 0
+            && now < crate::runar::ticket::rank_issued(newest).saturating_add(crate::runar::ticket::TICKET_LIFETIME_SECS + 60)
     }
 
     /// Whether a newer ticket has replaced this room (audit S6).
@@ -1183,9 +1184,10 @@ impl Room {
     /// way in, refusing the new key they hold. Lock order: this takes
     /// `epochs` alone, as the first lock of a step or a commit.
     ///
-    /// Also returns the `issued` the ticket carries: `now`, or later if the
-    /// room has had a ticket this second (`next_ticket_issued`).
-    pub fn ticket_access(&self, now: u64) -> (AccessView, Option<zeroize::Zeroizing<[u8; 32]>>, u64) {
+    /// Also returns the `issued` and `seq` the ticket carries
+    /// (`next_ticket_issued`).
+    #[allow(clippy::type_complexity)]
+    pub fn ticket_access(&self, now: u64) -> (AccessView, Option<zeroize::Zeroizing<[u8; 32]>>, (u64, u32)) {
         let mut epochs = self.epochs.lock().unwrap();
         epochs.handed_over = true;
         let verifier = epochs.access.verifier.as_ref().map(|v| zeroize::Zeroizing::new(*v.expose_secret()));
@@ -1682,8 +1684,8 @@ impl Room {
         let wall = unix_now();
         let ticket = match restart_key {
             Some(key) if self.ticket_outstanding(wall) => {
-                let issued = self.next_ticket_issued(&epochs, wall);
-                crate::runar::ticket::issue_with(key, self, &epochs.view(), &r.verifier, issued)
+                let (issued, seq) = self.next_ticket_issued(&epochs, wall);
+                crate::runar::ticket::issue_with(key, self, &epochs.view(), &r.verifier, issued, seq)
                     .map(|t| crate::bifrost::restart_ticket(self.id, &t))
             }
             _ => None,
@@ -2212,9 +2214,9 @@ pub const TOMBSTONE_BYTES: u64 = 160;
 /// could still be presented.
 struct Tombstone {
     at: std::time::Instant,
-    /// The ended room's `newest_ticket`: the newest `issued` any ticket for
-    /// it carried, or 0 for a room made here that had none, which refuses
-    /// every ticket. A ticket issued after it describes a later state than
+    /// The ended room's `newest_ticket`: the rank of the newest ticket it
+    /// had, or 0 for a room made here that had none, which refuses every
+    /// ticket. A ticket issued after it describes a later state than
     /// the one that was ended here, and brings the room back like it would
     /// replace the live room (audit S6). One issued at or before it is
     /// refused, the tickets this process handed out after a commit included
@@ -2481,6 +2483,7 @@ impl RoomRegistry {
         epoch: u32,
         root_epoch: u32,
         issued: u64,
+        seq: u32,
     ) -> Result<RestoreOutcome, RestoreError> {
         if let Some(n) = name {
             names::validate(n).map_err(|_| RestoreError::NameInvalid)?;
@@ -2490,6 +2493,8 @@ impl RoomRegistry {
         if issued == 0 {
             return Err(RestoreError::Retired);
         }
+        // Tickets rank by `issued`, then `seq` (review R1).
+        let rank = crate::runar::ticket::rank(issued, seq);
         // Against the newest ticket the live room has had, not only the one
         // it came back from: after a commit the room hands its members a
         // newer one (audit T1), and a member presenting it on a reconnect
@@ -2500,14 +2505,14 @@ impl RoomRegistry {
                 (RoomClass::Unlisted, None) => true,
                 _ => false,
             };
-            live.restored_from() != 0 && issued > live.newest_ticket() && same_class
+            live.restored_from() != 0 && rank > live.newest_ticket() && same_class
         };
         match self.get(&id) {
             Some(live) if !supersedes(&live) => return Ok(RestoreOutcome::AlreadyLive),
             Some(_) => {}
             None => {
                 if let Some(t) = self.retired.get(&id) {
-                    if t.newest == 0 || issued <= t.newest {
+                    if t.newest == 0 || rank <= t.newest {
                         return Err(RestoreError::Retired);
                     }
                 }
@@ -2547,7 +2552,7 @@ impl RoomRegistry {
             .store(ttl_extension_secs.min(MAX_TTL_EXTENSION_SECS), Ordering::SeqCst);
         room.restore_epochs(epoch, root_epoch);
         room.restored_from.store(issued, Ordering::SeqCst);
-        room.newest_ticket.store(issued, Ordering::SeqCst);
+        room.newest_ticket.store(rank, Ordering::SeqCst);
         match self.rooms.entry(id) {
             dashmap::mapref::entry::Entry::Vacant(slot) => {
                 // Checked again under the entry. The check above ran with no
@@ -2556,7 +2561,7 @@ impl RoomRegistry {
                 // `remove_exact` writes the tombstone under this same entry,
                 // so it is either here now or the room is still live. Lock
                 // order: `rooms`, then `retired`, as in `remove_exact`.
-                if self.retired.get(&id).is_some_and(|t| t.newest == 0 || issued <= t.newest) {
+                if self.retired.get(&id).is_some_and(|t| t.newest == 0 || rank <= t.newest) {
                     return Err(RestoreError::Retired);
                 }
                 if let Some(n) = name {
@@ -2590,7 +2595,7 @@ impl RoomRegistry {
         }
         // Restored over a tombstone from an older state: the tombstone no
         // longer describes anything.
-        self.retired.remove_if(&id, |_, t| t.newest < issued);
+        self.retired.remove_if(&id, |_, t| t.newest < rank);
         Ok(RestoreOutcome::Restored(room))
     }
 
@@ -2761,7 +2766,9 @@ impl RoomRegistry {
                 if t.at != at {
                     return false;
                 }
-                if t.newest != 0 && wall < t.newest.saturating_add(crate::runar::ticket::TICKET_LIFETIME_SECS) {
+                if t.newest != 0
+                    && wall < crate::runar::ticket::rank_issued(t.newest).saturating_add(crate::runar::ticket::TICKET_LIFETIME_SECS)
+                {
                     t.at = now;
                     keep = true;
                     return false;
@@ -4785,6 +4792,54 @@ mod evict_tests {
         h.set(WireCode::RateLimited);
         assert_eq!(h.get(), Some(WireCode::ProtocolError), "any other code is read as a protocol error");
     }
+
+    /// Review R1. Each ticket a room issues must rank above the last, and
+    /// it used to get there by borrowing a second from the future each time:
+    /// eighty fast link changes in a carried-over room put `issued` eighty
+    /// seconds ahead of the clock, and the next process refused the handover
+    /// ticket as from the future, ending the room. Tickets issued in the same
+    /// second now count up a sequence number instead.
+    #[test]
+    fn eighty_fast_link_changes_do_not_push_issued_ahead_of_the_clock() {
+        const KEY: crate::runar::ticket::RestartKey = crate::runar::ticket::RestartKey([0x42; 32]);
+        let reg = RoomRegistry::new();
+        let start = unix_now();
+        let RestoreOutcome::Restored(r) = reg
+            .restore(
+                [6u8; 16], None, start, Ttl::default(), 0, false, hash_auth_key(&OLD_AUTH), 65536, 3, 1,
+                test_salt(), None, 1 << 20, 5, 8, 0, 0, start, 0,
+            )
+            .unwrap()
+        else {
+            panic!("restored")
+        };
+        let mut a = member(&r, 1, true);
+        let mut b = member(&r, 2, true);
+        let mut ranks = Vec::new();
+        let none = Bytes::new();
+        for at in 0..80u32 {
+            r.note_evict_request(a.id);
+            let rr = reroot(at, None, &[(&a, 1), (&b, 2)]);
+            r.commit_eviction(&rr, Instant::now(), &Bytes::from(vec![0u8; 40]), a.id, &none, &none, Some(&KEY))
+                .expect("the commit lands");
+            let mut ticket = None;
+            while let Ok(f) = a.rx.try_recv() {
+                if f[3] == crate::bifrost::frame::FT_RESTART_TICKET {
+                    ticket = Some(f);
+                }
+            }
+            while b.rx.try_recv().is_ok() {}
+            let f = ticket.expect("a ticket after each commit");
+            let body: serde_json::Value = serde_json::from_slice(&f[32..]).unwrap();
+            let t = crate::runar::ticket::open(&KEY, body["ticket"].as_str().unwrap(), unix_now()).expect("opens");
+            assert!(t.issued <= unix_now() + 5, "commit {at}: issued {} s ahead of the clock", t.issued - unix_now());
+            ranks.push(t.rank());
+        }
+        assert!(ranks.windows(2).all(|w| w[0] < w[1]), "the tickets do not rank in the order they were issued");
+        let handover = crate::runar::ticket::issue(&KEY, &r, unix_now()).unwrap();
+        let opened = crate::runar::ticket::open(&KEY, &handover, unix_now()).expect("the next process takes the handover ticket");
+        assert!(opened.rank() > *ranks.last().unwrap(), "the handover ticket does not outrank the last commit's");
+    }
 }
 
 #[cfg(test)]
@@ -4885,6 +4940,7 @@ mod newest_ticket_tests {
             0,
             0,
             issued,
+            0,
         )
         .unwrap()
     }
@@ -4914,7 +4970,7 @@ mod newest_ticket_tests {
             barrier.wait();
             let outcome = reg.restore(
                 id, None, unix_now(), Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, 0, false, [1u8; 32],
-                65536, 3, 1, test_salt(), None, 1 << 20, 5, 8, 0, 0, 1_000,
+                65536, 3, 1, test_salt(), None, 1 << 20, 5, 8, 0, 0, 1_000, 0,
             );
             assert!(remover.join().unwrap());
             if matches!(outcome, Ok(RestoreOutcome::Restored(_))) {
@@ -4950,7 +5006,7 @@ mod newest_ticket_tests {
             barrier.wait();
             let _ = reg.restore(
                 id, None, unix_now(), Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, 0, false, [1u8; 32],
-                65536, 3, 1, test_salt(), None, 1 << 20, 5, 8, 0, 0, 1_000,
+                65536, 3, 1, test_salt(), None, 1 << 20, 5, 8, 0, 0, 1_000, 0,
             );
             first.join().unwrap();
             if let Some(room) = reg.get(&id) {
@@ -4983,7 +5039,7 @@ mod newest_ticket_tests {
         assert!(matches!(
             reg.restore(
                 id, None, unix_now(), Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, 0, false, [1u8; 32],
-                65536, 3, 1, test_salt(), None, 1 << 20, 5, 8, 0, 0, 1_000,
+                65536, 3, 1, test_salt(), None, 1 << 20, 5, 8, 0, 0, 1_000, 0,
             ),
             Err(RestoreError::Retired)
         ));
@@ -5013,7 +5069,7 @@ mod newest_ticket_tests {
             matches!(
                 reg.restore(
                     id, None, unix_now(), Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, 0, false, [1u8; 32],
-                    65536, 3, 1, test_salt(), None, 1 << 20, 5, 8, 0, 0, issued,
+                    65536, 3, 1, test_salt(), None, 1 << 20, 5, 8, 0, 0, issued, 0,
                 ),
                 Err(RestoreError::Retired)
             ),

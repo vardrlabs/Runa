@@ -1198,7 +1198,9 @@ async fn after_a_removal_in_a_carried_over_room_the_members_who_stayed_hold_the_
     let body2 = c2.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
     propose_and_commit(&k, &mut a, 1, &body2).await;
     let m2 = ticket_of(&next_ft(&mut a.ws, 0x16).await);
-    assert!(ticket_body(&m2)["issued"].as_u64() > body_m["issued"].as_u64(), "two commits in one second gave equal tickets");
+    // Ranked by `issued`, then `seq` (review R1).
+    let rank = |b: &Value| (b["issued"].as_u64().unwrap(), b["seq"].as_u64().unwrap_or(0));
+    assert!(rank(&ticket_body(&m2)) > rank(&body_m), "two commits in one second gave equal tickets");
 
     // P2 crashes. On P3 the removed member presents its old ticket first, and
     // its room stands only until a member who stayed presents theirs.

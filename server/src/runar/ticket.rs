@@ -88,6 +88,59 @@ pub struct Ticket {
     pub root_epoch: u32,
     pub issued: u64,
     pub expires: u64,
+    /// Counts up among tickets one process issues for one room within the
+    /// same second (review R1). Left out when 0, so a ticket that needs none
+    /// reads exactly as before. Covered by the HMAC like every other field.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seq: u32,
+}
+
+impl Ticket {
+    /// Where this ticket stands among the room's tickets: by `issued`, then
+    /// by `seq` (review R1).
+    pub fn rank(&self) -> u64 {
+        rank(self.issued, self.seq)
+    }
+}
+
+/// Bits of a rank that hold `seq`. A room would need more than 16 million
+/// tickets in one second to fill them.
+const SEQ_BITS: u32 = 24;
+const SEQ_MAX: u32 = (1 << SEQ_BITS) - 1;
+
+/// A ticket's rank: `issued`, then `seq`, packed into one `u64` so a room can
+/// keep its newest in an atomic. Unix seconds stay far below 2^40.
+pub fn rank(issued: u64, seq: u32) -> u64 {
+    (issued.min((1 << (64 - SEQ_BITS)) - 1) << SEQ_BITS) | u64::from(seq.min(SEQ_MAX))
+}
+
+/// The `issued` part of a rank.
+pub fn rank_issued(rank: u64) -> u64 {
+    rank >> SEQ_BITS
+}
+
+/// The ticket that comes after the one ranked `newest`, issued at `now`:
+/// this second with `seq` 0 once the clock has moved past the newest
+/// ticket's second, and otherwise the newest ticket's second with the next
+/// `seq`. `issued` is never set ahead of the clock to make room (review R1:
+/// borrowing a second per ticket let eighty fast link changes push it 80 s
+/// ahead, and the next process refused the handover ticket as from the
+/// future). It is ahead only if the newest ticket already was, which the
+/// process that restored it allowed for up to a minute.
+pub fn next_after(newest: u64, now: u64) -> (u64, u32) {
+    let issued = rank_issued(newest);
+    let seq = (newest & u64::from(SEQ_MAX)) as u32;
+    if newest == 0 || now > issued {
+        (now, 0)
+    } else if seq < SEQ_MAX {
+        (issued, seq + 1)
+    } else {
+        (issued + 1, 0)
+    }
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -117,18 +170,18 @@ pub fn ttl_kind_name(kind: TtlKind) -> &'static str {
 /// nothing the server creates today lacks, and which could not be rejoined.
 ///
 /// For the handover as the process stops: reading the room's way in for it
-/// stops the room moving (`Room::ticket_access`). `issued` is `now`, or one
-/// second past the room's newest ticket if that is not earlier.
+/// stops the room moving (`Room::ticket_access`). `issued` and `seq` rank it
+/// above every ticket the room has had (`next_after`).
 pub fn issue(key: &RestartKey, room: &Room, now: u64) -> Option<String> {
-    let (view, verifier, issued) = room.ticket_access(now);
-    issue_with(key, room, &view, verifier.as_ref()?, issued)
+    let (view, verifier, (issued, seq)) = room.ticket_access(now);
+    issue_with(key, room, &view, verifier.as_ref()?, issued, seq)
 }
 
 /// A ticket for `room` with the way in `view` and `verifier` as read under
-/// the room's `epochs` guard by the caller, issued at `issued`. A commit
+/// the room's `epochs` guard by the caller, issued at `issued` with `seq`. A commit
 /// uses this for the ticket it hands the members who stayed (audit T1),
 /// which leaves the room free to move.
-pub fn issue_with(key: &RestartKey, room: &Room, view: &AccessView, verifier: &[u8; 32], issued: u64) -> Option<String> {
+pub fn issue_with(key: &RestartKey, room: &Room, view: &AccessView, verifier: &[u8; 32], issued: u64, seq: u32) -> Option<String> {
     let body = Ticket {
         v: 1,
         id: hex::encode(room.id),
@@ -151,6 +204,7 @@ pub fn issue_with(key: &RestartKey, room: &Room, view: &AccessView, verifier: &[
         root_epoch: view.root_epoch,
         issued,
         expires: issued.saturating_add(TICKET_LIFETIME_SECS),
+        seq,
     };
     let json = serde_json::to_vec(&body).ok()?;
     let tag = mac(key, &json).finalize().into_bytes();
@@ -251,6 +305,20 @@ mod tests {
         json["ttl_secs"] = serde_json::json!(720 * 3600);
         let forged = format!("{}.{}", B64U.encode(serde_json::to_vec(&json).unwrap()), tag);
         assert_eq!(open(&KEY, &forged, 2_010), Err(TicketError::BadSignature));
+    }
+
+    /// Review R1: tickets in the same second count up `seq`; one that needs
+    /// none carries no `seq` at all, so it reads exactly as before.
+    #[test]
+    fn tickets_in_one_second_rank_by_seq_and_a_first_one_carries_none() {
+        assert_eq!(next_after(0, 2_000), (2_000, 0));
+        assert_eq!(next_after(rank(2_000, 0), 2_000), (2_000, 1));
+        assert_eq!(next_after(rank(2_000, 7), 2_001), (2_001, 0));
+        assert_eq!(next_after(rank(2_060, 0), 2_000), (2_060, 1), "never further ahead than the newest already was");
+        assert!(rank(2_000, 1) > rank(2_000, 0) && rank(2_001, 0) > rank(2_000, SEQ_MAX));
+        let t = issue(&KEY, &room(RoomClass::Unlisted), 2_000).unwrap();
+        let json = B64U.decode(t.split_once('.').unwrap().0).unwrap();
+        assert!(!String::from_utf8(json).unwrap().contains("seq"));
     }
 
     #[test]
