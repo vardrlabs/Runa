@@ -138,6 +138,66 @@ impl DropFlag {
     }
 }
 
+/// The restart ticket a connection is handed as the process stops
+/// (amendment I), kept apart from its queue (audit T2). It used to go to the
+/// back of the queue, so a member on a slow link behind a backlog (someone's
+/// flood, or just a large paste) was still being sent the backlog when the
+/// process exited, and never got it. At a handover the backlog is worthless:
+/// the room on the next process starts empty and every page sends its whole
+/// copy again. So the connection's writer takes the ticket ahead of anything
+/// queued, throws the queue away, and says once the ticket is written, which
+/// is what the handover counts. Shared between the room's `PeerTx` and the
+/// connection, like `CloseFlag`.
+#[derive(Clone, Default)]
+pub struct TicketSlot(std::sync::Arc<TicketSlotState>);
+
+#[derive(Default)]
+struct TicketSlotState {
+    frame: Mutex<Option<Bytes>>,
+    /// `SLOT_EMPTY`, `SLOT_PENDING` or `SLOT_WRITTEN`.
+    state: std::sync::atomic::AtomicU8,
+    wake: tokio::sync::Notify,
+}
+
+const SLOT_EMPTY: u8 = 0;
+const SLOT_PENDING: u8 = 1;
+const SLOT_WRITTEN: u8 = 2;
+
+impl TicketSlot {
+    /// Resolves once a ticket has been put in the slot, and at once if one
+    /// already has.
+    pub async fn handed(&self) {
+        loop {
+            let wake = self.0.wake.notified();
+            if self.0.state.load(Ordering::SeqCst) != SLOT_EMPTY {
+                return;
+            }
+            wake.await;
+        }
+    }
+
+    /// The ticket, for the writer, once.
+    pub fn take(&self) -> Option<Bytes> {
+        self.0.frame.lock().unwrap().take()
+    }
+
+    /// The writer has written the ticket to the socket.
+    pub fn mark_written(&self) {
+        self.0.state.store(SLOT_WRITTEN, Ordering::SeqCst);
+    }
+
+    /// Whether the writer has written the ticket.
+    pub fn is_written(&self) -> bool {
+        self.0.state.load(Ordering::SeqCst) == SLOT_WRITTEN
+    }
+
+    fn put(&self, frame: Bytes) {
+        *self.0.frame.lock().unwrap() = Some(frame);
+        let _ = self.0.state.compare_exchange(SLOT_EMPTY, SLOT_PENDING, Ordering::SeqCst, Ordering::SeqCst);
+        self.0.wake.notify_waiters();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RosterEntry {
     pub peer_id: [u8; 16],
@@ -201,6 +261,8 @@ pub struct PeerTx {
     close: CloseFlag,
     /// See `DropFlag`.
     dropped: DropFlag,
+    /// See `TicketSlot`.
+    ticket: TicketSlot,
 }
 
 impl PeerTx {
@@ -212,7 +274,13 @@ impl PeerTx {
             indexed: false,
             close: CloseFlag::default(),
             dropped: DropFlag::default(),
+            ticket: TicketSlot::default(),
         }
+    }
+
+    /// The slot the restart ticket arrives in, for the connection's writer.
+    pub fn ticket_slot(&self) -> TicketSlot {
+        self.ticket.clone()
     }
 
     /// The flag the room sets when it drops this connection, for the
@@ -283,18 +351,22 @@ impl PeerTx {
         true
     }
 
-    /// A frame the peer must have (a restart ticket): waits for room in the
-    /// whole queue instead of dropping it on the floor. Gives up once the
-    /// reader has clearly stopped draining.
-    pub async fn send_backpressured(&self, frame: Bytes) -> Result<(), PeerBacklogged> {
-        for _ in 0..600 {
-            match self.try_send(frame.clone()) {
-                Ok(()) => return Ok(()),
-                Err(_) if self.tx.is_closed() => return Err(PeerBacklogged),
-                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+    /// Hand this connection its restart ticket, ahead of everything queued
+    /// for it (see `TicketSlot`), and wait up to `wait` for its writer to
+    /// write it. True once the ticket is written; false if the writer has
+    /// gone, or has not got there in time.
+    pub async fn hand_ticket(&self, frame: Bytes, wait: Duration) -> bool {
+        self.ticket.put(frame);
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if self.ticket.is_written() {
+                return true;
             }
+            if self.tx.is_closed() || tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        Err(PeerBacklogged)
     }
 
     /// Bytes `try_send_lossy` would still take, charge included: what is
@@ -3526,7 +3598,7 @@ mod queue_tests {
         let peer = PeerTx::new(tx, 1 << 20);
         drop(rx);
         assert!(peer.try_send(Bytes::from_static(b"x")).is_err());
-        assert!(peer.send_backpressured(Bytes::from_static(b"x")).await.is_err());
+        assert!(!peer.hand_ticket(Bytes::from_static(b"x"), Duration::from_secs(2)).await);
     }
 }
 

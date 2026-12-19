@@ -553,14 +553,25 @@ members had shredded.
   anyone has restored the room.
 - Only members connected when the process stopped are handed tickets. A room
   with nobody in it at that moment still ends, as before.
-- Every ticket is issued first, then all of them are sent at once. The
-  process waits up to 2 s for any member whose outbound queue has no room for
-  its ticket, all such members at the same time, so the whole handover takes
-  at most that long however many members are slow. A member whose queue stays
-  full that long gets no ticket and ends with the process. Before the fix for
-  audit S4 (December 2026) members were waited for one at a time, so members
-  whose queues were kept full could delay every room after theirs past the
-  service's stop timeout.
+- Every ticket is issued first, then all of them are handed out at once. A
+  ticket does not join the back of its member's outbound queue: the
+  connection's writer takes it next, ahead of everything queued, and throws
+  the queue away, since the room on the next process starts empty and every
+  page sends its whole copy again. A frame the socket has already begun to
+  take is finished first, so no frame is cut, and what the operating system
+  has already buffered for the socket still arrives ahead of the ticket. The
+  process waits up to 2 s for the writers to write the tickets, all members at
+  the same time, so the whole handover takes at most that long however many
+  members are slow, and a room counts as handed over once a writer has
+  written one of its tickets. A writer that has not got there by then keeps
+  trying while the process waits up to 3 s for connections to close. Before
+  the fix for audit S4 (December 2026) members were waited for one at a time,
+  so members whose queues were kept full could delay every room after theirs
+  past the service's stop timeout. Before the fix for audit T2 (December 2026)
+  the ticket went to the back of the queue, so a member on a slow link behind
+  a backlog (someone else's flood, or a large paste) was still being sent the
+  backlog when the process exited and got no ticket, while the handover
+  counted the room as handed over because the ticket had been queued.
 - Tickets are bearer tokens for recreating a room, not for entering one: the
   restored room holds the old verifier, so joining still takes the key.
 - The newest ticket wins (audit S6, December 2026). A process remembers the

@@ -71,9 +71,9 @@ impl AppState {
     }
 }
 
-/// The longest the restart handover waits for any one member's queue to take
-/// its ticket. Every member is waited for at the same time, so this is also
-/// the longest the handover waits in all.
+/// The longest the restart handover waits for any one member's writer to
+/// write its ticket. Every member is waited for at the same time, so this is
+/// also the longest the handover waits in all.
 pub const TICKET_SEND_WAIT: Duration = Duration::from_secs(2);
 
 /// How often per-client limiter state that no longer limits anything is
@@ -168,16 +168,24 @@ impl AppState {
     ///
     /// Issued at the very end, not with the warning: a room shredded during
     /// the countdown must not leave its members holding a way to bring it
-    /// back. Sent with backpressure rather than dropped on a full queue: a
-    /// member who misses theirs can still rejoin once another has restored
-    /// the room, but a room nobody got a ticket for is gone.
+    /// back.
     ///
-    /// Every ticket is issued first, then all of them are sent at once, each
-    /// member waited for up to `TICKET_SEND_WAIT`, so the whole handover takes
-    /// at most that long however many members are slow (audit S4). It used to
-    /// wait for each member in turn, and members whose queues were kept full
-    /// cost two seconds each, so a room of them kept every room after it
-    /// waiting past the deploy's stop timeout.
+    /// Each ticket goes ahead of everything queued for its member, and what
+    /// was queued is thrown away (`runar::room::TicketSlot`, audit T2): the
+    /// room on the next process starts empty and every page sends its whole
+    /// copy again. Behind a backlog, a member on a slow link used to be still
+    /// receiving it when the process exited. A room counts as handed over
+    /// once a writer has actually written one of its tickets, not once one
+    /// is queued.
+    ///
+    /// Every ticket is issued first, then all of them are handed out at once,
+    /// each member waited for up to `TICKET_SEND_WAIT`, so the whole handover
+    /// takes at most that long however many members are slow (audit S4). It
+    /// used to wait for each member in turn, and members whose queues were
+    /// kept full cost two seconds each, so a room of them kept every room
+    /// after it waiting past the deploy's stop timeout. A writer that has not
+    /// written its ticket by then keeps trying while the process waits for
+    /// its connections to close.
     pub async fn hand_over(&self) -> usize {
         let Some(key) = self.cfg.restart_key.as_ref() else {
             return 0;
@@ -213,16 +221,15 @@ impl AppState {
             sends.extend(peers.into_iter().map(|tx| (issued, tx, frame.clone())));
             issued += 1;
         }
-        let results = futures_util::future::join_all(sends.iter().map(|(_, tx, frame)| {
-            tokio::time::timeout(TICKET_SEND_WAIT, tx.send_backpressured(frame.clone()))
-        }))
+        let results = futures_util::future::join_all(
+            sends.iter().map(|(_, tx, frame)| tx.hand_ticket(frame.clone(), TICKET_SEND_WAIT)),
+        )
         .await;
-        // A room counts as handed over once at least one of its members has
-        // its ticket in their queue: that member can bring the room back for
-        // everyone. A room none of whose members took one in time ends here.
+        // A room counts as handed over once a writer has written one of its
+        // members' tickets: that member can bring the room back for everyone.
         let mut delivered = vec![false; issued];
-        for ((room, _, _), result) in sends.iter().zip(&results) {
-            if matches!(result, Ok(Ok(()))) {
+        for ((room, _, _), written) in sends.iter().zip(&results) {
+            if *written {
                 delivered[*room] = true;
             }
         }
@@ -230,7 +237,7 @@ impl AppState {
         if handed < issued {
             tracing::warn!(
                 rooms = issued - handed,
-                "no member of these rooms took its restart ticket in time; they end with this process"
+                "no member of these rooms had its restart ticket written in time; unless one is written before the process exits, they end with it"
             );
         }
         handed
@@ -285,8 +292,8 @@ mod hand_over_tests {
         };
         let state = AppState::new(cfg);
 
-        // Eight members whose queues have no room for a ticket and never will:
-        // their byte budget is one byte, and nobody reads their channel.
+        // Eight members whose writers never write anything: nobody takes
+        // their ticket, as for a member whose socket is stalled.
         let stalled = room(&state);
         let mut held = Vec::new();
         for _ in 0..8 {
@@ -294,21 +301,30 @@ mod hand_over_tests {
             stalled.add_peer(None, None, PeerTx::new(tx, 1)).unwrap();
             held.push(rx);
         }
-        // Four honest rooms with one member each, who read at once.
+        // Four honest rooms with one member each, whose writers write the
+        // ticket as soon as it is handed to them.
         let mut honest = Vec::new();
         for _ in 0..4 {
             let r = room(&state);
             let (tx, rx) = tokio::sync::mpsc::channel(4);
-            r.add_peer(None, None, PeerTx::new(tx, 1 << 20)).unwrap();
-            honest.push(rx);
+            let peer = PeerTx::new(tx, 1 << 20);
+            let slot = peer.ticket_slot();
+            r.add_peer(None, None, peer).unwrap();
+            honest.push(tokio::spawn(async move {
+                let _rx = rx;
+                slot.handed().await;
+                let frame = slot.take().expect("a ticket is in the slot once it is handed");
+                slot.mark_written();
+                frame
+            }));
         }
 
         let started = tokio::time::Instant::now();
         let handed = state.hand_over().await;
         let took = started.elapsed();
-        assert_eq!(handed, 4, "the count is of rooms a member took a ticket for, so the stalled room is not one");
-        for rx in &mut honest {
-            let frame = rx.try_recv().expect("an honest member has its ticket when the handover ends");
+        assert_eq!(handed, 4, "the count is of rooms a member's ticket was written for, so the stalled room is not one");
+        for writer in honest {
+            let frame = writer.await.expect("an honest member's writer has its ticket when the handover ends");
             assert_eq!(frame[3], crate::bifrost::frame::FT_RESTART_TICKET);
         }
         assert!(

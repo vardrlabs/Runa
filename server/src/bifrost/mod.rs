@@ -341,13 +341,25 @@ enum Wrote {
     Ended,
     /// The write took longer than the write limit.
     Stalled,
+    /// The process is stopping and the connection's restart ticket has
+    /// arrived: it goes next, and this frame is given up (audit T2). What is
+    /// left of a frame the socket had begun to take stays in the websocket
+    /// layer's buffer and goes out ahead of the ticket, so no frame is cut.
+    Preempted,
 }
 
 /// Write one frame, giving up after `limit`, or at once if the room drops
 /// this connection with no final error queued: what is queued for it then
 /// is thrown away rather than drained (review r5 I1), and the member
 /// resyncs when it rejoins.
-async fn write_frame<S>(sink: &mut S, frame: Bytes, limit: Duration, dropped: &crate::runar::room::DropFlag, closing: bool) -> Wrote
+async fn write_frame<S>(
+    sink: &mut S,
+    frame: Bytes,
+    limit: Duration,
+    dropped: &crate::runar::room::DropFlag,
+    ticket: &crate::runar::room::TicketSlot,
+    closing: bool,
+) -> Wrote
 where
     S: futures_util::Sink<Message> + Unpin,
 {
@@ -358,6 +370,7 @@ where
         tokio::select! {
             biased;
             () = dropped.dropped() => return Wrote::Ended,
+            () = ticket.handed() => return Wrote::Preempted,
             r = send => r,
         }
     };
@@ -590,6 +603,7 @@ async fn run_connection(
     let queue_meter = peer_tx.meter();
     let final_error = peer_tx.close_flag();
     let dropped = peer_tx.drop_flag();
+    let ticket_slot = peer_tx.ticket_slot();
     let generation = auth.expect("checked above");
     let (entry, view) = match room.join(generation, session_pubkey.clone(), kx, peer_tx) {
         Ok(joined) => joined,
@@ -745,6 +759,27 @@ async fn run_connection(
             // checked, so a connection whose presence frames waited unread
             // behind a slow write is not closed as idle when both are ready.
             biased;
+            // The process is stopping and this connection's restart ticket
+            // has arrived (audit T2). It goes ahead of everything queued,
+            // which is thrown away: the room on the next process starts
+            // empty and the member's page sends its whole copy again. Then
+            // the connection closes as a restart.
+            () = ticket_slot.handed() => {
+                while let Ok(stale) = rx.try_recv() {
+                    queue_meter.release(stale.len());
+                }
+                if let Some(frame) = ticket_slot.take() {
+                    match timeout(write_limit, sink.send(Message::Binary(frame))).await {
+                        Ok(Ok(())) => {
+                            ticket_slot.mark_written();
+                            conn_ok = Err(WireCode::ServiceRestart);
+                        }
+                        Ok(Err(_)) => {}
+                        Err(_) => write_stalled = true,
+                    }
+                }
+                break;
+            }
             inbound = stream.next(), if held.is_none() => {
                 match inbound {
                     Some(Ok(Message::Binary(data))) => {
@@ -799,15 +834,16 @@ async fn run_connection(
                 match outbound {
                     Some(bytes) => {
                         let is_purge = bytes.len() >= HEADER_LEN && bytes[3] == FT_PURGE;
-                        let is_ticket = bytes.len() >= HEADER_LEN && bytes[3] == FT_RESTART_TICKET;
                         let closing = final_error.get();
                         let last = if bytes.len() >= HEADER_LEN && bytes[3] == FT_ERROR { closing } else { None };
                         let n = bytes.len();
-                        let wrote = write_frame(&mut sink, bytes, write_limit, &dropped, closing.is_some()).await;
+                        let wrote = write_frame(&mut sink, bytes, write_limit, &dropped, &ticket_slot, closing.is_some()).await;
                         // Quota returns once the frame is off our hands.
                         queue_meter.release(n);
                         match wrote {
                             Wrote::Ok => {}
+                            // The ticket is next, at the top of the loop.
+                            Wrote::Preempted => continue,
                             Wrote::Ended => break,
                             Wrote::Stalled => {
                                 write_stalled = true;
@@ -816,13 +852,6 @@ async fn run_connection(
                         }
                         if is_purge {
                             conn_ok = Err(WireCode::Purged);
-                            break;
-                        }
-                        // The process is stopping and this connection now
-                        // holds its room's ticket: close it as a restart, so
-                        // the member comes back to the new process with it.
-                        if is_ticket {
-                            conn_ok = Err(WireCode::ServiceRestart);
                             break;
                         }
                         // The last frame this connection gets: ERROR 4005
@@ -865,8 +894,14 @@ async fn run_connection(
         // nobody's budget and can never fill a queue.
         if caps.heartbeat && now >= h.notice {
             let body = serde_json::json!({ "held_ms": (now - h.since).as_millis() as u64 });
-            match write_frame(&mut sink, json_frame(room_id, FT_HELD, &body), write_limit, &dropped, false).await {
+            match write_frame(&mut sink, json_frame(room_id, FT_HELD, &body), write_limit, &dropped, &ticket_slot, false).await {
                 Wrote::Ok => {}
+                // The restart ticket goes next, and the held frame with the
+                // rest of what this connection sent is dropped.
+                Wrote::Preempted => {
+                    budget.withdraw(&flow);
+                    continue;
+                }
                 Wrote::Ended => break,
                 Wrote::Stalled => {
                     write_stalled = true;
@@ -911,8 +946,11 @@ async fn run_connection(
         // reader to its own socket, which is the backpressure it should have.
         let mut direct_write_failed = false;
         for frame in direct.drain(..) {
-            match write_frame(&mut sink, frame, write_limit, &dropped, final_error.get().is_some()).await {
+            match write_frame(&mut sink, frame, write_limit, &dropped, &ticket_slot, final_error.get().is_some()).await {
                 Wrote::Ok => {}
+                // The restart ticket goes first; what this connection asked
+                // for no longer matters.
+                Wrote::Preempted => break,
                 Wrote::Ended => {
                     direct_write_failed = true;
                     break;

@@ -901,3 +901,53 @@ async fn a_handover_without_a_countdown_still_stops_creating_and_restoring_rooms
         (503, json!({ "code": "RESTARTING" }))
     );
 }
+
+// ── T2 · the ticket goes ahead of a member's backlog ──────────────────────
+
+/// A member on a slow link behind a backlog (an insider's flood, or a large
+/// paste) must still get its ticket at a restart (audit T2). The ticket went
+/// to the back of the member's queue, so the process exited before the writer
+/// reached it, and the room ended for that member; the handover counted the
+/// room as handed over all the same, because the ticket had been queued.
+#[tokio::test]
+async fn a_member_behind_a_backlog_gets_its_ticket_ahead_of_it() {
+    let (server, state) = spawn(config(Some(KEY))).await;
+    let k = create_room(&server, json!({ "kind": "idle-peers", "secs": 3600 })).await;
+    let (mut insider, _) = joined(&server, &k, 1, json!({})).await;
+    let (mut slow, _) = joined(&server, &k, 2, json!({})).await;
+    // The insider writes about 3 MiB the slow member does not read yet, at
+    // the pace the room's budget allows (as in the audit's t2).
+    let chunk = vec![7u8; 200 * 1024];
+    for _ in 0..15 {
+        insider.send(update(&k.room, &chunk)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let started = tokio::time::Instant::now();
+    let handing = tokio::spawn({
+        let state = state.clone();
+        async move { state.hand_over().await }
+    });
+    // The slow member now reads at about 400 KiB/s: one relayed update every
+    // half second. Behind the whole backlog that is over seven seconds; the
+    // stopping process gives it five (two for the tickets, three to close).
+    let mut updates = 0;
+    let got = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match slow.next().await {
+                Some(Ok(Message::Binary(b))) if b.len() >= 4 && b[3] == 0x16 => return true,
+                Some(Ok(Message::Binary(b))) if b.len() >= 4 && b[3] == 0x03 => {
+                    updates += 1;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Some(Ok(_)) => {}
+                _ => return false,
+            }
+        }
+    })
+    .await;
+    assert_eq!(got, Ok(true), "the slow member had no ticket {:?} after the handover began, {updates} updates in", started.elapsed());
+    assert_eq!(handing.await.unwrap(), 1, "the room counts as handed over once its member's ticket is written");
+    let _ = next_of(&mut insider, 0x16).await;
+}

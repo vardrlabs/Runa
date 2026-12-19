@@ -395,6 +395,25 @@ section, so this file is not documentation of the release, it is part of it.
   server now issues every ticket first and sends them all at once, waiting at
   most two seconds in all, so a slow member only costs its own ticket. This was
   in every release with restart tickets, from 0.5.0.
+- **A member on a slow link now gets their restart ticket even behind a
+  backlog.** When the server restarts, every member still connected is handed
+  a ticket that brings their room back on the next process. The ticket went
+  to the back of everything already waiting to be sent to that member, and
+  the process stops a few seconds after handing the tickets out. A member on
+  an ordinary mobile link who was receiving a large paste, a history replay
+  or someone's flood at that moment never got to the ticket, and their page
+  said the room was gone. One member could do that to the others on purpose
+  by writing heavily just before a restart and then not presenting their own
+  ticket. The server counted the room as handed over all the same, because
+  the ticket had been queued. Now the ticket goes ahead of everything waiting,
+  and the backlog is thrown away, since the room on the next process starts
+  empty and every page sends its whole copy again. A room counts as handed
+  over only once a ticket has actually been written to a member's connection.
+  On a local run at 64, 256 and 512 KiB a second, the member lost the ticket
+  every time before and got it every time after. What the operating system
+  has already buffered for the connection still arrives first, so on a very
+  slow link the ticket can take a while to arrive, but it is no longer thrown
+  away. This was in every release with restart tickets, from 0.5.0.
 - **A page that reconnects in the last seconds of a restart no longer loses
   its room.** After handing out the restart tickets, the stopping server kept
   answering for up to three seconds while anyone was still connected, and it
