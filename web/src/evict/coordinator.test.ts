@@ -20,7 +20,7 @@ import {
 } from "./coordinator";
 import { decodeCommit, decodeRequest, decodeVote, encodeCancel, encodeCommit, encodeRequest, encodeVote, MAX_VOTES, type EvictRequest } from "./frame";
 import { COMMIT_WAIT_MS, MAX_SEEN_REQUESTS, type EvictState } from "./machine";
-import { deriveReRoot, encodeWayIn, newLinkWayIn, type WayIn } from "./reroot";
+import { deriveReRoot, encodeWayIn, newLinkWayIn, newPassWayIn, type WayIn, type WayKind } from "./reroot";
 import { bytesEqual, hexOf, keyDigest, voteStatement } from "./statement";
 
 const ROOM = new Uint8Array(16).fill(7);
@@ -151,6 +151,8 @@ class Peer {
   leftOut = 0;
   removedCount = 0;
   config: SealedConfig = { ttl: { kind: "idle-peers", secs: 3600 }, ceilingOptout: false, level: "everyday" };
+  /// How the room is entered: a link, or a shared name's passphrase.
+  wayKind: WayKind = "link";
   private queue: Promise<unknown> = Promise.resolve();
   /// Stands in for a socket that throws instead of answering.
   sendThrows = false;
@@ -185,6 +187,7 @@ class Peer {
       },
       sendSigned: (h, b) => hub.commit(this, h, b),
       sealedConfig: () => this.config,
+      wayKind: () => this.wayKind,
       applyReRoot: (r) => this.applied.push(r),
       prompt: (p) => this.prompts.push(p),
       state: (s, reason, vote) => {
@@ -375,6 +378,66 @@ describe("EvictCoordinator (amendment K)", () => {
     await b.ev.receiveCommit(h, 0, a.id, forged);
     expect(b.refusals).toContain("commit-keys");
     expect(b.keyring.rootEpoch).toBe(0);
+  });
+
+  describe("a shared room's new passphrase", () => {
+    /// Six distinct words: clears the create form's check whatever it counts.
+    const STRONG = "violet harbour copper lantern meadow quartz";
+
+    /// a asks to remove c with `way`, b approves, and the hub relays the
+    /// commit. a's own page is skipped, so nothing checked `way` before it
+    /// went out: a stands in for a proposer running other code.
+    async function commitWith(kind: WayKind, way: WayIn): Promise<{ hub: Hub; a: Peer; b: Peer }> {
+      const { hub, peers } = await room(3);
+      const [a, b, c] = peers;
+      for (const p of peers) p.wayKind = kind;
+      await a.ev.propose(c.view(), way);
+      await hub.flush();
+      await answer(b, "APPROVE");
+      await hub.flush();
+      return { hub, a, b };
+    }
+
+    it("is taken when it derives the secret it came with", async () => {
+      const way = await newPassWayIn(STRONG);
+      const { hub, b } = await commitWith("pass", way);
+      expect(hub.epoch).toBe(1);
+      expect(b.refusals).toEqual([]);
+      expect(b.keyring.rootEpoch).toBe(1);
+      expect(b.applied).toHaveLength(1);
+      expect(b.applied[0].way.phrase).toBe(STRONG);
+    }, 30_000);
+
+    it("is refused when it does not derive the secret, so nobody is shown a passphrase that never opens the room", async () => {
+      const real = await newPassWayIn(STRONG);
+      // The secret and salt are a real passphrase's; the phrase shown is not it.
+      const forged: WayIn = { ...real, phrase: "amber falcon river stone willow ember" };
+      const { b } = await commitWith("pass", forged);
+      expect(b.refusals).toContain("commit-keys");
+      expect(b.keyring.rootEpoch).toBe(0);
+      expect(b.applied).toHaveLength(0);
+    }, 30_000);
+
+    it("is refused when it fails the create form's strength check", async () => {
+      const weak = await newPassWayIn("a a a");
+      const { b } = await commitWith("pass", weak);
+      expect(b.refusals).toContain("commit-keys");
+      expect(b.keyring.rootEpoch).toBe(0);
+      expect(b.applied).toHaveLength(0);
+    }, 30_000);
+
+    it("is refused in a room entered by link", async () => {
+      const way = await newPassWayIn(STRONG);
+      const { b } = await commitWith("link", way);
+      expect(b.refusals).toContain("commit-keys");
+      expect(b.keyring.rootEpoch).toBe(0);
+    }, 30_000);
+
+    it("cannot be swapped for a link", async () => {
+      const { b } = await commitWith("pass", newLinkWayIn());
+      expect(b.refusals).toContain("commit-keys");
+      expect(b.keyring.rootEpoch).toBe(0);
+    });
   });
 
   it("refuses a commit that would weaken the room's security level", async () => {

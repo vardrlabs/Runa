@@ -722,8 +722,13 @@ digest and verifier are those of that request, the digest being SHA-256 of its
 request named is still this member's root; its votes cover exactly the members
 the policy needed (the roster the request froze, without every entry holding
 the target's signing key), each with a valid signature; its own wrap opens; the
-way in derives the verifier and salt the clear part names and the `confirm` in
-the tail; and the new config opens under the new content key with the same
+way in is of the room's kind, a link for a room entered by link and a
+passphrase for a shared name; a passphrase clears the create form's strength
+check and runs through Argon2id, with the way in's salt, to the very secret the
+way in carries, since everything else below derives from that secret alone and
+would accept a passphrase that never opens the room; the way in derives the
+verifier and salt the clear part names and the `confirm` in the tail; and the
+new config opens under the new content key with the same
 expiry and security level. It then starts its keyring again at `root` from the
 new root, keeping the keys of earlier epochs until it has seen a snapshot under
 the new root, its own or one in a sync response, and the overlap has passed; a

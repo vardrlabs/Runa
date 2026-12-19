@@ -661,6 +661,7 @@ export class Session {
       sendSealed: (ft, pt) => socket.sendEvictFrame(ft, pt),
       sendSigned: (h, b) => socket.sendSigned(h, b),
       sealedConfig: () => session.sealedConfig(),
+      wayKind: () => cfg.wayKind,
       applyReRoot: (r) => session.applyReRoot(r),
       prompt: (p) => void session.raiseEvictPrompt(p),
       state: (st, reason, vote) => session.evictStateChanged(st, reason, vote ? { id: toB64(vote.requestId), mine: vote.mine } : undefined),
