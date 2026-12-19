@@ -1799,6 +1799,8 @@ interface WipeContext {
   editor?: import("monaco-editor").editor.IStandaloneCodeEditor | null;
   model?: import("monaco-editor").editor.ITextModel | null;
   previewEl?: HTMLElement | null;
+  /// Ends the preview's render worker, which holds a copy of the text.
+  stopPreviewWorker?: () => void;
 }
 
 export function browserHost(session: Session): import("./shred/wipe").WipeHost {
@@ -1860,6 +1862,7 @@ export function browserHost(session: Session): import("./shred/wipe").WipeHost {
     },
     previewRootReplaceChildren() {
       ctx.previewEl?.replaceChildren();
+      ctx.stopPreviewWorker?.();
     },
     dropKeys() {
       session.dropKeys();

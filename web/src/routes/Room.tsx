@@ -61,7 +61,7 @@ import {
   passphraseMaterial,
 } from "../keys-session";
 import { Api } from "../api";
-import { renderMarkdown } from "../render/pipeline";
+import { PreviewRenderer, createPreviewWorker } from "../render/preview";
 import { type TemperState } from "../ui/temper";
 import { QuorumDial, useAccent } from "../ui/dial";
 import { ShredModal } from "../ui/ShredModal";
@@ -130,6 +130,9 @@ function JoinableRoom(props: RoomProps) {
   const sessionRef = useRef<Session | null>(null);
   const [markdown, setMarkdown] = useState("");
   const [html, setHtml] = useState("");
+  // Why the preview is showing an older render, if it is.
+  const [previewStalled, setPreviewStalled] = useState<"too-complex" | "failed" | null>(null);
+  const rendererRef = useRef<PreviewRenderer | null>(null);
   const [peerCount, setPeerCount] = useState(0);
   // What the status bar shows. Kept separate from peerCount, which is the
   // roster size and feeds the shred consensus bar.
@@ -550,21 +553,33 @@ function JoinableRoom(props: RoomProps) {
     };
   }, [props.name]);
 
+  // The preview renders in a worker with a time budget (render/preview.ts).
+  // On the page's thread, a few tens of kilobytes of hostile markdown froze
+  // every member's tab for seconds, on every edit, and again on every join.
+  useEffect(() => {
+    const renderer = new PreviewRenderer(createPreviewWorker, (outcome) => {
+      if (outcome.kind === "rendered") {
+        setHtml(outcome.html);
+        setPreviewStalled(null);
+      } else {
+        // The last good render stays on screen, with a note saying why.
+        setPreviewStalled(outcome.kind);
+      }
+    });
+    rendererRef.current = renderer;
+    return () => {
+      renderer.dispose();
+      if (rendererRef.current === renderer) rendererRef.current = null;
+    };
+  }, []);
+
   useEffect(() => {
     if (!markdown) {
-      setHtml("");
+      rendererRef.current?.render("");
       return;
     }
-    let cancelled = false;
-    const id = setTimeout(() => {
-      void renderMarkdown(markdown).then(({ html }) => {
-        if (!cancelled) setHtml(html);
-      });
-    }, 150);
-    return () => {
-      cancelled = true;
-      clearTimeout(id);
-    };
+    const id = setTimeout(() => rendererRef.current?.render(markdown), 150);
+    return () => clearTimeout(id);
   }, [markdown]);
 
   const onEditorMount = useCallback(
@@ -582,6 +597,7 @@ function JoinableRoom(props: RoomProps) {
         editor,
         model,
         previewEl: previewPaneRef.current,
+        stopPreviewWorker: () => rendererRef.current?.dispose(),
       });
       editorAdapterRef.current = {
         scrollTop: (line) => editor.setScrollTop(Math.max(0, (line - 1) * editor.getOption(monacoMod.editor.EditorOption.lineHeight))),
@@ -1180,9 +1196,17 @@ function JoinableRoom(props: RoomProps) {
             if (!followLink(href, linkHost(e.currentTarget))) e.preventDefault();
           }}
         >
+          {previewStalled && (
+            <p className="hint" role="status">
+              {previewStalled === "too-complex"
+                ? "This document has become too complex to preview in time, so the preview shows the last version it could draw."
+                : "The preview couldn't draw this document, so it shows the last version it could draw."}
+            </p>
+          )}
           <div
             className="preview-body"
-            // Sanitised output only: pipeline.ts runs rehype-sanitize LAST.
+            // Sanitised output only: the preview worker runs the whole of
+            // pipeline.ts, rehype-sanitize included, before anything comes back.
             dangerouslySetInnerHTML={{ __html: html }}
           />
         </div>

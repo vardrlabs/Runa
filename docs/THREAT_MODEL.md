@@ -50,12 +50,19 @@ What can be done, and what RÚNA does:
 - Zero third-party script origins. No CDN, no analytics, no hosted fonts.
 - Strict CSP with `script-src 'self' 'wasm-unsafe-eval'`: scripts only from
   this origin, WebAssembly allowed to compile because Argon2id needs it, `eval`
-  still forbidden, and Subresource Integrity on every asset.
+  still forbidden, and Subresource Integrity on every script and stylesheet
+  the HTML names. **Honest limit:** what the page's own script loads later,
+  the two worker scripts (Monaco's and the preview's) and the chunks it
+  imports on demand, comes from the same origin under the same CSP but
+  without an integrity check, because browsers offer none for a worker or a
+  dynamic import. A server that can change those files can change the HTML
+  too, so this adds nothing to what the limit above already concedes.
 - Trusted Types enforced, with the policy allow-list naming only `default` and
   the nine policies monaco-editor creates. **Honest limit:** the `default`
   policy's `createHTML` is a pass-through compatibility shim for Monaco's own
   DOM writes. It is not a sanitiser. The control that protects document
-  content is `rehype-sanitize` in `web/src/render/pipeline.ts`. What the
+  content is `rehype-sanitize` in `web/src/render/pipeline.ts`, which runs
+  inside the preview's worker, so only sanitised HTML reaches the page. What the
   `default` policy does enforce is `createScriptURL`, which is restricted to
   same-origin URLs.
 - Reproducible builds, with the SHA-256 of the release bundle published in the
@@ -437,6 +444,23 @@ may not return pages promptly; a root-level attacker on the host reads process
 memory regardless; JavaScript strings are immutable and cannot be individually
 zeroized, which is why client wipe ends in realm destruction via hard
 navigation. `zeroize` narrows a window; it does not close a door.
+
+A hostile member can write a document that is expensive to draw. Parsing
+markdown takes time that grows with the square of the input for some
+shapes (long runs of emphasis markers, large tables, lazy block quotes,
+deep lists), and up to 0.5.4 the preview drew the whole document on the
+page's thread after every change, so 50 KB froze every member's tab for
+about 7 seconds and 100 KB for about 40, on every later edit and every join.
+A frozen tab could not answer a vote either, including a vote to remove the
+member who wrote it. The preview now draws in a Web Worker
+(`web/src/render/worker.ts`) with a budget of 1.5 seconds; past that the
+worker is stopped and replaced, the last good render stays on screen with a
+note saying the document is too complex to preview, and the editor, the
+dialogs and the votes keep working. What remains is that such a document
+cannot be previewed or exported to PDF in its current form (the export
+prints the last good render), and each change to it costs a worker 1.5
+seconds of CPU on every member's machine. The worker holds a copy of the
+text; it is stopped in the wipe and dies with the page.
 
 The unlisted room key travels in the URL fragment. A fragment is never sent
 to the server, but browsers write the full URL into their history, and a

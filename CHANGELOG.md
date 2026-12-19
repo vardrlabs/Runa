@@ -159,6 +159,23 @@ section, so this file is not documentation of the release, it is part of it.
   down or a key hadn't arrived. Tabs on 0.5.4 and earlier read the padded
   frames as usual. The threat model and the button's tooltip now say exactly
   this.
+- **A few tens of kilobytes of markdown could freeze everyone's tab.** Some
+  shapes of markdown take time that grows with the square of their length to
+  parse: long runs of `*_`, big tables, lazy block quotes, deep lists. The
+  preview drew the whole document on the page's own thread 150 ms after every
+  change, with no limit, so any member could paste text that froze every
+  other member's tab: 50 KB for about 7 seconds, 100 KB for about 40, and
+  again on every later edit by anyone and on every join. A frozen tab can't
+  answer a vote, so this also stopped people from removing the member doing
+  it. Nothing was read or changed. The preview now draws in a Web Worker, with
+  the same pipeline and the same sanitiser running inside it, so only
+  sanitised HTML comes back to the page. A render that takes longer than 1.5
+  seconds is stopped and the worker replaced; the preview keeps the last
+  version it could draw and says the document has become too complex to
+  preview, and the editor and the votes keep working. In two Chromium tabs on
+  my machine the longest stall on the other member's tab went from 7.3
+  seconds to under 100 ms for 50 KB. The pipeline has drawn on the page's
+  thread since 0.2.0.
 - **A link in the document could act on the room's tab.** The preview stopped
   only links to other sites. A link to a fragment, such as
   `[Open the appendix](#k=...)`, was a navigation within the page, and the page
