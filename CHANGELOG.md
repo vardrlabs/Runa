@@ -172,9 +172,11 @@ section, so this file is not documentation of the release, it is part of it.
   sanitised HTML comes back to the page. A render that takes longer than 1.5
   seconds is stopped and the worker replaced; the preview keeps the last
   version it could draw and says the document has become too complex to
-  preview, and the editor and the votes keep working. In two Chromium tabs on
-  my machine the longest stall on the other member's tab went from 7.3
-  seconds to under 100 ms for 50 KB. The pipeline has drawn on the page's
+  preview, and the editor and the votes keep working. While it shows that older
+  version, the PDF export says so and prints nothing, because the PDF would
+  quietly leave out every later edit; Markdown export still writes what is in
+  the editor. In two Chromium tabs on my machine the longest stall on the
+  other member's tab went from 7.3 seconds to under 100 ms for 50 KB. The pipeline has drawn on the page's
   thread since 0.2.0.
 - **A link in the document could act on the room's tab.** The preview stopped
   only links to other sites. A link to a fragment, such as

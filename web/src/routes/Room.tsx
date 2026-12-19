@@ -71,7 +71,7 @@ import { ShredModal } from "../ui/ShredModal";
 import type { ShredRequest } from "../shred/machine";
 import { shredRefusalText } from "../shred/refusals";
 import { MissingKey } from "./MissingKey";
-import { exportPdf, type ExportDensity } from "../export/paged";
+import { exportPdf, STALE_PDF_COPY, type ExportDensity } from "../export/paged";
 import { exportMarkdown } from "../export/markdown";
 import { TOOLBAR_ACTIONS, applyTool } from "../ui/toolbar";
 import { useLineSync } from "../ui/linesync";
@@ -942,7 +942,7 @@ function JoinableRoom(props: RoomProps) {
           {ladder.kind !== "burn" && (
             <>
               <button onClick={() => sessionRef.current?.extendExpiry(1800)}>Extend +30m</button>
-              <button onClick={() => void exportPdf()}>Export</button>
+              <button onClick={() => void exportPdf("normal", previewStalled !== null)}>Export</button>
               <button className="danger" onClick={startShred}>
                 Shred now
               </button>
@@ -1306,6 +1306,7 @@ function JoinableRoom(props: RoomProps) {
       )}
       {exportOpen && (
         <ExportDialog
+          previewIsStale={previewStalled !== null}
           onClose={() => setExportOpen(false)}
           onMarkdown={() => {
             setExportOpen(false);
@@ -1315,7 +1316,7 @@ function JoinableRoom(props: RoomProps) {
           }}
           onPdf={(density) => {
             setExportOpen(false);
-            void exportPdf(density);
+            void exportPdf(density, previewStalled !== null);
           }}
         />
       )}
@@ -1358,10 +1359,12 @@ function Purged() {
 /// to hit. It also leaves room to say what the sizes are for, which a row of
 /// bare labels does not.
 function ExportDialog({
+  previewIsStale,
   onClose,
   onMarkdown,
   onPdf,
 }: {
+  previewIsStale: boolean;
   onClose(): void;
   onMarkdown(): void;
   onPdf(density: ExportDensity): void;
@@ -1388,11 +1391,13 @@ function ExportDialog({
         <div className="export-choice">
           <span className="micro-label">PDF</span>
           <div className="row">
-            <button onClick={() => onPdf("compact")}>Compact</button>
-            <button onClick={() => onPdf("normal")}>Normal</button>
-            <button onClick={() => onPdf("roomy")}>Large</button>
+            <button disabled={previewIsStale} onClick={() => onPdf("compact")}>Compact</button>
+            <button disabled={previewIsStale} onClick={() => onPdf("normal")}>Normal</button>
+            <button disabled={previewIsStale} onClick={() => onPdf("roomy")}>Large</button>
           </div>
-          <p className="hint">Compact fits roughly twice as much on a page as Large.</p>
+          <p className="hint">
+            {previewIsStale ? STALE_PDF_COPY : "Compact fits roughly twice as much on a page as Large."}
+          </p>
         </div>
         <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>
           <button onClick={onClose}>Cancel</button>

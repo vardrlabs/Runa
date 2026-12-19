@@ -457,9 +457,13 @@ member who wrote it. The preview now draws in a Web Worker
 worker is stopped and replaced, the last good render stays on screen with a
 note saying the document is too complex to preview, and the editor, the
 dialogs and the votes keep working. What remains is that such a document
-cannot be previewed or exported to PDF in its current form (the export
-prints the last good render), and each change to it costs a worker 1.5
-seconds of CPU on every member's machine. The worker holds a copy of the
+cannot be previewed or exported to PDF in its current form, and each change
+to it costs a worker 1.5 seconds of CPU on every member's machine. The PDF
+is printed from the preview, so while the preview holds an older render the
+PDF export refuses and says why: otherwise a member could freeze everyone's
+preview at a moment they choose and keep every later edit, by anyone, out of
+every PDF without a word. Markdown export writes the editor's text and is
+not affected. The worker holds a copy of the
 text; it is stopped in the wipe and dies with the page.
 
 The unlisted room key travels in the URL fragment. A fragment is never sent

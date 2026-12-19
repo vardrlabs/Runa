@@ -63,7 +63,21 @@ async function loadPaged(): Promise<PagedModule> {
   return pagedLoader;
 }
 
-export async function exportPdf(density: ExportDensity = "normal"): Promise<void> {
+/// Said instead of printing while the preview shows an older version.
+export const STALE_PDF_COPY =
+  "The preview couldn't draw the latest version of this document, so a PDF would show an older one. Markdown export writes what is in the editor now.";
+
+/// Prints what the preview shows. `previewIsStale` is true while the preview
+/// is holding an older render because the document became too complex to
+/// draw in time, or failed to draw (`render/preview.ts`). Any member can bring
+/// that about at a moment they choose, by appending a slow tail, and every
+/// edit after it, by anyone, would then be missing from the PDF with nothing
+/// in the PDF to say so. So the export refuses instead, and says why.
+export async function exportPdf(density: ExportDensity = "normal", previewIsStale = false): Promise<void> {
+  if (previewIsStale) {
+    window.alert(STALE_PDF_COPY);
+    return;
+  }
   if (!confirmedThisSession && !window.confirm(CONFIRM_COPY)) return;
   confirmedThisSession = true;
 
