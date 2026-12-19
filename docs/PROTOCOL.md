@@ -222,9 +222,11 @@ clocks moved further, with 30 seconds' allowance that never shortens
 anything), shrink an idle window, or name another kind of expiry is ignored
 and raises the TTL-mismatch warning. Through 0.5.5 it was taken as sent, so one
 frame with `remaining_secs: 1` ended a room a second later. A reconnect's
-JOIN_ACK is held to the same rule. The clear-text form is acceptable because
-TTL is public
-scheduling information by design: the server must know it to enforce it.
+JOIN_ACK is held to the same rule, and one that leaves out the config blob or
+sends one that will not open is checked against the sealed config the client
+already holds, which it keeps, and cannot change the kind of expiry. The
+clear-text form is acceptable because TTL is public scheduling information by
+design: the server must know it to enforce it.
 
 **E · DOC_ACK (0x09), resending, and split updates.** DOC_UPDATE was
 fire-and-forget, so a client could not tell an update the server stored from

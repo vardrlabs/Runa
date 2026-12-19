@@ -378,6 +378,89 @@ describe("the room's expiry against a server that lies about it", () => {
     expect(Math.abs(internalExpiry(session).deadlinePerfMs! - before)).toBeLessThan(5_000);
   });
 
+  /// Close the connection and open the one the socket makes next.
+  async function reconnect(ws: FakeWS) {
+    ws.serverClose(1006);
+    await waitFor(() => expect(lastWS()).not.toBe(ws), 3000);
+    const ws2 = lastWS();
+    ws2.open();
+    return ws2;
+  }
+
+  const sealedOf = (s: Session) => (s as unknown as { sealed: { ttl: { kind: string; secs: number } } }).sealed;
+
+  it("P1a: a reconnect JOIN_ACK without the config blob cannot turn a timed room into an idle one and wipe it", async () => {
+    const { session, seen, ws } = await joinedAbsolute({ ttl: { kind: "absolute", secs: 86_000 }, elapsed_secs: 400 });
+    const ws2 = await reconnect(ws);
+    ws2.deliver(serverFrame(FT.JOIN_ACK, joinAckBody({ ttl: { kind: "idle-edit", secs: 1 } })));
+    await waitFor(() => expect(seen.joinAcks).toBe(2));
+    await sleep(1600);
+    expect(seen.purgeNow).toBe(0);
+    expect(seen.ttlMismatch).toBe(1);
+    expect(internalExpiry(session).kind).toBe("absolute");
+    expect(sealedOf(session).ttl).toEqual({ kind: "absolute", secs: 86_400 });
+  });
+
+  it("P1b: a reconnect JOIN_ACK without the config blob cannot turn an idle room into a timed one and wipe it", async () => {
+    const { session, seen, contentKey } = await makeSession();
+    const blob = await sealConfig(contentKey, { ttl: { kind: "idle-edit", secs: 3600 }, level: "everyday" });
+    const ws = lastWS();
+    ws.open();
+    ws.deliver(serverFrame(FT.JOIN_ACK, joinAckBody({ ttl: { kind: "idle-edit", secs: 3600 }, config_blob: blob })));
+    await waitFor(() => expect(seen.joinAcks).toBe(1));
+    const ws2 = await reconnect(ws);
+    ws2.deliver(serverFrame(FT.JOIN_ACK, joinAckBody({ ttl: { kind: "absolute", secs: 1 }, elapsed_secs: 0 })));
+    await waitFor(() => expect(seen.joinAcks).toBe(2));
+    await sleep(1600);
+    expect(seen.purgeNow).toBe(0);
+    expect(seen.ttlMismatch).toBe(1);
+    expect(internalExpiry(session).kind).toBe("idle");
+    expect(internalExpiry(session).windowMs).toBe(3600_000);
+  });
+
+  it("P1c: a reconnect JOIN_ACK whose config blob does not open loses the dispute too", async () => {
+    const { session, seen, ws } = await joinedAbsolute({ ttl: { kind: "absolute", secs: 86_000 }, elapsed_secs: 400 });
+    const ws2 = await reconnect(ws);
+    const other = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+    const junk = await sealConfig(other, { ttl: { kind: "idle-edit", secs: 1 } });
+    ws2.deliver(serverFrame(FT.JOIN_ACK, joinAckBody({ ttl: { kind: "idle-edit", secs: 1 }, config_blob: junk })));
+    await waitFor(() => expect(seen.joinAcks).toBe(2));
+    await sleep(1600);
+    expect(seen.purgeNow).toBe(0);
+    expect(seen.ttlMismatch).toBe(1);
+    expect(internalExpiry(session).kind).toBe("absolute");
+  });
+
+  it("P1d: a blob-less reconnect does not replace the sealed config the page holds", async () => {
+    const { session, seen, ws } = await joinedAbsolute({ ttl: { kind: "absolute", secs: 86_000 }, elapsed_secs: 400 });
+    const ws2 = await reconnect(ws);
+    ws2.deliver(serverFrame(FT.JOIN_ACK, joinAckBody({ ttl: { kind: "idle-edit", secs: 7200 } })));
+    await waitFor(() => expect(seen.joinAcks).toBe(2));
+    expect(sealedOf(session).ttl).toEqual({ kind: "absolute", secs: 86_400 });
+    expect(internalExpiry(session).kind).toBe("absolute");
+    expect(seen.ttlMismatch).toBe(1);
+    // The TTL_EXTEND kind check still holds the room to its sealed kind.
+    ws2.deliver(
+      serverFrame(FT.TTL_EXTEND, { added_by: toB64(OTHER), add_secs: 60, effective_secs: 1, remaining_secs: 1, kind: "idle-edit" }),
+    );
+    await sleep(300);
+    expect(seen.ttlMismatch).toBe(2);
+    expect(seen.purgeNow).toBe(0);
+  });
+
+  it("a first join with a config blob that does not open does not wipe on the server's word", async () => {
+    const { seen } = await makeSession();
+    const other = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+    const junk = await sealConfig(other, {});
+    const ws = lastWS();
+    ws.open();
+    ws.deliver(serverFrame(FT.JOIN_ACK, joinAckBody({ ttl: { kind: "absolute", secs: 1 }, elapsed_secs: 0, config_blob: junk })));
+    await waitFor(() => expect(seen.joinAcks).toBe(1));
+    await sleep(1600);
+    expect(seen.purgeNow).toBe(0);
+    expect(seen.ttlMismatch).toBe(1);
+  });
+
   it("an honest reconnect keeps the deadline where it was, without a warning", async () => {
     const { session, seen, ws, blob } = await joinedAbsolute({ ttl: { kind: "absolute", secs: 86_000 }, elapsed_secs: 400 });
     const before = internalExpiry(session).deadlinePerfMs!;

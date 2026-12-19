@@ -268,7 +268,13 @@ section, so this file is not documentation of the release, it is part of it.
   knows it ends, shrink an idle window or name another kind of expiry
   changes nothing and shows the same warning, and so does a report on
   joining that shrinks an idle window, leaves out the room's age, or, on a
-  reconnect, takes time off what the page already knew was left. Allowing for
+  reconnect, takes time off what the page already knew was left. A report on
+  reconnecting that left out the room's sealed config, or sent one that
+  wouldn't open, could also change the kind of expiry and end the room a
+  second later. The page now checks such a report against the sealed config
+  it already holds, keeps that config and the kind of expiry, and shows the
+  warning. On a page's very first join without a sealed config, the server's
+  figures are all there is, and the page takes them. Allowing for
   network delay, the page accepts a figure up to 30 seconds short without
   warning, but it never moves the expiry earlier for it. A server that runs
   the room can still delete it whenever it likes, which the threat model

@@ -631,8 +631,15 @@ idle window, and one that tries changes nothing and shows the warning. The page
 counts the time since with whichever of its two clocks has moved further,
 because the monotonic one stops while some machines sleep, and it lets a figure
 fall up to 30 seconds short for network delay without warning, though it never
-moves the expiry earlier for it. Through 0.5.5 TTL_EXTEND skipped every one of
-these checks, so a single frame could end a room a second later on every page.
+moves the expiry earlier for it. A later JOIN_ACK that leaves out the sealed
+config, or sends one that won't open, is checked against the config the page
+already holds, which it keeps, and can't change the kind of expiry; it shows the
+warning. On a page's first join the sealed config is all the page has to go on:
+if the server leaves it out, the page takes the server's clear expiry as it
+stands, with no warning, and if it sends one that won't open, the page warns
+and sets no local deadline of its own. Through 0.5.5 TTL_EXTEND skipped every
+one of these checks, so a single frame could end a room a second later on
+every page, and a reconnect without the sealed config could do the same.
 None of this gains the server anything, since it can delete a room whenever it
 likes. What the checks do is stop a server from shortening a room by changing
 one number, and make a bug that does so visible.

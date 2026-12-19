@@ -408,6 +408,8 @@ export class Session {
   /// The room's sealed config as this tab last opened it, for a commit to
   /// seal again under the new key.
   private sealed: SealedConfig | null = null;
+  /// `sealed` came from a config blob that opened, at this join or before.
+  private sealedFromBlob = false;
   /// When the last re-root was applied, until the keys before it are dropped.
   private rerootAt: number | null = null;
   /// Whether a snapshot under the latest root has been made or received.
@@ -828,15 +830,24 @@ export class Session {
     this.events.onPeersChanged(this.internals.roster.size);
 
     // The AEAD-protected room config is authoritative over the cleartext
-    // TTL the server reports (spec §5.9.3). A server that omits or garbles
-    // the blob falls back to its clear value; a server that contradicts it
-    // gets the mismatch banner AND loses the dispute.
+    // TTL the server reports (spec §5.9.3). A server that contradicts it
+    // gets the mismatch banner AND loses the dispute. On a first join, a
+    // server that omits the blob is taken at its clear value, and one whose
+    // blob will not open gets the banner and no local deadline; on a
+    // reconnect, the config this page already holds stands in for either.
     let effectiveTtl = ack.ttl;
     // How this room wants its key kept comes only from the sealed config. A
     // config that is missing or will not open is treated as the strictest
     // level, so a server cannot strip it to have a highest-security room's
     // key written into the tab's saved state.
-    const cfg = ack.config_blob ? await this.decryptConfigBlob(ack.config_blob) : null;
+    const opened = ack.config_blob ? await this.decryptConfigBlob(ack.config_blob) : null;
+    // On a reconnect the sealed config this page already holds stands in for
+    // one the server leaves out or that does not open, and the server's word
+    // is checked against it. Through 0.5.5 such a join took the server's
+    // clear values instead, so a reconnect without the blob could change the
+    // kind of expiry and end the room a second later with no warning.
+    const kept = this.sealed;
+    const cfg = opened?.ttl ? opened : kept;
     const level = securityLevelOf(cfg);
     // Said at most once per join, however many checks below disagree.
     let mismatchSaid = false;
@@ -844,50 +855,57 @@ export class Session {
       if (!mismatchSaid) this.events.onTtlMismatch();
       mismatchSaid = true;
     };
-    if (ack.config_blob) {
-      const cfgTtl = cfg?.ttl;
-      if (cfgTtl) {
-        const kindMismatch =
-          cfgTtl.kind === "none" ? ack.ttl.kind !== "none" : cfgTtl.kind !== ack.ttl.kind;
-        const shortenedAbsolute = absoluteTtlShortened(cfgTtl, ack.ttl, ack.elapsed_secs);
-        // Without the room's age the sum cannot be checked, and a claim that
-        // cannot be checked is not taken: through 0.5.5 leaving the age out
-        // let one number end the room at any moment, with no warning.
-        const uncheckedAbsolute =
-          cfgTtl.kind === "absolute" &&
-          ack.ttl.kind === "absolute" &&
-          (!validSecs(ack.elapsed_secs) || !validSecs(ack.ttl.secs));
-        // An idle room's window is the sealed one plus any extensions, so a
-        // shorter one is a contradiction. Through 0.5.5 it was never compared.
-        const shrunkIdle =
-          cfgTtl.kind !== "none" &&
-          cfgTtl.kind !== "absolute" &&
-          cfgTtl.kind === ack.ttl.kind &&
-          !(validSecs(ack.ttl.secs) && ack.ttl.secs >= cfgTtl.secs);
-        if (kindMismatch || shortenedAbsolute || uncheckedAbsolute || shrunkIdle) {
-          sayMismatch();
-          effectiveTtl =
-            cfgTtl.kind === "none"
-              ? { kind: "none", secs: 0 }
-              : { kind: cfgTtl.kind as typeof ack.ttl.kind, secs: cfgTtl.secs };
-        }
-      } else {
+    // A blob that will not open, or one left out once this page has seen the
+    // room's, is a contradiction in itself.
+    if ((ack.config_blob && !opened?.ttl) || (!ack.config_blob && this.sealedFromBlob)) sayMismatch();
+    const cfgTtl = cfg?.ttl;
+    if (cfgTtl) {
+      const kindMismatch =
+        cfgTtl.kind === "none" ? ack.ttl.kind !== "none" : cfgTtl.kind !== ack.ttl.kind;
+      const shortenedAbsolute = absoluteTtlShortened(cfgTtl, ack.ttl, ack.elapsed_secs);
+      // Without the room's age the sum cannot be checked, and a claim that
+      // cannot be checked is not taken: through 0.5.5 leaving the age out
+      // let one number end the room at any moment, with no warning.
+      const uncheckedAbsolute =
+        cfgTtl.kind === "absolute" &&
+        ack.ttl.kind === "absolute" &&
+        (!validSecs(ack.elapsed_secs) || !validSecs(ack.ttl.secs));
+      // An idle room's window is the sealed one plus any extensions, so a
+      // shorter one is a contradiction. Through 0.5.5 it was never compared.
+      const shrunkIdle =
+        cfgTtl.kind !== "none" &&
+        cfgTtl.kind !== "absolute" &&
+        cfgTtl.kind === ack.ttl.kind &&
+        !(validSecs(ack.ttl.secs) && ack.ttl.secs >= cfgTtl.secs);
+      if (kindMismatch || shortenedAbsolute || uncheckedAbsolute || shrunkIdle) {
         sayMismatch();
+        effectiveTtl =
+          cfgTtl.kind === "none"
+            ? { kind: "none", secs: 0 }
+            : { kind: cfgTtl.kind as typeof ack.ttl.kind, secs: cfgTtl.secs };
       }
+    } else if (ack.config_blob) {
+      // A first join whose blob does not open has nothing to hold the server
+      // to. The page keeps the kind the server names but sets no local
+      // deadline of its own: an unverifiable figure ends nothing early.
+      effectiveTtl = { kind: ack.ttl.kind, secs: Infinity };
     }
+    // A first join without a blob takes the server's clear values as they
+    // are; THREAT_MODEL.md says so. The room's own expiry is all the server
+    // offers then, and the page has nothing else to compare it with.
     this.events.onSecurityLevel?.(level);
     this.securityLevel = level;
     // What a commit seals again under the new key. A commit cannot change
     // the room's expiry or level, so a re-root that lands during the await
     // above changes nothing read here.
-    // Both fallbacks run when the config is missing or will not open (`cfg`
-    // is null): the clear values are all there is then. The coordinator's
-    // check of a commit's config compares only the expiry and the level.
-    this.sealed = {
-      ttl: cfg?.ttl ?? { kind: ack.ttl.kind, secs: ack.ttl.secs },
-      ceilingOptout: cfg?.ceilingOptout ?? ack.ceiling_optout,
-      level,
-    };
+    // Once a page holds a sealed config it keeps it until a blob that opens
+    // replaces it; the server's clear values are used only on a first join
+    // without a usable blob. The coordinator's check of a commit's config
+    // compares only the expiry and the level.
+    this.sealed = cfg
+      ? { ttl: cfg.ttl, ceilingOptout: cfg.ceilingOptout, level }
+      : { ttl: { kind: ack.ttl.kind, secs: ack.ttl.secs }, ceilingOptout: ack.ceiling_optout, level };
+    if (opened?.ttl) this.sealedFromBlob = true;
     // Members who left while this tab was away count as departures, the same
     // as a PEER_LEAVE it saw (amendment J), and an open vote they were part
     // of fails as voter-left now rather than at its deadline (amendment K).
@@ -908,7 +926,12 @@ export class Session {
     // otherwise inflate the room's age and cut what is left by as much, with
     // the sum still matching the sealed duration.
     const before = this.expiry;
-    switch (effectiveTtl.kind) {
+    // Nor does a join change the kind of expiry a page already keeps.
+    const kindNow = effectiveTtl.kind === "none" ? "none" : effectiveTtl.kind === "absolute" ? "absolute" : "idle";
+    if (before.kind !== "none" && kindNow !== before.kind) {
+      sayMismatch();
+      this.armExpiryClock(before);
+    } else switch (effectiveTtl.kind) {
       case "none":
         this.armExpiryClock({ kind: "none" });
         break;
