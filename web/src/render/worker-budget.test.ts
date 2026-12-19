@@ -161,7 +161,10 @@ class ThreadWorker implements WorkerLike {
 
 /// Renders once, and measures how long this thread went without running a
 /// timer meanwhile: the stand-in for a frozen tab.
-async function renderOnce(source: string): Promise<{ outcome: PreviewOutcome; ms: number; longestStallMs: number }> {
+async function renderOnce(
+  source: string,
+  budgetMs = BUDGET_MS,
+): Promise<{ outcome: PreviewOutcome; ms: number; longestStallMs: number }> {
   let last = performance.now();
   let longestStallMs = 0;
   const probe = setInterval(() => {
@@ -178,7 +181,7 @@ async function renderOnce(source: string): Promise<{ outcome: PreviewOutcome; ms
           r.dispose();
           resolve(o);
         },
-        { budgetMs: BUDGET_MS, startupMs: 20_000, retryMs: [] },
+        { budgetMs, startupMs: 20_000, retryMs: [] },
       );
       r.render(source);
     });
@@ -202,7 +205,9 @@ describe("a hostile document in the preview", () => {
 
   it("answers too large, not with 20 MB of HTML, for 24 KB that repeats one long address", async () => {
     const source = `[a]: https://example.org/${"x".repeat(20_000)}\n\n${"[a] ".repeat(1000)}`;
-    const { outcome, longestStallMs } = await renderOnce(source);
+    // A generous time budget, so only the size cap can stop this render: on a
+    // loaded machine the 1.5 s budget could fire first and answer too-complex.
+    const { outcome, longestStallMs } = await renderOnce(source, 20_000);
     expect(outcome).toEqual({ kind: "too-large" });
     expect(longestStallMs).toBeLessThan(500);
   });
