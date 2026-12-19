@@ -17,6 +17,10 @@ export type PreviewOutcome =
   | { kind: "rendered"; html: string; source: string }
   | { kind: "too-complex" }
   | { kind: "too-large" }
+  /// The worker did not load in time, or its script failed to load. With
+  /// `retrying`, a new one is on its way; without, it has stopped trying
+  /// until the next edit.
+  | { kind: "not-started"; retrying: boolean }
   | { kind: "failed" };
 
 /// The part of `Worker` this uses, so a test can stand in for it.
@@ -32,12 +36,19 @@ export interface PreviewBudget {
   budgetMs: number;
   /// How long a new worker may take to load before it counts as broken.
   startupMs: number;
+  /// How long to wait before each new try after a worker did not start,
+  /// one entry per try.
+  retryMs: readonly number[];
 }
 
 /// 1.5 s is ten times what an ordinary long document takes (a 50 KB
 /// document renders in well under 150 ms), and the inputs the audit used
 /// take several seconds at 25 KB and grow with the square of their size.
-export const DEFAULT_BUDGET: PreviewBudget = { budgetMs: 1500, startupMs: 15_000 };
+///
+/// A worker that does not load (a slow network, a loaded phone at join) is
+/// tried again three times, 2, 8 and 30 seconds later: nothing else would ask
+/// for a render until someone edits.
+export const DEFAULT_BUDGET: PreviewBudget = { budgetMs: 1500, startupMs: 15_000, retryMs: [2000, 8000, 30_000] };
 
 /// Vite finds this exact `new Worker(new URL(...))` form at build time and
 /// emits the worker as a same-origin file of its own.
@@ -71,6 +82,9 @@ export class PreviewRenderer {
   private pending: string | null = null;
   private nextId = 1;
   private disposed = false;
+  /// Workers in a row that did not start; a worker that does resets it.
+  private startupFailures = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly createWorker: () => WorkerLike,
@@ -82,6 +96,7 @@ export class PreviewRenderer {
   /// worker: it empties the preview at once.
   render(source: string): void {
     if (this.disposed) return;
+    this.cancelRetry();
     if (source === "") {
       this.pending = null;
       if (this.job) this.job.discard = true;
@@ -95,6 +110,7 @@ export class PreviewRenderer {
   dispose(): void {
     this.disposed = true;
     this.pending = null;
+    this.cancelRetry();
     this.stopWorker();
   }
 
@@ -114,10 +130,12 @@ export class PreviewRenderer {
     this.ready = false;
     worker.onmessage = (e) => this.onMessage(worker, e.data);
     worker.onerror = () => {
-      if (this.worker === worker) this.finish({ kind: "failed" });
+      if (this.worker !== worker) return;
+      if (this.ready) this.finish({ kind: "failed" });
+      else this.notStarted();
     };
     this.startupTimer = setTimeout(() => {
-      if (this.worker === worker && !this.ready) this.finish({ kind: "failed" });
+      if (this.worker === worker && !this.ready) this.notStarted();
     }, this.budget.startupMs);
     return worker;
   }
@@ -135,6 +153,7 @@ export class PreviewRenderer {
     const m = data as { type?: unknown; id?: unknown; html?: unknown };
     if (m.type === "ready") {
       this.ready = true;
+      this.startupFailures = 0;
       if (this.startupTimer) clearTimeout(this.startupTimer);
       this.startupTimer = null;
       this.armBudget();
@@ -166,6 +185,31 @@ export class PreviewRenderer {
     this.stopWorker();
     if (job && !job.discard) this.onOutcome(outcome);
     this.pump();
+  }
+
+  /// The worker never started: stop it, and try the same text again after a
+  /// wait, unless newer text is already waiting (it starts a worker at once)
+  /// or the tries are used up.
+  private notStarted(): void {
+    const job = this.job;
+    const source = job && !job.discard ? job.source : null;
+    this.stopWorker();
+    const wait = this.budget.retryMs[this.startupFailures];
+    this.startupFailures++;
+    const retrying = this.pending !== null || (source !== null && wait !== undefined);
+    if (source !== null && this.pending === null && wait !== undefined) {
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = null;
+        this.render(source);
+      }, wait);
+    }
+    if (source !== null) this.onOutcome({ kind: "not-started", retrying });
+    this.pump();
+  }
+
+  private cancelRetry(): void {
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
   }
 
   private stopWorker(): void {

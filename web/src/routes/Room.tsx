@@ -49,7 +49,7 @@ import {
   passphraseMaterial,
 } from "../keys-session";
 import { Api } from "../api";
-import { PreviewRenderer, createPreviewWorker } from "../render/preview";
+import { PreviewRenderer, createPreviewWorker, type PreviewOutcome } from "../render/preview";
 import { type TemperState } from "../ui/temper";
 import { QuorumDial, useAccent } from "../ui/dial";
 import { ShredModal } from "../ui/ShredModal";
@@ -121,7 +121,7 @@ function JoinableRoom(props: RoomProps) {
   // prints it only while that is the text in the editor (`pdfRefusal`).
   const [onScreen, setOnScreen] = useState({ source: "", html: "" });
   // Why the preview is showing an older render, if it is.
-  const [previewStalled, setPreviewStalled] = useState<"too-complex" | "too-large" | "failed" | null>(null);
+  const [previewStalled, setPreviewStalled] = useState<Exclude<PreviewOutcome, { kind: "rendered" }> | null>(null);
   const rendererRef = useRef<PreviewRenderer | null>(null);
   const [peerCount, setPeerCount] = useState(0);
   // What the status bar shows. Kept separate from peerCount, which is the
@@ -553,7 +553,7 @@ function JoinableRoom(props: RoomProps) {
         setPreviewStalled(null);
       } else {
         // The last good render stays on screen, with a note saying why.
-        setPreviewStalled(outcome.kind);
+        setPreviewStalled(outcome);
       }
     });
     rendererRef.current = renderer;
@@ -1196,11 +1196,23 @@ function JoinableRoom(props: RoomProps) {
         >
           {previewStalled && (
             <p className="hint" role="status">
-              {previewStalled === "too-complex"
-                ? "This document has become too complex to preview in time, so the preview shows the last version it could draw."
-                : previewStalled === "too-large"
-                  ? "This document has become too large to preview, so the preview shows the last version it could draw."
-                  : "The preview couldn't draw this document, so it shows the last version it could draw."}
+              {stallText(previewStalled)}
+              {previewStalled.kind === "not-started" && !previewStalled.retrying && (
+                <>
+                  {" "}
+                  <button
+                    onClick={() => {
+                      // A fresh worker for the text in the editor now; an
+                      // everyday reload would also work, but a
+                      // highest-security room forgets its key on reload.
+                      setPreviewStalled({ kind: "not-started", retrying: true });
+                      rendererRef.current?.render(editorRef.current?.getModel()?.getValue() ?? markdown);
+                    }}
+                  >
+                    Try again
+                  </button>
+                </>
+              )}
             </p>
           )}
           <div
@@ -1345,6 +1357,22 @@ function Purged() {
     window.location.replace("/gone.html");
   }, []);
   return null;
+}
+
+/// Why the preview is showing an older render, said in its pane.
+function stallText(stall: Exclude<PreviewOutcome, { kind: "rendered" }>): string {
+  switch (stall.kind) {
+    case "too-complex":
+      return "This document has become too complex to preview in time, so the preview shows the last version it could draw. Markdown export still works.";
+    case "too-large":
+      return "This document has become too large to preview, so the preview shows the last version it could draw. Markdown export still works.";
+    case "not-started":
+      return stall.retrying
+        ? "The preview hasn't loaded yet, so it may be behind the editor. It's trying again on its own."
+        : "The preview couldn't load, so it may be behind the editor. Markdown export still works.";
+    case "failed":
+      return "The preview couldn't draw this document, so it shows the last version it could draw. Markdown export still works.";
+  }
 }
 
 /// Export offered PDF at one fixed size and nothing else, so a long document

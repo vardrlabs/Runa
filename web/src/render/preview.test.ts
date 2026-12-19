@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PreviewRenderer, type PreviewOutcome, type WorkerLike } from "./preview";
+import { DEFAULT_BUDGET, PreviewRenderer, type PreviewOutcome, type WorkerLike } from "./preview";
+
+const RETRY_MS = DEFAULT_BUDGET.retryMs;
 
 /// A stand-in for the render worker that answers only when told to.
 class FakeWorker implements WorkerLike {
@@ -31,7 +33,7 @@ function setup(budgetMs = 1500) {
       return w;
     },
     (o) => outcomes.push(o),
-    { budgetMs, startupMs: 10_000 },
+    { ...DEFAULT_BUDGET, budgetMs, startupMs: 10_000 },
   );
   return { r, workers, outcomes };
 }
@@ -79,12 +81,79 @@ describe("the preview renderer", () => {
     expect(outcomes).toEqual([{ kind: "rendered", html: "<p>a</p>", source: "a" }]);
   });
 
-  it("gives up on a worker that never starts", () => {
+  it("stops a worker that never starts, says so, and tries again by itself", () => {
+    // A slow network or a loaded phone at join can keep the worker from
+    // loading in time. Nothing else would ask for a render until someone
+    // edits, so the preview stayed blank and the PDF refused.
     const { r, workers, outcomes } = setup();
     r.render("a");
     vi.advanceTimersByTime(10_000);
     expect(workers[0].terminated).toBe(true);
+    expect(outcomes).toEqual([{ kind: "not-started", retrying: true }]);
+    vi.advanceTimersByTime(RETRY_MS[0] - 1);
+    expect(workers).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(workers).toHaveLength(2);
+    workers[1].ready();
+    expect(workers[1].sent.map((m) => m.source)).toEqual(["a"]);
+    workers[1].answer("<p>a</p>");
+    expect(outcomes.at(-1)).toEqual({ kind: "rendered", html: "<p>a</p>", source: "a" });
+  });
+
+  it("counts a worker script that fails to load as not started", () => {
+    const { r, workers, outcomes } = setup();
+    r.render("a");
+    workers[0].onerror?.(new Event("error"));
+    expect(outcomes).toEqual([{ kind: "not-started", retrying: true }]);
+    vi.advanceTimersByTime(RETRY_MS[0]);
+    expect(workers).toHaveLength(2);
+  });
+
+  it("tries a bounded number of times, waiting longer each time, then says it has stopped", () => {
+    const { r, workers, outcomes } = setup();
+    r.render("a");
+    for (const wait of RETRY_MS) {
+      vi.advanceTimersByTime(10_000);
+      const before = workers.length;
+      vi.advanceTimersByTime(wait - 1);
+      expect(workers).toHaveLength(before);
+      vi.advanceTimersByTime(1);
+      expect(workers).toHaveLength(before + 1);
+    }
+    vi.advanceTimersByTime(10_000);
+    expect(outcomes.at(-1)).toEqual({ kind: "not-started", retrying: false });
+    expect(workers).toHaveLength(RETRY_MS.length + 1);
+    vi.advanceTimersByTime(10 * 60_000);
+    expect(workers).toHaveLength(RETRY_MS.length + 1);
+    // An edit still starts one, as it always did.
+    r.render("b");
+    expect(workers).toHaveLength(RETRY_MS.length + 2);
+  });
+
+  it("starts afresh at once for an edit made while it waits to try again", () => {
+    const { r, workers } = setup();
+    r.render("a");
+    vi.advanceTimersByTime(10_000);
+    r.render("b");
+    expect(workers).toHaveLength(2);
+    expect(workers[1].sent.map((m) => m.source)).toEqual(["b"]);
+    workers[1].ready();
+    workers[1].answer("<p>b</p>");
+    vi.advanceTimersByTime(60_000);
+    // The wait was for "a", which "b" replaced: no second start for it.
+    expect(workers.flatMap((w) => w.sent.map((m) => m.source))).toEqual(["a", "b"]);
+  });
+
+  it("does not try again after a worker that had started crashes", () => {
+    // A crash while drawing is most likely the document's doing; the next
+    // edit starts a new worker, as before.
+    const { r, workers, outcomes } = setup();
+    r.render("x");
+    workers[0].ready();
+    workers[0].onerror?.(new Event("error"));
     expect(outcomes).toEqual([{ kind: "failed" }]);
+    vi.advanceTimersByTime(10 * 60_000);
+    expect(workers).toHaveLength(1);
   });
 
   it("keeps one render in flight and renders only the newest text after it", () => {

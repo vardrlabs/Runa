@@ -104,7 +104,7 @@ async function renderOnce(source: string): Promise<{ outcome: PreviewOutcome; ms
           r.dispose();
           resolve(o);
         },
-        { budgetMs: BUDGET_MS, startupMs: 20_000 },
+        { budgetMs: BUDGET_MS, startupMs: 20_000, retryMs: [] },
       );
       r.render(source);
     });
