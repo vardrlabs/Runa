@@ -80,7 +80,10 @@ export interface SocketEvents {
   onPeerJoin(entry: RosterEntry): void;
   onPeerLeave(peerId: Uint8Array, reason?: number): void;
   onPurge(reason: string): void;
-  onTtlExtended(addSecs: number, effectiveSecs: number, addedBy: string): void;
+  /// The server extended the room's expiry. `remainingSecs` is what it says
+  /// is left (for an idle room, the window), `addSecs` what was asked for,
+  /// `kind` the kind of expiry it names. All of it is the server's word.
+  onTtlExtended(remainingSecs: number, addSecs: number, addedBy: string, kind?: string): void;
   onError(code: number): void;
   /// The document has outgrown a single snapshot frame, so its edit history
   /// can no longer be compacted.
@@ -835,15 +838,23 @@ export class RunaSocket {
     }
     if (header.frameType === FT.TTL_EXTEND) {
       try {
-        const j = JSON.parse(textDecoder.decode(parsed.body)) as {
-          add_secs: number;
-          effective_secs: number;
-          remaining_secs?: number;
-          added_by: string;
-        };
+        const j = JSON.parse(textDecoder.decode(parsed.body)) as Record<string, unknown>;
+        const secs = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
         // The server clamps extensions at a ceiling, so re-anchor on the
-        // value it computed rather than adding our own request locally.
-        this.events.onTtlExtended(j.remaining_secs ?? j.effective_secs, j.effective_secs, j.added_by);
+        // value it computed rather than adding our own request locally. A
+        // server that predates `remaining_secs` sent only the total, which
+        // for an idle room is the window and for an absolute one errs late.
+        const remaining = secs(j.remaining_secs) ?? secs(j.effective_secs);
+        if (remaining === null) return;
+        // `add_secs` is the amount asked for. Through 0.5.5 the total
+        // lifetime was passed here, so a half-hour extension of a day-long
+        // room read "EXTENDED +1470m".
+        this.events.onTtlExtended(
+          remaining,
+          secs(j.add_secs) ?? 0,
+          typeof j.added_by === "string" ? j.added_by : "",
+          typeof j.kind === "string" ? j.kind : undefined,
+        );
       } catch {
         return;
       }

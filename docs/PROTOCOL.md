@@ -215,7 +215,15 @@ cannot pin a room in memory indefinitely. The broadcast carries both
 (what is actually left, measured by the server). Clients re-anchor on
 `remaining_secs`: `add_secs` is a request, not a result, and a client that
 added its own request locally would drift past the real deadline once the
-clamp engaged. The clear-text form is acceptable because TTL is public
+clamp engaged. The broadcast is the server's word, so a client takes it only
+when it moves the expiry later: one that would end the room sooner than the
+client already knows it ends (counting the time since by whichever of its
+clocks moved further, with 30 seconds' allowance that never shortens
+anything), shrink an idle window, or name another kind of expiry is ignored
+and raises the TTL-mismatch warning. Through 0.5.5 it was taken as sent, so one
+frame with `remaining_secs: 1` ended a room a second later. A reconnect's
+JOIN_ACK is held to the same rule. The clear-text form is acceptable because
+TTL is public
 scheduling information by design: the server must know it to enforce it.
 
 **E · DOC_ACK (0x09), resending, and split updates.** DOC_UPDATE was

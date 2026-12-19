@@ -97,6 +97,36 @@ export function absoluteTtlShortened(
   return claimedTotal < cfg.secs - 1;
 }
 
+/// How far below what this tab already knows a server's word on an absolute
+/// expiry may fall before it is taken as a shortening. It absorbs network
+/// delay and whole-second rounding, both well under this. It is not a budget
+/// a server can spend again and again: a value inside it never moves the
+/// deadline earlier, it only goes unremarked.
+export const TTL_SLACK_MS = 30_000;
+
+/// Where an absolute expiry stood when this tab last set it: `remainingMs`
+/// left at `perfAt` on performance.now() and `wallAt` on Date.now().
+export interface ExpiryAnchor {
+  perfAt: number;
+  wallAt: number;
+  remainingMs: number;
+}
+
+/// What an absolute expiry certainly still has left now. The time since the
+/// anchor is the larger of the two clocks' readings: performance.now() stops
+/// while some machines sleep, and Date.now() can be set back, but neither
+/// runs fast, so the larger one never says less time has passed than did.
+export function remainingAtLeastMs(a: ExpiryAnchor, perfNow: number, wallNow: number): number {
+  const since = Math.max(0, perfNow - a.perfAt, wallNow - a.wallAt);
+  return a.remainingMs - since;
+}
+
+/// Whether a server's figure for an expiry can be used at all: a finite
+/// number of seconds, not negative.
+function validSecs(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0;
+}
+
 /// Replace a roster with the server's authoritative one.
 ///
 /// This existed inline as a loop that only ever called `set`, so a JOIN_ACK
@@ -246,7 +276,7 @@ export type LadderPhase =
 
 type ExpiryModel =
   | { kind: "none" }
-  | { kind: "absolute"; deadlinePerfMs: number }
+  | { kind: "absolute"; deadlinePerfMs: number; anchor: ExpiryAnchor }
   | { kind: "idle"; windowMs: number; lastActivityPerfMs: number };
 
 export interface SessionEvents {
@@ -559,8 +589,8 @@ export class Session {
         onPeerJoin: (entry) => peerJoined(entry, true),
         onPeerLeave: (peerId, reason) => peerLeft(peerId, reason),
         onPurge: (reason) => events.onPurge(reason),
-        onTtlExtended: (remaining, effective, addedBy) =>
-          sessionRef?.handleTtlExtended(remaining, effective, addedBy),
+        onTtlExtended: (remaining, added, addedBy, kind) =>
+          sessionRef?.handleTtlExtended(remaining, added, addedBy, kind),
         onError: (code) => {
           // Removed from the room (amendment K): its old key opens nothing,
           // so trying again would only ever be refused.
@@ -808,21 +838,41 @@ export class Session {
     // key written into the tab's saved state.
     const cfg = ack.config_blob ? await this.decryptConfigBlob(ack.config_blob) : null;
     const level = securityLevelOf(cfg);
+    // Said at most once per join, however many checks below disagree.
+    let mismatchSaid = false;
+    const sayMismatch = () => {
+      if (!mismatchSaid) this.events.onTtlMismatch();
+      mismatchSaid = true;
+    };
     if (ack.config_blob) {
       const cfgTtl = cfg?.ttl;
       if (cfgTtl) {
         const kindMismatch =
           cfgTtl.kind === "none" ? ack.ttl.kind !== "none" : cfgTtl.kind !== ack.ttl.kind;
         const shortenedAbsolute = absoluteTtlShortened(cfgTtl, ack.ttl, ack.elapsed_secs);
-        if (kindMismatch || shortenedAbsolute) {
-          this.events.onTtlMismatch();
+        // Without the room's age the sum cannot be checked, and a claim that
+        // cannot be checked is not taken: through 0.5.5 leaving the age out
+        // let one number end the room at any moment, with no warning.
+        const uncheckedAbsolute =
+          cfgTtl.kind === "absolute" &&
+          ack.ttl.kind === "absolute" &&
+          (!validSecs(ack.elapsed_secs) || !validSecs(ack.ttl.secs));
+        // An idle room's window is the sealed one plus any extensions, so a
+        // shorter one is a contradiction. Through 0.5.5 it was never compared.
+        const shrunkIdle =
+          cfgTtl.kind !== "none" &&
+          cfgTtl.kind !== "absolute" &&
+          cfgTtl.kind === ack.ttl.kind &&
+          !(validSecs(ack.ttl.secs) && ack.ttl.secs >= cfgTtl.secs);
+        if (kindMismatch || shortenedAbsolute || uncheckedAbsolute || shrunkIdle) {
+          sayMismatch();
           effectiveTtl =
             cfgTtl.kind === "none"
               ? { kind: "none", secs: 0 }
               : { kind: cfgTtl.kind as typeof ack.ttl.kind, secs: cfgTtl.secs };
         }
       } else {
-        this.events.onTtlMismatch();
+        sayMismatch();
       }
     }
     this.events.onSecurityLevel?.(level);
@@ -853,23 +903,45 @@ export class Session {
     // heartbeat. One still waiting for keys says it when they arrive.
     if (!this.socket.isAwaitingKeys) void this.announcePresence();
 
+    // A tab that was here before already knows where the expiry stood, and
+    // a join does not take time off it: on a reconnect a server could
+    // otherwise inflate the room's age and cut what is left by as much, with
+    // the sum still matching the sealed duration.
+    const before = this.expiry;
     switch (effectiveTtl.kind) {
       case "none":
         this.armExpiryClock({ kind: "none" });
         break;
-      case "absolute":
+      case "absolute": {
+        const perfNow = performance.now();
+        const wallNow = Date.now();
+        // A figure that is not a number of seconds ends nothing early.
+        let remainingMs = validSecs(effectiveTtl.secs) ? effectiveTtl.secs * 1000 : Infinity;
+        if (before.kind === "absolute") {
+          const floor = remainingAtLeastMs(before.anchor, perfNow, wallNow);
+          if (remainingMs < floor - TTL_SLACK_MS) sayMismatch();
+          remainingMs = Math.max(remainingMs, floor);
+        }
         this.armExpiryClock({
           kind: "absolute",
-          deadlinePerfMs: performance.now() + effectiveTtl.secs * 1000,
+          deadlinePerfMs: perfNow + remainingMs,
+          anchor: { perfAt: perfNow, wallAt: wallNow, remainingMs },
         });
         break;
-      default:
+      }
+      default: {
+        let windowMs = validSecs(effectiveTtl.secs) ? effectiveTtl.secs * 1000 : Infinity;
+        if (before.kind === "idle") {
+          if (windowMs < before.windowMs) sayMismatch();
+          windowMs = Math.max(windowMs, before.windowMs);
+        }
         this.armExpiryClock({
           kind: "idle",
-          windowMs: effectiveTtl.secs * 1000,
+          windowMs,
           lastActivityPerfMs: performance.now(),
         });
         break;
+      }
     }
 
     this.events.onPeersChanged(this.internals.roster.size);
@@ -1264,11 +1336,41 @@ export class Session {
   /// the local clock would drift past the real deadline, and the extender
   /// used to count its own request twice, once locally and once from the
   /// broadcast it also receives.
-  handleTtlExtended(remainingSecs: number, addSecs: number, addedBy: string): void {
-    if (this.expiry.kind === "absolute" && remainingSecs > 0) {
-      this.expiry.deadlinePerfMs = performance.now() + remainingSecs * 1000;
+  ///
+  /// The frame is the server's and nothing authenticates it, so it may only
+  /// move the expiry later (amendment D). Through 0.5.5 it was taken as it
+  /// came: one frame saying a second was left ended a day-long room a second
+  /// later on every page, with no warning, past the sealed-config check that
+  /// JOIN_ACK gets. Now a frame that would end the room earlier than this tab
+  /// already knows it ends, shrink an idle window, or name another kind of
+  /// expiry than the room's changes nothing and raises the same mismatch
+  /// warning as a JOIN_ACK that contradicts the sealed config. What this tab
+  /// knows already respects the sealed config, since JOIN_ACK checked it.
+  handleTtlExtended(remainingSecs: number, addSecs: number, addedBy: string, kind?: string): void {
+    const sealedKind = this.sealed?.ttl.kind;
+    if (kind !== undefined && sealedKind !== undefined && kind !== sealedKind) {
+      this.events.onTtlMismatch();
+      return;
+    }
+    if (this.expiry.kind === "absolute") {
+      const perfNow = performance.now();
+      const wallNow = Date.now();
+      const floor = remainingAtLeastMs(this.expiry.anchor, perfNow, wallNow);
+      const claimed = remainingSecs * 1000;
+      if (claimed < floor - TTL_SLACK_MS) {
+        this.events.onTtlMismatch();
+        return;
+      }
+      const remainingMs = Math.max(claimed, floor);
+      this.expiry.deadlinePerfMs = perfNow + remainingMs;
+      this.expiry.anchor = { perfAt: perfNow, wallAt: wallNow, remainingMs };
     } else if (this.expiry.kind === "idle") {
-      if (remainingSecs > 0) this.expiry.windowMs = remainingSecs * 1000;
+      const claimed = remainingSecs * 1000;
+      if (claimed < this.expiry.windowMs) {
+        this.events.onTtlMismatch();
+        return;
+      }
+      this.expiry.windowMs = claimed;
       this.refreshActivity();
     }
     this.wiped = false;

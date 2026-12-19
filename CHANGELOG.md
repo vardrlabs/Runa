@@ -252,6 +252,30 @@ section, so this file is not documentation of the release, it is part of it.
   keeps at least one. Before turning the limits on I checked them against what
   the page sends, and it already holds its edits to half of what the server
   allows.
+- **A server could end a room early by saying it had been extended.** When
+  someone extends a room, the server tells every page how long is left, and
+  from 0.2.0-rc.2 through 0.5.5 the page took that figure as it came. One
+  extension message saying a second was left ended a day-long room a second
+  later on every open page, wiping each page's copy, with no warning, and the
+  status line even said the room had been extended. The page compares the
+  expiry a server reports on joining with the one sealed in the room's
+  encrypted config, and warns if the server claims less, but this message
+  never went through that check. An idle room's window was open to the same
+  trick, and so was the report on joining: an idle room's window was never
+  compared with the sealed one, and a server that left out the room's age
+  skipped the comparison for a timed room. Now an extension can only move
+  the expiry later. One that would end the room sooner than the page already
+  knows it ends, shrink an idle window or name another kind of expiry
+  changes nothing and shows the same warning, and so does a report on
+  joining that shrinks an idle window, leaves out the room's age, or, on a
+  reconnect, takes time off what the page already knew was left. Allowing for
+  network delay, the page accepts a figure up to 30 seconds short without
+  warning, but it never moves the expiry earlier for it. A server that runs
+  the room can still delete it whenever it likes, which the threat model
+  already said. What it can't do any more is pass off an early end as the
+  room's own expiry. Nothing in a room was exposed. The status line also
+  said "EXTENDED +1470m" for a half-hour extension of a day-long room, because
+  it was handed the room's whole lifetime, and it now shows what was added.
 - **url 2.5.9, clear of an advisory published in November 2026.**
   RUSTSEC-2026-0592 is a stack overflow in `Url::origin()`: a `blob:` URL
   nested thousands of times makes it call itself until the process aborts.

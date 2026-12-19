@@ -620,12 +620,22 @@ consistently. For a room with an absolute expiry, JOIN_ACK reports the time
 remaining and `elapsed_secs`, the room's age by the server's clock. The client
 adds the two and compares the sum with the duration sealed in the room's
 encrypted config, and warns, and keeps the sealed value, if the server claims
-less. A server that also inflates `elapsed_secs` makes the sum come out right
-while ending the room early, and no warning appears. A server that omits
-`elapsed_secs` skips that comparison, though the check that the kind of expiry
-matches still runs. Neither gains the server anything, since it can delete a
-room whenever it likes. What the check does is stop a server from shortening a
-room by changing one number, and make a bug that does so visible.
+less. A server that omits `elapsed_secs` gets the same warning, since its claim
+can't be checked. For an idle room the window it reports is compared with the
+sealed window, and one shorter is a contradiction. A server that also inflates
+`elapsed_secs` makes the sum come out right while ending the room early, and on
+a page's first join no warning appears. After that the page holds the server
+to what it already knows: neither a later JOIN_ACK nor a TTL_EXTEND can move
+the expiry earlier than the page's own reckoning of what is left, or shrink an
+idle window, and one that tries changes nothing and shows the warning. The page
+counts the time since with whichever of its two clocks has moved further,
+because the monotonic one stops while some machines sleep, and it lets a figure
+fall up to 30 seconds short for network delay without warning, though it never
+moves the expiry earlier for it. Through 0.5.5 TTL_EXTEND skipped every one of
+these checks, so a single frame could end a room a second later on every page.
+None of this gains the server anything, since it can delete a room whenever it
+likes. What the checks do is stop a server from shortening a room by changing
+one number, and make a bug that does so visible.
 
 The restart warning is server-authored and unauthenticated, like every other
 server event. A hostile server can announce a restart that never comes, or stop
