@@ -24,7 +24,6 @@ use crate::runar::room::{PeerKx, TtlKind};
 use crate::error::WireCode;
 use crate::gjallarhorn;
 use crate::heimdall::ratelimit::RateLimiter;
-use crate::heimdall::roombudget::Share;
 use crate::runar::log::LogEntry;
 use crate::runar::room::{
     JoinError, PurgeAckStatus, ReRoot, Room, RoomState,
@@ -249,6 +248,37 @@ impl ConnLimits {
     }
 }
 
+/// What a join costs the room's budget: the PEER_JOIN every member's queue
+/// takes for it now and the PEER_LEAVE it takes when the connection goes,
+/// each with the queue's per-frame charge (flood review F2). Both are
+/// bounded: a PEER_JOIN carries a peer id, two keys and a signature, at most
+/// 410 bytes, and a PEER_LEAVE a peer id and a close code, at most 84
+/// (`charge_tests`).
+const JOIN_EVENT_MAX: usize = 512;
+const LEAVE_EVENT_MAX: usize = 128;
+const JOIN_COST: usize = JOIN_EVENT_MAX + LEAVE_EVENT_MAX + 2 * crate::runar::room::QUEUED_FRAME_OVERHEAD;
+
+/// The largest TTL_EXTEND event the server broadcasts for one TTL_EXTEND:
+/// a peer id, three numbers and a kind name, at most 186 bytes
+/// (`charge_tests`).
+const TTL_EVENT_MAX: usize = 256;
+
+/// What one frame costs the room's budget: what it puts in each queue it
+/// reaches. A relayed frame is its own length plus the envelope and the
+/// queue's charge; a TTL_EXTEND is answered with a larger server event to
+/// every member, so it costs that event (flood review F2).
+fn budget_cost(data: &[u8]) -> usize {
+    let len = if data.get(3) == Some(&FT_TTL_EXTEND) { data.len().max(TTL_EVENT_MAX) } else { data.len() };
+    len + crate::runar::room::RELAY_OVERHEAD
+}
+
+/// A frame this connection sent that the room's budget has not taken yet.
+struct Held {
+    data: Bytes,
+    /// When to ask the budget again.
+    retry: tokio::time::Instant,
+}
+
 pub async fn handle_socket(mut socket: WebSocket, state: AppState, room_hex: String, ip: String) {
     // The restart tickets are out: this process takes nobody in, whatever the
     // room, so a page reconnecting after its 1012 cannot join the stopping
@@ -446,6 +476,18 @@ async fn run_connection(
         _ => None,
     };
 
+    // A join puts a PEER_JOIN in every member's queue now and a PEER_LEAVE
+    // when the connection goes. Both are paid for out of the room's budget
+    // before the connection is let in, waiting its turn like a frame, so
+    // join churn reaches nobody's queue faster than the room may send
+    // (flood review F2). It waits rather than fails: the key was right.
+    let write_limit = cfg.socket_idle_limit;
+    let budget = room.inbound(&cfg);
+    let mut flow = budget.flow(&ip);
+    while let Err(wait) = budget.take(&mut flow, JOIN_COST, std::time::Instant::now()) {
+        tokio::time::sleep(wait).await;
+    }
+
     // The real bound on a peer's outbound queue is
     // `max_queued_bytes_per_conn`, enforced by `PeerTx`, which charges every
     // frame a slot's worth of overhead. Slots are sized so they never run out
@@ -564,17 +606,7 @@ async fn run_connection(
         }
     }
 
-    let join_evt = json_frame(
-        room_id,
-        FT_PEER_JOIN,
-        &serde_json::json!({
-            "peer_id": B64.encode(peer_id),
-            "pubkey": session_pubkey.map(|k| B64.encode(k)),
-            "joined_at_seq": entry.joined_at_seq,
-            "kx_pubkey": entry.kx.as_ref().map(|k| B64.encode(&k.pubkey)),
-            "kx_sig": entry.kx.as_ref().map(|k| B64.encode(&k.sig)),
-        }),
-    );
+    let join_evt = peer_join_event(room_id, peer_id, session_pubkey.as_deref(), entry.joined_at_seq, entry.kx.as_ref());
     room.broadcast_event(&join_evt, None).await;
 
     if room.current_state() == RoomState::Draining {
@@ -583,13 +615,11 @@ async fn run_connection(
     }
 
     let limits = ConnLimits::new(&cfg);
-    let budget = room.inbound(&cfg);
-    let mut share = Share::new(std::time::Instant::now());
-    // A frame this connection sent that the room's budget cannot take yet,
-    // and when to ask again. While one is held this connection's socket is
-    // not read, so its own TCP window pushes back on the sender and frames
-    // keep their order; what is queued for it is still written out.
-    let mut held: Option<(Bytes, tokio::time::Instant)> = None;
+    // A frame this connection sent that the room's budget cannot take yet.
+    // While one is held this connection's socket is not read, so its own TCP
+    // window pushes back on the sender and frames keep their order; what is
+    // queued for it is still written out.
+    let mut held: Option<Held> = None;
     let mut conn_ok: ConnResult = Ok(());
     // One sync replay in flight per connection. Each DOC_SYNC_REQ can pull the
     // whole room log, so letting them queue turns one small frame into an
@@ -610,10 +640,10 @@ async fn run_connection(
     // good, holding its queue, its unfinished inbound message and its slot.
     // A write gets as long as a connection may stay quiet: a full frame
     // still goes out in time over a link of about 6 KB a second.
-    let write_limit = cfg.socket_idle_limit;
     let mut write_stalled = false;
 
     loop {
+        let wake = held.as_ref().map_or_else(tokio::time::Instant::now, |h| h.retry);
         tokio::select! {
             // A message that has arrived is read before the idle deadline is
             // checked, so a connection whose presence frames waited unread
@@ -638,7 +668,8 @@ async fn run_connection(
                             conn_ok = Err(WireCode::RateLimited);
                             break;
                         }
-                        held = Some((data, tokio::time::Instant::now()));
+                        let now = tokio::time::Instant::now();
+                        held = Some(Held { data, retry: now });
                     }
                     Some(Ok(Message::Text(_))) => {
                         conn_ok = Err(WireCode::ProtocolError);
@@ -659,13 +690,14 @@ async fn run_connection(
             // Not while a frame is held: this connection has sent a whole
             // message and its socket is not being read, so nothing it could
             // hold grows, and the room's budget always takes the frame in the
-            // end (one frame never costs more than the burst). The deadline
-            // starts again once the room takes it, below.
+            // end (one frame never costs more than the burst, and waiting
+            // frames are served in turn). The deadline starts again once the
+            // room takes it, below.
             () = &mut idle, if held.is_none() => {
                 conn_ok = Err(WireCode::Idle);
                 break;
             }
-            _ = tokio::time::sleep_until(held.as_ref().map_or_else(tokio::time::Instant::now, |h| h.1)), if held.is_some() => {}
+            _ = tokio::time::sleep_until(wake), if held.is_some() => {}
             outbound = rx.recv() => {
                 match outbound {
                     Some(bytes) => {
@@ -722,19 +754,25 @@ async fn run_connection(
             }
         }
 
-        let Some((data, _)) = held.take() else {
+        let Some(mut h) = held.take() else {
             continue;
         };
+        let now = tokio::time::Instant::now();
         // The room's inbound budget, shared by all of its connections, for
         // every frame that reaches anyone else (ADR 0017). A frame it cannot
         // take yet is held, never refused: see `heimdall::roombudget`.
-        if reaches_others(&data) {
-            let cost = data.len() + crate::runar::room::RELAY_OVERHEAD;
-            if let Err(wait) = budget.take(&mut share, cost, room.peer_count(), std::time::Instant::now()) {
-                held = Some((data, tokio::time::Instant::now() + wait));
+        if reaches_others(&h.data) {
+            if now < h.retry {
+                held = Some(h);
+                continue;
+            }
+            if let Err(wait) = budget.take(&mut flow, budget_cost(&h.data), std::time::Instant::now()) {
+                h.retry = now + wait;
+                held = Some(h);
                 continue;
             }
         }
+        let Held { data, .. } = h;
         // Closed while the frame waited: it is dropped like any other frame
         // sent after the last error was queued.
         if final_error.get().is_some() {
@@ -784,19 +822,60 @@ async fn run_connection(
     }
 
     room.remove_peer(&peer_id);
-    let leave = json_frame(
-        room_id,
-        FT_PEER_LEAVE,
-        &serde_json::json!({
-            "peer_id": B64.encode(peer_id),
-            "reason": conn_ok.err().map(u16::from),
-        }),
-    );
+    let leave = peer_leave_event(room_id, peer_id, conn_ok.err());
     room.broadcast_event(&leave, Some(peer_id)).await;
     if room.peer_count() == 0 && room.current_state() == RoomState::Active {
         room.mark_state(RoomState::Draining);
     }
     conn_ok
+}
+
+/// The TTL_EXTEND event every member is sent when one of them extends the
+/// room's timer.
+fn ttl_extend_event(room_id: [u8; 16], sender: [u8; 16], add: u64, effective: u64, remaining: u64, kind: TtlKind) -> Bytes {
+    json_frame(
+        room_id,
+        FT_TTL_EXTEND,
+        &serde_json::json!({
+            "added_by": B64.encode(sender),
+            "add_secs": add,
+            "effective_secs": effective,
+            "remaining_secs": remaining,
+            "kind": match kind {
+                TtlKind::Absolute => "absolute",
+                TtlKind::IdleEdit => "idle-edit",
+                TtlKind::IdlePeers => "idle-peers",
+                TtlKind::None => "none",
+            },
+        }),
+    )
+}
+
+/// The PEER_JOIN every member is sent for a new connection.
+fn peer_join_event(room_id: [u8; 16], peer_id: [u8; 16], pubkey: Option<&[u8]>, joined_at_seq: u64, kx: Option<&PeerKx>) -> Bytes {
+    json_frame(
+        room_id,
+        FT_PEER_JOIN,
+        &serde_json::json!({
+            "peer_id": B64.encode(peer_id),
+            "pubkey": pubkey.map(|k| B64.encode(k)),
+            "joined_at_seq": joined_at_seq,
+            "kx_pubkey": kx.map(|k| B64.encode(&k.pubkey)),
+            "kx_sig": kx.map(|k| B64.encode(&k.sig)),
+        }),
+    )
+}
+
+/// The PEER_LEAVE every member is sent when a connection goes.
+fn peer_leave_event(room_id: [u8; 16], peer_id: [u8; 16], reason: Option<WireCode>) -> Bytes {
+    json_frame(
+        room_id,
+        FT_PEER_LEAVE,
+        &serde_json::json!({
+            "peer_id": B64.encode(peer_id),
+            "reason": reason.map(u16::from),
+        }),
+    )
 }
 
 /// Whether a frame is relayed or answered to anyone but its sender, and so
@@ -1110,22 +1189,7 @@ async fn process_frame(
                 // drifts past the real deadline (and double-counts its own
                 // request on top of the broadcast).
                 let remaining = remaining_secs(room);
-                let evt = json_frame(
-                    room.id,
-                    FT_TTL_EXTEND,
-                    &serde_json::json!({
-                        "added_by": B64.encode(sender),
-                        "add_secs": add,
-                        "effective_secs": effective,
-                        "remaining_secs": remaining,
-                        "kind": match room.ttl.kind {
-                            TtlKind::Absolute => "absolute",
-                            TtlKind::IdleEdit => "idle-edit",
-                            TtlKind::IdlePeers => "idle-peers",
-                            TtlKind::None => "none",
-                        },
-                    }),
-                );
+                let evt = ttl_extend_event(room.id, sender, add, effective, remaining, room.ttl.kind);
                 room.broadcast_event(&evt, None).await;
             }
             Ok(())
@@ -1296,6 +1360,29 @@ fn envelop_entry(entry: &LogEntry, index: Option<u64>) -> Bytes {
     match index {
         Some(i) => crate::runar::room::envelop_indexed(frame, entry.sender, i),
         None => crate::runar::room::envelop(frame, entry.sender),
+    }
+}
+
+/// The server's own broadcasts are charged to the room's budget at fixed
+/// bounds (flood review F2), so the largest of each must fit its bound.
+#[cfg(test)]
+mod charge_tests {
+    use super::*;
+
+    #[test]
+    fn the_events_a_join_and_a_ttl_extension_send_fit_what_they_are_charged() {
+        let kx = PeerKx { pubkey: vec![4; 65], sig: vec![1; 64] };
+        let join = peer_join_event([1; 16], [2; 16], Some(&[3; 65]), u64::MAX, Some(&kx));
+        assert!(join.len() <= JOIN_EVENT_MAX, "PEER_JOIN is {} bytes", join.len());
+        let leave = peer_leave_event([1; 16], [2; 16], Some(WireCode::Idle));
+        assert!(leave.len() <= LEAVE_EVENT_MAX, "PEER_LEAVE is {} bytes", leave.len());
+        let ttl = ttl_extend_event([1; 16], [2; 16], 720 * 3600, u64::MAX, u64::MAX, TtlKind::IdlePeers);
+        assert!(ttl.len() <= TTL_EVENT_MAX, "TTL_EXTEND's event is {} bytes", ttl.len());
+        // A TTL_EXTEND is charged at least its event, whatever its own size.
+        let mut frame = Header::new(FT_TTL_EXTEND, [1; 16], 0, [0; 4], 0).encode();
+        frame.extend_from_slice(br#"{"add_secs":1}"#);
+        assert!(budget_cost(&frame) >= ttl.len() + crate::runar::room::QUEUED_FRAME_OVERHEAD);
+        eprintln!("largest PEER_JOIN {} B, PEER_LEAVE {} B, TTL_EXTEND event {} B", join.len(), leave.len(), ttl.len());
     }
 }
 
