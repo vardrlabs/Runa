@@ -136,9 +136,18 @@ export interface SocketOptions {
   ackTimeoutMs?: number;
   /// How often a quiet connection is asked to prove it is alive.
   heartbeatMs?: number;
+  /// Present a held restart ticket to the server (amendment I). With it, a
+  /// ticket from a restart close is presented before the next JOIN, not only
+  /// after a 4001, so a newer ticket replaces a room brought back from an
+  /// older one even when the older one's key still opens it (audit S6).
+  presentTicket?: (ticket: string) => Promise<"restored" | "retry" | "gone" | "name-taken">;
 }
 
 const textDecoder = new TextDecoder();
+
+/// How long after it arrived a held restart ticket is still presented before
+/// a JOIN. The server honours one for ten minutes after it was issued.
+const TICKET_PRESENT_MS = 9 * 60_000;
 
 interface Limits {
   maxFrameBytes: number;
@@ -332,6 +341,12 @@ export class RunaSocket {
   /// succeeds. Kept past that, a room shredded after coming back could be
   /// brought back again by a second restart inside the ticket's lifetime.
   private restartTicket: { ticket: string; at: number } | null = null;
+  /// Whether the server has taken the held ticket, so it is not presented
+  /// again before every reconnect. Reset when a new ticket arrives.
+  private ticketPresented = false;
+  /// Bumped by every `connect`, so one that awaited a ticket presentation
+  /// can tell that a later one has started and step aside.
+  private connectSeq = 0;
   /// The room removed this member (amendment K). Said once, whether the
   /// ERROR or the close arrives first.
   private removed = false;
@@ -457,6 +472,12 @@ export class RunaSocket {
 
   async connect(): Promise<void> {
     if (this.closedByUs) return;
+    const seq = ++this.connectSeq;
+    const held = this.ticketToPresent();
+    if (held) {
+      await this.presentHeldTicket(held);
+      if (this.closedByUs || seq !== this.connectSeq) return;
+    }
     const url = this.opts.url;
     if (url.startsWith("ws://") && !this.opts.insecureAllowed) {
       throw new Error("insecure ws:// refused; RUNA_ALLOW_INSECURE=1 required");
@@ -491,6 +512,35 @@ export class RunaSocket {
       if (!this.closedByUs) this.scheduleReconnect();
     };
     ws.onerror = () => {};
+  }
+
+  /// Before joining with a restart ticket in hand, give the ticket to the
+  /// server first. It answers 200 when the room is already back from a ticket
+  /// of the same stop, 201 when it restored it or replaced one brought back
+  /// from an older stop, and either way the JOIN that follows finds the room
+  /// at its newest state. Anything else, a network error included, leaves
+  /// the JOIN to go ahead as it always did, with the 4001 path behind it.
+  private async presentHeldTicket(held: { ticket: string; at: number }): Promise<void> {
+    const present = this.opts.presentTicket;
+    if (!present) return;
+    let result: "restored" | "retry" | "gone" | "name-taken";
+    try {
+      result = await present(held.ticket);
+    } catch {
+      return;
+    }
+    if (result === "restored" && this.restartTicket === held) this.ticketPresented = true;
+  }
+
+  /// The held ticket, when one should be presented before the next JOIN.
+  /// Checked without awaiting, so a connect with nothing to present opens its
+  /// socket at once, as it always did.
+  private ticketToPresent(): { ticket: string; at: number } | null {
+    const held = this.restartTicket;
+    if (!held || !this.opts.presentTicket || this.ticketPresented) return null;
+    // The server stops honouring a ticket ten minutes after it was issued.
+    if (Date.now() - held.at > TICKET_PRESENT_MS) return null;
+    return held;
   }
 
   private scheduleReconnect(): void {
@@ -785,6 +835,7 @@ export class RunaSocket {
         const { ticket } = JSON.parse(textDecoder.decode(parsed.body)) as { ticket: unknown };
         if (typeof ticket === "string" && ticket.length > 0 && ticket.length <= 64 * 1024) {
           this.restartTicket = { ticket, at: Date.now() };
+          this.ticketPresented = false;
           this.events.onRestartTicket?.(ticket);
         }
       } catch {

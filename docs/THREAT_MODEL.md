@@ -501,8 +501,12 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   and then only as an empty room.** Tickets are issued when the process
   stops, only for rooms still alive at that moment, so a room shredded before
   then has none. One shredded after it was brought back is a tombstone in the
-  new process, which refuses the ticket. A tombstone lives only in memory,
-  though. If that process stops too before the first stop's tickets expire,
+  new process, which refuses every ticket issued no later than the one the
+  room was brought back from. A ticket from a later stop than that still
+  brings it back, as the next point says, so a room brought back from an
+  older stop's ticket and shredded returns if someone who was there at a
+  later stop presents theirs, a member whose tab was away at the shred, say.
+  A tombstone lives only in memory, though. If that process stops too before the first stop's tickets expire,
   ten minutes after it, the next process has never heard of the shred, and a
   ticket from the first stop brings the room back, empty, under its old link
   or passphrase. Nothing that was written comes back, since the server never
@@ -512,15 +516,25 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   ticket replaces it when a ticket from a later stop arrives: the room takes
   the later ticket's way in, settings and epochs, and every connection that
   joined under the older one is closed and has to join again with what it
-  holds. A ticket from the same stop or an earlier one changes nothing. So a
-  person removed from a room (amendment K), who still holds a ticket from
-  before the removal, can bring the room back under their old passphrase
-  after two quick restarts only until someone who was there at the later stop
-  presents theirs. If nobody does within ten minutes, or the later stop was a
-  crash, which hands out no tickets, the removed person's empty room stands
-  under the old way in, and the others need a new room. Tickets are ordered
-  by the server's clock in whole seconds, so two stops within the same second
-  count as one.
+  holds. A ticket from the same stop or an earlier one changes nothing. A
+  page presents a ticket it was handed before it joins again, so a member
+  from the later stop replaces the room even when the older ticket's way in
+  would still let them in. So a person removed from a room (amendment K), who
+  still holds a ticket from before the removal, can bring the room back under
+  their old passphrase after two quick restarts only until someone who was
+  there at the later stop presents theirs. If nobody does within ten minutes,
+  or the later stop was a crash, which hands out no tickets, the removed
+  person's empty room stands under the old way in, and the others need a new
+  room. If that room is still standing when the server stops a third time,
+  the removed person is handed a ticket from that stop, newer than everyone
+  else's, and theirs wins from then on; that takes three restarts inside ten
+  minutes with nobody from the second stop presenting in between. Tickets are
+  ordered by the server's clock in whole seconds, so two stops within the
+  same second count as one. If the clock steps backwards between two stops (a
+  time correction, or a virtual machine restored or moved), the earlier
+  stop's tickets rank as the newer ones and win, and a ticket stamped up to
+  60 seconds in the future is still accepted, to allow for small clock
+  differences.
 - **It cannot be minted without the key.** `RUNA_RESTART_KEY` is operator
   configuration, kept out of the world-readable env file. Someone who has it
   can recreate rooms of their choosing under chosen ids and names, but every

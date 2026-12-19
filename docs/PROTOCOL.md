@@ -378,7 +378,12 @@ members had shredded.
   moment) or earlier changes nothing and gets 200. A room created in this
   process is never replaced. A room ended in this process refuses every
   ticket issued no later than the one it was restored from, and a ticket from
-  a later stop brings it back like any other.
+  a later stop brings it back like any other. A client holding a ticket from a
+  restart close presents it before its next JOIN, not only after a 4001, so a
+  newer ticket wins even when the older one's way in still opens the room.
+  `issued` is the stopping process's clock in whole seconds, and a ticket
+  issued up to 60 s in the future is accepted, so a clock that steps backwards
+  between stops can rank an earlier stop's tickets as newer.
 - A tombstone lives only in the process that ended the room. If that process
   stops within ten minutes of the stop before it, the next process accepts
   the earlier stop's tickets for a room that was shredded in between, and the

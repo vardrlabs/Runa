@@ -516,6 +516,10 @@ export class Session {
       kx: { publicKeyRaw: kx.publicKeyRaw, sig: kxSig },
       insecureAllowed: cfg.insecureAllowed,
       compactUpdates: mergeWrapped,
+      // A ticket from a restart close goes to the server before the next
+      // JOIN, so the newest stop's ticket wins even when an older one's way
+      // in still opens the room (audit S6). `carryOver` still handles a 4001.
+      presentTicket: cfg.restoreRoom,
       events: {
         onJoinAck: (ack) => sessionRef?.handleJoinAck(ack),
         onUpdatesStored: (count) => sessionRef?.noteUpdatesStored(count),

@@ -1884,6 +1884,11 @@ impl RoomRegistry {
             dashmap::mapref::entry::Entry::Vacant(slot) => {
                 if let Some(n) = name {
                     match self.names.entry(n.to_string()) {
+                        // Still leading to this id, with no room under it:
+                        // the name is this room's own, not taken. A removal
+                        // frees the name before the room leaves, so this is
+                        // a backstop rather than a path taken today.
+                        dashmap::mapref::entry::Entry::Occupied(o) if *o.get() == id => {}
                         dashmap::mapref::entry::Entry::Occupied(_) => return Err(RestoreError::NameTaken),
                         dashmap::mapref::entry::Entry::Vacant(v) => {
                             v.insert(id);
@@ -1994,37 +1999,42 @@ impl RoomRegistry {
         room: &std::sync::Arc<Room>,
     ) -> Option<(std::sync::Arc<Room>, Option<String>)> {
         let id = &room.id;
-        // The tombstone goes in first. Taken out of `rooms` before it was
-        // written, the room was in neither map for a moment, and a restore
-        // landing then found nothing refusing its ticket and brought back a
-        // room that had just been purged.
         if self.retired.len() >= self.max_retired {
             let cutoff = std::time::Instant::now() - Duration::from_secs(24 * 3600);
             self.retired.retain(|_, t| t.at > cutoff);
         }
-        let at = std::time::Instant::now();
-        let ours = room.restored_from();
-        let previous = self.retired.insert(*id, Tombstone { at, restored_from: ours });
-        let Some(removed) = self.rooms.remove_if(id, |_, r| std::sync::Arc::ptr_eq(r, room)).map(|(_, r)| r)
-        else {
-            // A newer ticket replaced this room, or it was already gone: it
-            // was not ours to end, so the tombstone comes back out.
-            self.retired.remove_if(id, |_, t| t.at == at && t.restored_from == ours);
-            if let Some(p) = previous {
-                self.retired.entry(*id).or_insert(p);
+        // Decided under the room's entry: only if the registry holds this
+        // very room is anything changed. The tombstone is written and the
+        // name freed before the room leaves, so a restore never finds the id
+        // in neither map (and brings back a room just purged), and never
+        // finds the name still leading to an id that is no longer live. A
+        // room that is not ours to end (a newer ticket replaced it, or it is
+        // already gone) leaves `retired` and `names` untouched. Lock order:
+        // `rooms`, then `retired` or `names`, as in `restore`; nothing takes
+        // either of them and then `rooms` (`restore` reads `retired` with no
+        // `rooms` guard held, `create_named` claims a name with no `rooms`
+        // guard held, and `sweep_candidates` takes them in turn).
+        let removed = match self.rooms.entry(*id) {
+            dashmap::mapref::entry::Entry::Occupied(e) if std::sync::Arc::ptr_eq(e.get(), room) => {
+                self.retired.insert(
+                    *id,
+                    Tombstone { at: std::time::Instant::now(), restored_from: room.restored_from() },
+                );
+                // Only while the name still leads to this room. Removing it
+                // whatever it led to unmapped a live room that held the name
+                // after a race of two creates, and freed its name for anyone
+                // (audit S8).
+                if let RoomClass::Named(n) = &room.class {
+                    self.names.remove_if(n, |_, owner| owner == id);
+                }
+                e.remove()
             }
-            return None;
+            _ => return None,
         };
         let name = match &removed.class {
             RoomClass::Named(n) => Some(n.clone()),
             RoomClass::Unlisted => None,
         };
-        // Only while the name still leads to this room. Removing it
-        // whatever it led to unmapped a live room that held the name after
-        // the race above, and freed its name for anyone (audit S8).
-        if let Some(n) = &name {
-            self.names.remove_if(n, |_, owner| owner == id);
-        }
         Some((removed, name))
     }
 
@@ -3511,9 +3521,11 @@ mod newest_ticket_tests {
     /// restore landing between the two brought back a room just purged.
     #[test]
     fn a_restore_racing_a_removal_never_brings_the_room_back() {
-        let reg = std::sync::Arc::new(RoomRegistry::new());
+        // Room for every tombstone the loop leaves, so no removal pays for a
+        // sweep of the tombstone table.
+        let reg = std::sync::Arc::new(RoomRegistry::with_capacity(4096));
         let mut revived = 0;
-        for i in 0..2_000u32 {
+        for i in 0..20_000u32 {
             let mut id = [0u8; 16];
             id[..4].copy_from_slice(&i.to_be_bytes());
             let RestoreOutcome::Restored(room) = restore(&reg, id, [1u8; 32], 1_000) else { panic!("restored") };

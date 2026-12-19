@@ -263,8 +263,10 @@ section, so this file is not documentation of the release, it is part of it.
   passphrase they were removed from, and everyone holding the new one would
   have been refused. Now a ticket from a later restart replaces a room brought
   back from an earlier one, and closes the connections that joined it under
-  the old way in, so they join again with what they hold. A ticket from the
-  same restart or an earlier one changes nothing. The destroyed-room case
+  the old way in, so they join again with what they hold. The page now hands
+  its ticket to the server before it joins again, not only after being turned
+  away, so the newer ticket wins even when the older one would still let it
+  in. A ticket from the same restart or an earlier one changes nothing. The destroyed-room case
   can't be closed without the server writing to disk, which it never does, so
   the threat model now says plainly that two restarts inside ten minutes can
   bring a destroyed room back as an empty room under its old link. Nothing
