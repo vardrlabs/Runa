@@ -21,6 +21,9 @@ pub enum WireCode {
     /// The room removed this peer (amendment K). Sent as an ERROR, then as
     /// the close code of its connection.
     Evicted = 4014,
+    /// A joined connection completed no message for `socket_idle_limit`.
+    /// Sent as a close code; the client reconnects.
+    Idle = 4015,
     /// The process is stopping to be replaced, and has handed each room a
     /// ticket to come back with (amendment I). The standard WebSocket code for
     /// it, so a client that knows nothing of tickets still reads a restart.

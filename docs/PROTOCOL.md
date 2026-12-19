@@ -67,7 +67,15 @@ Error codes: 4001 AUTH_FAILED · 4002 RATE_LIMITED · 4003 ROOM_FULL ·
 4004 FRAME_TOO_LARGE · 4005 PROTOCOL_ERROR · 4006 EPOCH_STALE ·
 4007 TOO_MANY_CONNECTIONS · 4008 SERVER_FULL ·
 4010 PURGED · 4011 EXPIRED · 4012 NAME_TAKEN · 4013 NAME_INVALID ·
-4014 EVICTED.
+4014 EVICTED · 4015 IDLE.
+
+4015 is a close code: the server closes a joined connection that has completed
+no message for three minutes (`socket_idle_limit`). Every limit on a
+connection counts whole messages, so without it a connection could hold an
+unfinished one in the websocket layer for good. Only a complete binary message
+counts; WebSocket ping and pong frames do not, since they may arrive between
+the fragments of an unfinished message. A client that pings (amendment G)
+never sees it. A client that sees it reconnects as after any other drop.
 
 4014 arrives as an ERROR and then as the close code of the connection of a
 peer the room has removed (amendment K). A client stops reconnecting when it
@@ -113,7 +121,14 @@ known limits.
 - DOC_SYNC_REQ `{from_index}`: if `from_index <= base_index` send latest
   snapshot (if any) followed by the full tail; else send tail from
   `from_index`. Responses are re-framed as encrypted blobs relayed verbatim
-  from stored log bytes: the server cannot decrypt or merge them.
+  from stored log bytes: the server cannot decrypt or merge them. The answer
+  stops at the log's length when the request arrived; later entries reach the
+  connection live. The server reads the log as the connection's queue drains
+  rather than copying the tail up front, so if a snapshot compacts the log
+  past the entries a replay has not sent yet, it sends that snapshot (which
+  holds them) and goes on from the index it covers. A client applies a
+  snapshot whenever it arrives, so this costs nothing to one that already
+  had it from the live relay.
 - SNAPSHOT: record `covers_up_to_index`, drop log entries it supersedes,
   store the opaque snapshot bytes as the room's current snapshot. It verifies
   nothing and understands nothing.
@@ -281,6 +296,9 @@ nowhere.
   client applies the difference through the same handlers as the events it
   missed. Like every roster, it is a server claim and is treated as a hint.
 - PING on a connection that did not ask is still a protocol error.
+- A PING is also what keeps a quiet connection from being closed as idle
+  (4015, after three minutes without a complete message). Browsers slow the
+  timers of a background tab, and three minutes leaves room for that.
 
 **H · Log indexes on relayed updates.** A snapshot tells the server which log
 index it covers, and the server discards everything below it. The client could

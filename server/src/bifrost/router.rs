@@ -26,11 +26,13 @@ pub async fn ws_route(
     // Without this the websocket layer will happily buffer its own default
     // (64 MiB) before the application ever gets to compare against
     // `max_frame_bytes`, so one socket could pin two orders of magnitude more
-    // memory than the configured frame limit allows.
-    // Twice the application limit: modest overshoot still reaches the handler
-    // and gets a semantic 4004 FRAME_TOO_LARGE, while anything wilder is cut
-    // off by the transport instead of being buffered.
-    let cap = state.cfg.max_frame_bytes.saturating_mul(2);
+    // memory than the configured frame limit allows. The cap was twice the
+    // frame limit, and a fragmented message held two of those at once (the
+    // fragments so far, and the next fragment's buffer, reserved in full when
+    // its header arrives): about 4 MiB a connection that nothing counted.
+    // Now it is the frame limit plus a little (`transport_message_cap`), and
+    // the per-connection term in `Config::worst_case_bytes` counts two of it.
+    let cap = state.cfg.transport_message_cap();
     ws.max_message_size(cap)
         .max_frame_size(cap)
         .on_upgrade(move |socket| bifrost::handle_socket(socket, state, room_id, ip))

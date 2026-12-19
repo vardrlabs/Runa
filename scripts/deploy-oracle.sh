@@ -25,15 +25,16 @@ SKIP_WEB_BUILD=${RUNA_SKIP_WEB_BUILD:-0}
 
 # Sizing. The cgroup cap and the RUNA_* ceilings must move together, or the
 # kernel kills the process and every live document dies with it:
-#   peak ~= 25 MB + 1.4 x LOG_MB + (CONNECTIONS x QUEUE_KB) + ~32 MB
+#   peak ~= 25 MB + 1.4 x LOG_MB + CONNECTIONS x (QUEUE_KB + 2 x 1 MiB frame) + ~32 MB
+# The queue is never less than two frames (2048 KB), whatever QUEUE_KB says.
 # Defaults suit a host with ~4 GB to spare. Override for a bigger one.
 MEM_MAX=${RUNA_MEM_MAX:-2G}
 MEM_HIGH=${RUNA_MEM_HIGH:-1700M}
-LOG_MB=${RUNA_LOG_MB:-700}
+LOG_MB=${RUNA_LOG_MB:-400}
 MAX_ROOMS=${RUNA_ROOMS:-512}
 MAX_PEERS=${RUNA_PEERS:-32}
-MAX_CONNS=${RUNA_CONNS:-512}
-QUEUE_KB=${RUNA_QUEUE_KB:-1024}
+MAX_CONNS=${RUNA_CONNS:-256}
+QUEUE_KB=${RUNA_QUEUE_KB:-2048}
 
 # A neighbouring service to health-check at the end. Empty = skip. Set it
 # when this host runs something else you would hate to have disturbed.

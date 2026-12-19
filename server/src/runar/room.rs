@@ -181,6 +181,16 @@ impl PeerTx {
         Err(PeerBacklogged)
     }
 
+    /// Bytes this queue would still accept.
+    pub fn free_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.queued.load(Ordering::SeqCst))
+    }
+
+    /// The connection's writer has gone.
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     #[cfg(test)]
     pub fn queued_bytes(&self) -> usize {
         self.queued.load(Ordering::SeqCst)

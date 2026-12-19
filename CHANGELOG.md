@@ -113,6 +113,43 @@ section, so this file is not documentation of the release, it is part of it.
   request asking to stay open for up to an hour. It now refuses one that asks
   for more than two minutes and never asks for more itself; the page asks for
   one minute.
+- **The documented memory ceiling wasn't one.** `deploy/runa.env` and
+  `docs/DEPLOY.md` gave the worst case as about 1549 MB under the unit's
+  `MemoryMax=2G`, and a process the cgroup kills takes every live document with
+  it. Three things clients control were missing from that sum. The server
+  raises every connection's queue to at least two frames, so the shipped
+  `RUNA_MAX_QUEUE_KB=1024` was really 2048, and that alone put the sum over
+  2 GB. Each connection could also hold an unfinished message in the websocket
+  layer for as long as it liked, up to twice the frame limit, and twice that
+  again when the message came in fragments: on the counting harness, 60
+  connections held 130 MiB with one unfinished frame each and 253 MiB with
+  fragments. And a member who joined late and asked for the room's history got
+  a copy of the whole log, held until it was sent, even after a snapshot had
+  freed those entries from the log: from one address, in one room it made
+  itself, I measured 398 MiB of heap while the history budget never went past
+  30 MiB. Now the websocket layer takes a message only a little larger than
+  the frame limit, so the same 60 connections hold 70 MiB and 134 MiB. A
+  joined connection that finishes no message for three minutes is closed with
+  the new code 4015; the page pings every 15 seconds, so it never sees that.
+  The history for a late joiner is read from the log as fast as their
+  connection takes it, so nothing is held outside the log while it waits, and
+  if a snapshot compacts the log partway through, they're sent that snapshot
+  and the rest after it, so they still get the whole document. The same test
+  against the fix peaked at 51 MiB. Part of the old figure was connections the
+  room had already dropped for a full queue: the replay kept them open and
+  kept sending to them until it ran out. A replay now stops as soon as its
+  member has left the room.
+  The formula now counts the queue after its floor and two frames of inbound
+  per connection, and the server prints its own worst case at boot as
+  `worst_case_mib`. The old deploy values come to about 3.1 GB by it, so the
+  shipped ones are now 400 MB of history and 256 connections with a 2048 KB
+  queue, about 1645 MB, under `MemoryHigh=1700M`; a test fails if
+  `runa.env` and the unit's `MemoryHigh` drift apart. The Dockerfile's
+  defaults said they suited a 256 MB container and allowed about 1.8 GB; they
+  now come to about 493 MB and say they suit 512 MB. A server set up before
+  this keeps its own `/etc/runa/runa.env` through a redeploy, so its values
+  have to be changed by hand. All three have been in every release since
+  0.2.0-rc.2.
 - **One address could fill the history budget every room shares, and then no
   room could take an edit or compact its way out.** The server holds at most
   `RUNA_MAX_TOTAL_LOG_MB` of history across all rooms. Someone who made rooms

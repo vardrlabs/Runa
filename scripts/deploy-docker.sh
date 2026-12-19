@@ -21,13 +21,14 @@ SSH_USER=${RUNA_SSH_USER:-ubuntu}
 SSH_KEY=${RUNA_SSH_KEY:-$HOME/.ssh/id_ed25519}
 
 # Sizing. Container memory and the RUNA_* ceilings must move together:
-#   peak ~= 25 MB + 1.4 x LOG_MB + (CONNECTIONS x QUEUE_KB) + ~32 MB
+#   peak ~= 25 MB + 1.4 x LOG_MB + CONNECTIONS x (QUEUE_KB + 2 x 1 MiB frame) + ~32 MB
+# The queue is never less than two frames (2048 KB), whatever QUEUE_KB says.
 MEM=${RUNA_MEM:-2g}
-LOG_MB=${RUNA_LOG_MB:-700}
+LOG_MB=${RUNA_LOG_MB:-400}
 MAX_ROOMS=${RUNA_ROOMS:-512}
 MAX_PEERS=${RUNA_PEERS:-32}
-MAX_CONNS=${RUNA_CONNS:-512}
-QUEUE_KB=${RUNA_QUEUE_KB:-1024}
+MAX_CONNS=${RUNA_CONNS:-256}
+QUEUE_KB=${RUNA_QUEUE_KB:-2048}
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"

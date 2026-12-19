@@ -64,9 +64,9 @@ Re-run it to ship an update; it is idempotent. Other knobs:
 | `RUNA_SSH_USER` | `ubuntu` | |
 | `RUNA_SSH_KEY` | `~/.ssh/id_ed25519` | |
 | `RUNA_MEM_MAX` / `RUNA_MEM_HIGH` | `2G` / `1700M` | cgroup caps |
-| `RUNA_LOG_MB` | `700` | retained ciphertext, all rooms |
+| `RUNA_LOG_MB` | `400` | retained ciphertext, all rooms |
 | `RUNA_ROOMS` / `RUNA_PEERS` | `512` / `32` | |
-| `RUNA_CONNS` / `RUNA_QUEUE_KB` | `512` / `1024` | |
+| `RUNA_CONNS` / `RUNA_QUEUE_KB` | `256` / `2048` | the queue is never less than 2048 |
 | `RUNA_NEIGHBOUR_URL` | *(unset)* | a service to health-check afterwards |
 | `RUNA_SKIP_WEB_BUILD` | `0` | `1` ships the `web/dist` you already built instead of rebuilding it |
 | `RUNA_ONION` | `0` | `1` also serves RÚNA as a Tor onion service — see [Onion service](#onion-service) |
@@ -106,15 +106,33 @@ worst case is whatever you configure:
 ```
 peak ≈ 25 MB baseline
      + 1.4 × RUNA_MAX_TOTAL_LOG_MB      (entry records + allocator slack)
-     + RUNA_MAX_CONNECTIONS × RUNA_MAX_QUEUE_KB
+     + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB + 2 × RUNA_MAX_FRAME)
      + ~32 MB rate-limiter tables, fully saturated
 ```
 
-The shipped values — 700 MB of history, 512 concurrent editors — work out to
-about 1549 MB, under a `MemoryMax=2G` cap with roughly 500 MB of headroom.
-`MemoryHigh=1700M` makes the kernel reclaim and throttle before the cap kills
-anything, which matters: a throttled RÚNA recovers, a killed one has
-destroyed every live document.
+Two things in the connection term are easy to miss. The queue is never less
+than twice `RUNA_MAX_FRAME`, whatever `RUNA_MAX_QUEUE_KB` says, so at the
+default 1 MiB frame anything under 2048 is really 2048. And each connection
+can also hold up to two frames' worth of a message it has not finished
+sending: the websocket layer assembles fragments before the server sees
+them, and reserves the next fragment's buffer as soon as its header
+arrives. A joined connection that completes no message for three minutes is
+closed (the page pings every 15 seconds), but while it is open, those bytes
+count.
+
+The shipped values, 400 MB of history and 256 concurrent connections, work
+out to about 1645 MB, under `MemoryHigh=1700M` and the `MemoryMax=2G` cap.
+The server prints its own figure for whatever it was given at boot, as
+`worst_case_mib` in its resource ceiling line; check it against `MemoryHigh`
+after any change. `MemoryHigh` makes the kernel reclaim and throttle before
+the cap kills anything, which matters: a throttled RÚNA recovers, a killed
+one has destroyed every live document.
+
+Before this change the shipped values were 700 MB and 512 connections with a
+1024 KB queue setting. With the floor and the inbound term counted, that is
+about 3.1 GB, well past `MemoryMax=2G`. A redeploy keeps an existing
+`/etc/runa/runa.env`, so a box set up before then keeps those values until
+they are changed by hand.
 
 To resize, edit `/etc/runa/runa.env` and `MemoryMax` in the unit, then
 `sudo systemctl restart runa`. A redeploy will not overwrite `runa.env` once

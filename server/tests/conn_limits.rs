@@ -217,3 +217,74 @@ async fn a_connection_inside_its_limits_is_left_open() {
     }
     drop(sink);
 }
+
+/// Waits up to `secs` for the server to close `ws`, answering nothing.
+/// Returns the close code, or None if it is still open.
+async fn closed_within(ws: &mut Ws, secs: u64) -> Option<Option<u16>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        match tokio::time::timeout_at(deadline, ws.next()).await {
+            Err(_) => return None,
+            Ok(Some(Ok(Message::Close(c)))) => return Some(c.map(|c| u16::from(c.code))),
+            Ok(None) | Ok(Some(Err(_))) => return Some(None),
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+}
+
+const IDLE: u16 = 4015;
+
+fn idle_after_one_second() -> runa_server::config::Config {
+    runa_server::config::Config { socket_idle_limit: Duration::from_secs(1), ..small_limits() }
+}
+
+/// S3: every limit on a connection counts whole messages, and nothing timed
+/// a joined connection out, so one could hold an unfinished message of up to
+/// the transport cap (2 MiB) for good.
+#[tokio::test]
+async fn a_joined_connection_that_completes_no_message_is_closed_with_4015() {
+    let server = spawn(idle_after_one_second()).await;
+    let (mut ws, _room) = joined_peer(&server).await;
+    assert_eq!(closed_within(&mut ws, 4).await, Some(Some(IDLE)));
+}
+
+#[tokio::test]
+async fn a_connection_that_keeps_pinging_is_not_idle() {
+    let server = spawn(idle_after_one_second()).await;
+    let (ws, room) = joined_peer(&server).await;
+    let (mut sink, mut stream) = ws.split();
+    let pinger = tokio::spawn(async move {
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if sink.send(ping(&room, 0)).await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut closed = None;
+    let _ = tokio::time::timeout(Duration::from_millis(3000), async {
+        while let Some(m) = stream.next().await {
+            if let Ok(Message::Close(c)) = m {
+                closed = Some(c.map(|c| u16::from(c.code)));
+                return;
+            }
+        }
+    })
+    .await;
+    pinger.abort();
+    assert_eq!(closed, None, "a connection pinging every 400 ms was closed");
+}
+
+/// A message just over the frame limit is still read and refused with 4004;
+/// one well over it is cut off by the websocket layer before it is buffered.
+#[tokio::test]
+async fn the_transport_cap_is_just_over_the_frame_limit() {
+    let cfg = small_limits();
+    let cap = cfg.transport_message_cap();
+    assert!(cap > cfg.max_frame_bytes && cap <= cfg.max_frame_bytes + 64 * 1024, "cap {cap}");
+    let server = spawn(runa_server::config::Config { bytes_per_conn_per_sec: 4 << 20, ..cfg }).await;
+    let (mut ws, room) = joined_peer(&server).await;
+    let _ = ws.send(ping(&room, cap + 1)).await;
+    let code = closed_within(&mut ws, 5).await.expect("not closed");
+    assert_ne!(code, Some(4004), "a message past the transport cap reached the handler");
+}

@@ -31,15 +31,18 @@ COPY --from=server-build /src/target/release/runa-server /runa
 COPY --from=web-build /web/dist /dist
 
 # Rooms are pure RAM, so every limit here is a ceiling on how much of the
-# host a stranger can claim. These defaults suit a 256 MB container. Raise
-# them at `docker run` time, in step with the container's own --memory.
-# The arithmetic is in docs/DEPLOY.md.
+# host a stranger can claim. These defaults work out to about 493 MB at
+# worst, so they suit a 512 MB container. Raise them at `docker run` time, in
+# step with the container's own --memory. The queue is never less than two
+# frames (2048 KB at the default 1 MiB frame), so a smaller setting saves
+# nothing. The arithmetic is in docs/DEPLOY.md, and the server prints its own
+# figure at boot as worst_case_mib.
 ENV RUNA_DIST=/dist \
     RUNA_BIND=0.0.0.0:3000 \
     RUNA_MAX_TOTAL_LOG_MB=128 \
     RUNA_MAX_ROOMS=128 \
-    RUNA_MAX_CONNECTIONS=256 \
-    RUNA_MAX_QUEUE_KB=512
+    RUNA_MAX_CONNECTIONS=64 \
+    RUNA_MAX_QUEUE_KB=2048
 
 # 0.0.0.0 is correct *inside* the container. Publish it to loopback only
 # (-p 127.0.0.1:3000:3000) so the proxy is the sole route in.
