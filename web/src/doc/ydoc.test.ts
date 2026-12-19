@@ -370,6 +370,21 @@ describe("RunaDoc held for Steady mode (audit C1)", () => {
     pasted.destroy();
   });
 
+  it("forgets keystrokes typed before Steady was turned on, keeping only what the room stored", () => {
+    const { transport } = makeTransport();
+    const doc = new RunaDoc({ transport, snapshotIntervalMs: 60_000, snapshotCountThreshold: 2000, coalescingMs: 60_000 });
+    for (let i = 0; i < 1990; i++) doc.ydoc.transact(() => doc.text.insert(doc.text.length, "x"), "local");
+    doc.noteStored(3); // three coalesced frames went out before Steady
+    doc.hold(512);
+    doc.noteStored(20);
+    expect(doc.shouldSnapshot(1n)).toBe(false);
+    doc.noteStored(1977);
+    expect(doc.shouldSnapshot(1n)).toBe(false);
+    doc.noteStored(1);
+    expect(doc.shouldSnapshot(1n)).toBe(true);
+    doc.destroy();
+  });
+
   it("still counts local edits toward a snapshot with Steady off", () => {
     const { transport } = makeTransport();
     const doc = new RunaDoc({ transport, snapshotIntervalMs: 60_000, snapshotCountThreshold: 2000, coalescingMs: 60_000 });

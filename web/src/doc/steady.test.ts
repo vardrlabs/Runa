@@ -618,6 +618,37 @@ describe("Steady on the wire", () => {
     w.teardown();
   }, 60_000);
 
+  it("keeps a part that a drain was waiting to send off the grid when Steady is turned on", async () => {
+    vi.useFakeTimers({ toFake: [...(FAKE!.toFake ?? []), "performance"] });
+    const w = await wire();
+    let big = "";
+    for (let i = 0; big.length < 2_500_000; i++) big += `${i.toString(36)} `;
+    // Steady off: the paste flushes at 80 ms and the drain sends parts until
+    // the rate limit makes it wait.
+    w.doc.ydoc.transact(() => w.doc.text.insert(0, big), "local");
+    await run(1200);
+    const before = w.activity().length;
+    const tOn = Date.now();
+    w.steadyOn();
+    await run(8000);
+    const after = w.activity().slice(before);
+    for (const f of after) expect((f.at - tOn) % STEADY_INTERVAL_MS, `frame at ${f.at - tOn}`).toBeLessThan(10);
+    const slots = after.map((f) => Math.floor((f.at - tOn) / STEADY_INTERVAL_MS));
+    expect(new Set(slots).size).toBe(slots.length);
+    const parts = await Promise.all(w.activity().filter((f) => f.bytes[3] === FT.DOC_UPDATE).map((u) => w.open(u.bytes)));
+    const read = parts.map((pt) => readPart(pt)!).sort((a, b) => a.index - b.index);
+    const whole = new Uint8Array(read.reduce((n, r) => n + r.data.length, 0));
+    let at = 0;
+    for (const r of read) {
+      whole.set(r.data, at);
+      at += r.data.length;
+    }
+    const receiver = new Y.Doc();
+    Y.applyUpdate(receiver, unwrapLengthPrefix(whole));
+    expect(receiver.getText("content").toString()).toBe(big);
+    w.teardown();
+  }, 60_000);
+
   it("stops a drain already running when Steady is turned on", async () => {
     vi.useFakeTimers(FAKE);
     const w = await wire();

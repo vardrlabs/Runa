@@ -118,6 +118,11 @@ export class RunaDoc {
   /// Hold edits for Steady mode. Anything already buffered stays buffered
   /// and goes out at the next tick.
   hold(minBytes: number): void {
+    // Keystrokes counted before Steady give way to the entries the room
+    // stored since the last snapshot, which went out as frames anyone could
+    // count. Otherwise a snapshot soon after turning Steady on would still
+    // tell how many keystrokes came before it.
+    if (!this.held) this.updateCount = this.storedCount;
     this.held = true;
     this.minPad = minBytes;
     if (this.flushTimer) {

@@ -1264,6 +1264,14 @@ export class RunaSocket {
           if (!this.tryPace(plaintext.length + DOC_FRAME_OVERHEAD)) return sentNow;
         } else {
           await this.pace(plaintext.length + DOC_FRAME_OVERHEAD);
+          // Steady was turned on while this drain waited for the rate limit.
+          // From now on only the tick sends, so this frame waits for one, and
+          // the room it took in the rate bucket goes back.
+          if (limit === Infinity && this.steadyMin !== null) {
+            this.bucket.frames += 1;
+            this.bucket.bytes += plaintext.length + DOC_FRAME_OVERHEAD;
+            return sentNow;
+          }
         }
         if (gen !== this.generation || item.refused || !this.outbox.includes(item)) continue;
         if (!this.canSendDocuments()) return sentNow;
