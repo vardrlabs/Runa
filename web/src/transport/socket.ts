@@ -424,7 +424,7 @@ export class RunaSocket {
   /// request still waiting for a sign that the server answered it: an entry
   /// at or above `from` that the log already held when it was asked.
   private maxSeenIndex = -1;
-  private syncProbe: { from: number; upTo: number } | null = null;
+  private syncProbe: { from: number; upTo: number; lowest: number } | null = null;
   /// The awake clock (`aliveNow`).
   private alive = { ms: 0, perf: 0, wall: 0, on: false };
   /// The log the half-received updates above came from (amendment I).
@@ -1119,6 +1119,7 @@ export class RunaSocket {
             snapshotCoversOf(env.body),
           );
           this.events.onSnapshot(senderId, covers, pt, header.epoch);
+          this.snapshotCovered(covers);
         } catch {
           return;
         }
@@ -1428,7 +1429,11 @@ export class RunaSocket {
   /// An entry in [from, upTo] of the last sync request is the server's
   /// replay (the log already held it when it was asked, so it is not live),
   /// and it has read the log again as far as that entry: every message given
-  /// up whose entries all lie between `from` and it has been answered. Only
+  /// up whose entries all lie between `from` and it has been answered, as
+  /// long as some entry at or below the message's first has come back since
+  /// the ask. That last part tells this request's replay from one already
+  /// running from a higher index, which the server kept while it dropped
+  /// this request; through c535e6a the running replay answered for it. Only
   /// replayed DOC_UPDATEs are evidence. A replayed snapshot looks exactly like
   /// the elected member's snapshot relayed live (the server marks neither),
   /// so a snapshot answers nothing; one that covers a message's entries moves
@@ -1437,13 +1442,32 @@ export class RunaSocket {
   private noteRelayedIndex(index: number): void {
     const p = this.syncProbe;
     if (p && index >= p.from && index <= p.upTo) {
+      p.lowest = Math.min(p.lowest, index);
       for (const r of this.givenUp.values()) {
-        if (r.counted || r.served || r.first < p.from) continue;
+        if (r.counted || r.served || r.first < p.from || p.lowest > r.first) continue;
         if (Math.max(...r.indexes) <= index) r.served = true;
       }
       if (index >= p.upTo) this.syncProbe = null;
     }
     if (index > this.maxSeenIndex) this.maxSeenIndex = index;
+  }
+
+  /// A snapshot covering everything below `covers` came in. A message given
+  /// up whose entries all lie below it is forgotten and its entries counted:
+  /// the log no longer holds them, so asking again would only bring the
+  /// snapshot back each time (through c535e6a, at the budget's ceiling in a
+  /// quiet room), and the snapshot already moved the watermark past them.
+  private snapshotCovered(covers: bigint): void {
+    if (covers > BigInt(Number.MAX_SAFE_INTEGER)) return;
+    const c = Number(covers);
+    for (const [key, r] of this.givenUp) {
+      let highest = r.first;
+      for (const i of r.indexes) highest = Math.max(highest, i);
+      for (const i of r.counted ?? []) highest = Math.max(highest, i);
+      if (highest >= c) continue;
+      if (r.indexes.length) this.events.onEntriesTaken?.(r.indexes);
+      this.givenUp.delete(key);
+    }
   }
 
   /// Forget every half-received update without counting anything: for a log
@@ -1897,7 +1921,7 @@ export class RunaSocket {
     // dropped it once the overlap had passed.
     if (this.indexed) {
       this.replay = { next: Math.max(0, fromIndex), end: Math.max(this.joinLogLen, this.maxSeenIndex + 1) };
-      this.syncProbe = { from: fromIndex, upTo: this.maxSeenIndex };
+      this.syncProbe = { from: fromIndex, upTo: this.maxSeenIndex, lowest: Infinity };
     }
     this.rawSend(
       buildJsonFrame(FT.DOC_SYNC_REQ, this.opts.roomId, this.epoch, { from_index: fromIndex }),

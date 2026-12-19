@@ -648,6 +648,45 @@ describe("a split update that does not arrive whole", () => {
     expect(taken).not.toContain(10);
   });
 
+  it("R3: a replay that started above a lapsed message does not answer for it, though its ask was dropped", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    ws.deliver(await fromMember(OTHER, key, orphan(3), 10));
+    ws.deliver(await fromMember(new Uint8Array(16).fill(0x31), key, orphan(4), 5));
+    const later: Uint8Array[] = [];
+    for (let i = 11; i < 40; i++) later.push(await fromMember(OTHER, key, text("e" + i), i));
+    for (const f of later) ws.deliver(f);
+    await sleep(30);
+    // Both lapse and ask; the server drops the asks, busy with a replay that
+    // started at 12 and streams 12..39, none of which is either message.
+    await awake(socket, ws, 150_000);
+    expect(syncRequests(ws).length).toBeGreaterThan(0);
+    for (const f of later.slice(1)) ws.deliver(f);
+    await sleep(30);
+    await awake(socket, ws, 300_000);
+    expect(taken).not.toContain(5);
+    expect(taken).not.toContain(10);
+  });
+
+  it("R4: a lapsed message whose entries a snapshot covers stops asking", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    ws.deliver(await fromMember(OTHER, key, orphan(5), 4));
+    await sleep(10);
+    // Every ask is answered with only the snapshot that trimmed index 4:
+    // nobody has written since.
+    const header = encodeHeader({ version: PROTOCOL_VERSION, frameType: FT.SNAPSHOT, roomId: ROOM, epoch: 0, nonceSess: new Uint8Array(4), flags: 0 });
+    const env = await new FrameCipher(key, OTHER).encrypt(header, text("state"), 5n);
+    const body = new Uint8Array(8 + env.length);
+    new DataView(body.buffer).setBigUint64(0, 5n, false);
+    body.set(env, 8);
+    const snap = concatBytes(header, OTHER, body);
+    await awake(socket, ws, 300_000, async () => ws.deliver(snap));
+    const asked = syncRequests(ws).length;
+    expect(asked).toBeGreaterThan(0);
+    await awake(socket, ws, 3_600_000, async () => ws.deliver(snap));
+    expect(syncRequests(ws).length).toBe(asked);
+    expect(taken).toContain(4);
+  });
+
   it("Q2: twenty orphans from one connection in a log nobody trims settle after a few asks, and the asks stop", async () => {
     const { socket, key, ws, taken } = await receiver();
     const log = new Map<number, Uint8Array>();

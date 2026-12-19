@@ -687,10 +687,12 @@ frozen or asleep does not count. The first time, it counts nothing and asks the
 server for the log again from the update's first part. Only an update that runs
 out again after the server answered, or that the answer brought nothing more
 of, has its entries counted as read, and never while the page is waiting for a
-key. An ask counts as answered for an update only once the server's replay has
-reached an entry the log already held at or past the last of that update's
-parts, since the server drops a sync request while a replay is still running
-and a long replay can be partway through. Only replayed document updates count:
+key. An ask counts as answered for an update only once a replay that began at
+or below the update's first part has reached an entry the log already held at
+or past its last part, since the server drops a sync request while another
+replay is still running and a long replay can be partway through. An update
+given up whose parts a snapshot covers is forgotten, so the page stops asking
+for it. Only replayed document updates count:
 a replayed snapshot looks exactly like one relayed live, so no snapshot answers
 an ask, and one that covers an update's parts moves the page past them anyway.
 So a part whose siblings never come holds back the snapshots after it for a few

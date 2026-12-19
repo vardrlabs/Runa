@@ -305,7 +305,7 @@ section, so this file is not documentation of the release, it is part of it.
   counted as read. That loses nothing the page could have had: it has just
   read what the history holds of the update, and nobody can read half of
   one. An ask counts as answered only once the server has replayed the
-  history past every part of the update the page holds. A snapshot doesn't
+  history from the update's first part to past its last. A snapshot doesn't
   count, because a page can't tell one sent in answer from one passed on as
   it was taken. Time the page
   spent offline, frozen in the background or asleep doesn't count toward
