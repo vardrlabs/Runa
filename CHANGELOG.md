@@ -118,6 +118,20 @@ section, so this file is not documentation of the release, it is part of it.
   as busy. A vote that has expired, been refused or been approved now stays
   that way, a request that a tab refuses leaves its last vote as it was, and an
   answer clicked after the deadline casts nothing.
+- **An approval for one shred request could be counted in the next one.** A
+  tab checks an incoming vote against the request it has open, then checks the
+  vote's signature, and only then counts it. From 0.2.0-rc.2 through 0.5.5 it
+  counted the vote in whatever request was open once the signature check
+  finished. If the person asking cancelled and asked again while that check
+  was running, an approval someone gave the first request was counted in the
+  second, which they never saw. A tab's own answer had the same gap while it
+  was being signed. The window is the time one signature check takes, well
+  under a millisecond, and I could only make it happen by holding the check
+  open in a test. Each tab still needs everyone's approval before it wipes its
+  own copy, and the server still waits for every member before it drops the
+  room. A vote now counts only if the request it was checked against is still
+  the open one and still open, and an answer signed for a request that has
+  since closed is neither counted nor sent.
 - **Shred asks everyone in the room, and nobody can choose a lower bar.** From
   0.2.0-rc.2 through 0.5.4 the person asking could choose MAJORITY (more than
   half) or THRESHOLD (two-thirds) instead, and both counted each connection as
