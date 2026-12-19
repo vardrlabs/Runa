@@ -32,7 +32,7 @@ COPY --from=server-build /src/target/release/runa-server /runa
 COPY --from=web-build /web/dist /dist
 
 # Rooms are pure RAM, so every limit here is a ceiling on how much of the
-# host a stranger can claim. These defaults work out to about 502 MB at
+# host a stranger can claim. These defaults work out to about 507 MB at
 # worst, so they suit a 512 MB container. Raise them at `docker run` time, in
 # step with the container's own --memory. The queue is never less than two
 # frames (2048 KB at the default 1 MiB frame), so a smaller setting saves

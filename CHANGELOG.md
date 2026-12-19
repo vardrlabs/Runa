@@ -106,25 +106,30 @@ section, so this file is not documentation of the release, it is part of it.
   Tor connects straight to RÚNA, so Caddy was no buffer there. Now a write
   that makes no progress for 30 seconds drops the connection
   (`RUNA_HTTP_WRITE_STALL_SECS`). It counts time without progress, not the
-  length of a download: RÚNA asks the kernel to wake it once about 128 KiB of
-  the answer has gone out, so a visitor fetching the editor bundle at 10 KB/s
-  shows progress every dozen seconds or so and isn't cut. Each listener also
-  serves at most 64 HTTP connections at once (`RUNA_MAX_HTTP_CONNECTIONS`),
-  and one client at most 16 of them (`RUNA_MAX_HTTP_CONNS_PER_IP`), so a flood
-  on one listener leaves the other serving and stays far below the descriptor
-  limit. When a listener is full, a newcomer takes the place of the connection
-  that has gone longest without moving a byte, once that is eight seconds, so
-  connections that send nothing or read nothing can't keep it full. A client
-  that keeps reading a little on every one of its connections can still hold
-  its share for as long as it keeps that up. On the onion listener a client
-  is a Tor circuit, and the deploy now has tor tear down a circuit that opens
-  more than 64 streams at once. Behind Caddy, where every connection comes
-  from Caddy, a client is its forwarded address and gets a `429` past its
-  share of requests in flight. The memory ceiling in `deploy/runa.env`,
-  `docs/DEPLOY.md` and the server's `worst_case_mib` now counts these
-  connections, the part of each unsent answer the kernel holds included. The
-  shipped values work out to about 1671 MB with the onion service on, still
-  under `MemoryHigh=1700M`.
+  length of a download: RÚNA asks the kernel to wake it as soon as most of
+  what it handed over has gone out, so visitors fetching the editor bundle
+  at 10 KB/s and up finish it. Each listener also serves at most 128 HTTP
+  connections at once (`RUNA_MAX_HTTP_CONNECTIONS`), enough for about a
+  hundred people loading the app together, and one client at most 64 of them
+  (`RUNA_MAX_HTTP_CONNS_PER_IP`), enough for a classroom behind one address.
+  When a listener is full it is shared out fairly: a newcomer whose client
+  holds fewer connections than the biggest holder takes that holder's oldest
+  one, whatever the holders are doing with theirs, and a newcomer that would
+  become the biggest holder is turned away. Someone with as many addresses
+  or Tor circuits as the listener has places can still fill it. Each listener
+  has its own places, so a flood on one leaves the other serving, and both
+  stay far below the descriptor limit. On the onion listener a client is a
+  Tor circuit, and the deploy now has tor tear down a circuit that opens more
+  than 64 streams at once. Behind Caddy, where every connection comes from
+  Caddy, a client is its forwarded address and what counts is its requests in
+  flight. The memory ceiling in `deploy/runa.env`, `docs/DEPLOY.md` and the
+  server's `worst_case_mib` now counts these connections, measured on Linux
+  with the kernel's buffers included. To make room for them under
+  `MemoryHigh=1700M`, I lowered the shipped `RUNA_MAX_CONNECTIONS` from 200 to
+  184 and `RUNA_MAX_CONNS_PER_IP` from 50 to 46; the history budget is
+  unchanged, and the shipped values work out to about 1655 MB with the onion
+  service on. A box that kept an older `runa.env` needs those two lines
+  changed by hand, and the deploy warns about it.
 - **One client could be counted as holding fewer connections than it did.**
   Releasing a connection's place and taking a new one for the same address at
   the same moment could lose the new one from the count, so a busy client

@@ -668,20 +668,15 @@ async fn spawn_onion_with(state: AppState, limits: HttpLimits) -> SocketAddr {
     addr
 }
 
-/// A small full onion listener: 8 connections, `per_client` for one circuit,
-/// connections quiet for `quiet` may be closed to make room.
-async fn small_onion(per_client: usize, quiet: Duration) -> SocketAddr {
+/// A small onion listener: room for 8 connections, `per_client` of them for
+/// one circuit.
+async fn small_onion(per_client: usize) -> SocketAddr {
     let state = AppState::new(runa_server::config::Config {
         http_header_timeout: Duration::from_secs(30),
         dist_dir: big_dist().0,
         ..cfg()
     });
-    let limits = HttpLimits {
-        max_connections: 8,
-        max_per_client: per_client,
-        evict_quiet: quiet,
-        ..HttpLimits::from_config(&state.cfg)
-    };
+    let limits = HttpLimits { max_connections: 8, max_per_client: per_client, ..HttpLimits::from_config(&state.cfg) };
     spawn_onion_with(state, limits).await
 }
 
@@ -694,58 +689,130 @@ async fn silent_circuit(addr: SocketAddr, n: u32) -> TcpStream {
     s
 }
 
+fn circuit(n: u32) -> String {
+    format!("fc00:dead:beef:4dad::{n:x}")
+}
+
 async fn version_via_tor(addr: SocketAddr, circuit: &str) -> String {
     via_tor(addr, circuit, "GET /version HTTP/1.1\r\nHost: x.onion\r\nConnection: close\r\n\r\n").await
 }
 
-#[tokio::test]
-async fn a_full_listener_makes_room_by_closing_a_connection_that_has_gone_quiet() {
-    let addr = small_onion(8, Duration::from_millis(300)).await;
-    let mut held = Vec::new();
-    for n in 1..=8 {
-        held.push(silent_circuit(addr, n).await);
-    }
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    let res = version_via_tor(addr, "fc00:dead:beef:4dad::f1").await;
-    assert!(res.starts_with("HTTP/1.1 200"), "a newcomer is served by a full listener: {res:?}");
-    let mut closed = 0;
-    for s in &mut held {
-        if read_until_closed(s, Duration::from_millis(200)).await.1 {
-            closed += 1;
+/// A connection on circuit `n` that trickles a request head one byte every
+/// 100 ms and never finishes it, so a byte is always moving.
+fn trickling_head(addr: SocketAddr, n: u32) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut s = silent_circuit(addr, n).await;
+        if s.write_all(b"GET /version HTTP/1.1\r\nHost: x.onion\r\nX-Pad: ").await.is_err() {
+            return;
         }
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if s.write_all(b"a").await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// A kept-alive connection on circuit `n` that asks for /version every
+/// 100 ms and reads each answer, as a busy ordinary client would.
+fn polling(addr: SocketAddr, n: u32) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut s = silent_circuit(addr, n).await;
+        let mut buf = [0u8; 4096];
+        loop {
+            if s.write_all(b"GET /version HTTP/1.1\r\nHost: x.onion\r\n\r\n").await.is_err() {
+                return;
+            }
+            let mut got = Vec::new();
+            while !got.ends_with(b"}") {
+                match s.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+}
+
+#[tokio::test]
+async fn trickled_heads_cannot_keep_a_newcomer_out_of_a_full_listener() {
+    let addr = small_onion(8).await;
+    // Two circuits hold the whole listener, four connections each.
+    let attack: Vec<_> = (0..8).map(|i| trickling_head(addr, 1 + i % 2)).collect();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let res = version_via_tor(addr, &circuit(0xf1)).await;
+    assert!(res.starts_with("HTTP/1.1 200"), "a circuit holding nothing is let in: {res:?}");
+    attack.iter().for_each(|t| t.abort());
+}
+
+#[tokio::test]
+async fn polling_connections_cannot_keep_a_newcomer_out_of_a_full_listener() {
+    let addr = small_onion(8).await;
+    let attack: Vec<_> = (0..8).map(|i| polling(addr, 1 + i % 2)).collect();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let res = version_via_tor(addr, &circuit(0xf2)).await;
+    assert!(res.starts_with("HTTP/1.1 200"), "a circuit holding nothing is let in: {res:?}");
+    attack.iter().for_each(|t| t.abort());
+}
+
+#[tokio::test]
+async fn a_full_listener_closes_the_oldest_connection_of_its_biggest_holder() {
+    let addr = small_onion(8).await;
+    // Circuit 1 holds five, circuit 2 three; circuit 1's first is the oldest.
+    let mut ones = Vec::new();
+    for _ in 0..5 {
+        ones.push(silent_circuit(addr, 1).await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(closed, 1, "one quiet connection made room");
+    let mut twos = Vec::new();
+    for _ in 0..3 {
+        twos.push(silent_circuit(addr, 2).await);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let res = version_via_tor(addr, &circuit(0xf3)).await;
+    assert!(res.starts_with("HTTP/1.1 200"), "{res:?}");
+    assert!(read_until_closed(&mut ones[0], Duration::from_millis(300)).await.1, "circuit 1's oldest gave way");
+    for s in ones.iter_mut().skip(1).chain(twos.iter_mut()) {
+        assert!(!read_until_closed(s, Duration::from_millis(100)).await.1, "only one connection was closed");
+    }
 }
 
 #[tokio::test]
 async fn downloads_nobody_reads_give_way_to_a_newcomer() {
-    let addr = small_onion(8, Duration::from_millis(300)).await;
+    let addr = small_onion(8).await;
     let mut held = Vec::new();
-    for n in 1..=8 {
-        held.push(unread_download(addr, &format!("PROXY TCP6 fc00:dead:beef:4dad::{n:x} ::1 9 80\r\n"), "").await);
+    for i in 0..8u32 {
+        let pre = format!("PROXY TCP6 {} ::1 {} 80\r\n", circuit(1 + i % 2), 100 + i);
+        held.push(unread_download(addr, &pre, "").await);
     }
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    let res = version_via_tor(addr, "fc00:dead:beef:4dad::f2").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let res = version_via_tor(addr, &circuit(0xf4)).await;
     assert!(res.starts_with("HTTP/1.1 200"), "{res:?}");
     drop(held);
 }
 
 #[tokio::test]
-async fn a_full_listener_refuses_a_newcomer_while_every_connection_is_busy() {
-    let addr = small_onion(8, Duration::from_secs(30)).await;
+async fn a_newcomer_that_would_be_the_biggest_holder_is_turned_away() {
+    // Eight circuits hold one each: letting a ninth in would only swap one
+    // circuit for another, so it is refused.
+    let addr = small_onion(8).await;
     let mut held = Vec::new();
     for n in 1..=8 {
         held.push(silent_circuit(addr, n).await);
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let res = version_via_tor(addr, "fc00:dead:beef:4dad::f3").await;
-    assert!(res.is_empty(), "nobody has been quiet long enough to give way: {res:?}");
-    drop(held);
+    let res = version_via_tor(addr, &circuit(0xf5)).await;
+    assert!(res.is_empty(), "{res:?}");
+    for s in &mut held {
+        assert!(!read_until_closed(s, Duration::from_millis(50)).await.1, "nobody was closed");
+    }
 }
 
 #[tokio::test]
 async fn a_client_at_its_share_cannot_make_room_for_itself() {
-    let addr = small_onion(2, Duration::from_millis(300)).await;
+    let addr = small_onion(2).await;
     let mut held = Vec::new();
     // Circuit 1 holds its share of two; six other circuits fill the rest.
     held.push(silent_circuit(addr, 1).await);
@@ -753,10 +820,107 @@ async fn a_client_at_its_share_cannot_make_room_for_itself() {
     for n in 2..=7 {
         held.push(silent_circuit(addr, n).await);
     }
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let mut more = silent_circuit(addr, 1).await;
     assert!(read_until_closed(&mut more, Duration::from_millis(500)).await.1, "circuit 1 is at its share");
-    let res = version_via_tor(addr, "fc00:dead:beef:4dad::f4").await;
+    let res = version_via_tor(addr, &circuit(0xf6)).await;
     assert!(res.starts_with("HTTP/1.1 200"), "another circuit is served: {res:?}");
     drop(held);
+}
+
+#[tokio::test]
+async fn a_slow_honest_reader_is_not_the_one_closed() {
+    let addr = small_onion(8).await;
+    // An honest visitor on circuit 9 reads the large file slowly.
+    let mut honest = unread_download(addr, &format!("PROXY TCP6 {} ::1 9 80\r\n", circuit(9)), "").await;
+    let reader = tokio::spawn(async move {
+        let mut got = 0usize;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match honest.read(&mut buf).await {
+                Ok(0) => return Ok(got),
+                Ok(n) => got += n,
+                Err(e) => return Err(format!("cut off after {got} bytes: {e}")),
+            }
+            if got > 1024 * 1024 {
+                return Ok(got);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    // Two circuits that never stop sending fill the rest of the listener.
+    let attack: Vec<_> = (0..7).map(|i| trickling_head(addr, 1 + i % 2)).collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Three newcomers arrive and stay.
+    let mut newcomers = Vec::new();
+    for n in 0x21..=0x23 {
+        newcomers.push(silent_circuit(addr, n).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for s in &mut newcomers {
+        assert!(!read_until_closed(s, Duration::from_millis(100)).await.1, "each newcomer was let in");
+    }
+    let got = reader.await.unwrap().expect("the honest reader was never closed");
+    assert!(got > 1024 * 1024);
+    attack.iter().for_each(|t| t.abort());
+}
+
+/// The clearnet listener with limits of the test's choosing.
+async fn spawn_limits(state: AppState, limits: HttpLimits) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(state);
+    tokio::spawn(serve::serve(listener, app, limits, std::future::pending()));
+    addr
+}
+
+/// The status line of the answer to a request for the large file from
+/// `xff`, read without reading the body. The connection is returned open.
+async fn status_of_download(addr: SocketAddr, xff: &str) -> (String, TcpStream) {
+    let mut s = unread_download(addr, "", &format!("X-Forwarded-For: {xff}\r\n")).await;
+    let mut buf = [0u8; 12];
+    let line = match tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut buf)).await {
+        Ok(Ok(_)) => String::from_utf8_lossy(&buf).into_owned(),
+        other => format!("{other:?}"),
+    };
+    (line, s)
+}
+
+#[tokio::test]
+async fn a_classroom_behind_one_address_loads_the_app_at_once() {
+    // As Caddy delivers it: every connection from the proxy, every request
+    // carrying the school's one address. The shipped limits.
+    let c = runa_server::config::Config { trusted_proxy: true, ..stall_cfg() };
+    let addr = spawn(AppState::new(c)).await;
+    let mut held = Vec::new();
+    let mut refused = 0;
+    for _ in 0..24 {
+        let (line, s) = status_of_download(addr, "198.51.100.20").await;
+        if line != "HTTP/1.1 200" {
+            refused += 1;
+        }
+        held.push(s);
+    }
+    assert_eq!(refused, 0, "24 people behind one address all get the bundle");
+}
+
+#[tokio::test]
+async fn behind_a_proxy_a_full_listener_makes_room_for_a_smaller_holder() {
+    let state = AppState::new(runa_server::config::Config { trusted_proxy: true, ..stall_cfg() });
+    let limits = HttpLimits {
+        max_connections: 8,
+        max_per_client: 8,
+        write_stall: Duration::from_secs(30),
+        ..HttpLimits::from_config(&state.cfg)
+    };
+    let addr = spawn_limits(state, limits).await;
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        held.push(status_of_download(addr, "203.0.113.50").await);
+    }
+    assert!(held.iter().all(|(l, _)| l == "HTTP/1.1 200"), "{:?}", held.iter().map(|h| &h.0).collect::<Vec<_>>());
+    let (line, _b) = status_of_download(addr, "203.0.113.51").await;
+    assert_eq!(line, "HTTP/1.1 200", "an address holding nothing is let in");
+    let (line, _a) = status_of_download(addr, "203.0.113.50").await;
+    assert_eq!(line, "HTTP/1.1 429", "the biggest holder is not");
 }
