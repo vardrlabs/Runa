@@ -176,9 +176,12 @@ section, so this file is not documentation of the release, it is part of it.
   the work but not the HTML that comes back, and 40 KB of markdown can come to
   100 MB of HTML in about a second, so past 16 million characters the preview
   also keeps the last version and says the document is too large to preview.
-  While it shows an older version, the PDF export says so and prints nothing,
-  because the PDF would quietly leave out every later edit; Markdown export
-  still writes what is in the editor. In two Chromium tabs on my machine the
+  The PDF is printed from the preview, so the export now checks that the
+  render on screen was drawn from the text in the editor. While it wasn't,
+  because the preview has stopped drawing or hasn't caught up with the latest
+  edits yet, the export says which and prints nothing, because the PDF would
+  quietly leave those edits out; Markdown export still writes what is in the
+  editor. In two Chromium tabs on my machine the
   longest stall on the other member's tab went from 7.3 seconds to under 100
   ms for 50 KB. The pipeline has drawn on the page's thread since 0.2.0.
 - **A link in the document could act on the room's tab.** The preview stopped

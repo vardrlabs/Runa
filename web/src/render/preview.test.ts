@@ -50,7 +50,7 @@ describe("the preview renderer", () => {
     workers[0].ready();
     expect(workers[0].sent).toEqual([{ id: 1, source: "# hi" }]);
     workers[0].answer("<h1>hi</h1>");
-    expect(outcomes).toEqual([{ kind: "rendered", html: "<h1>hi</h1>" }]);
+    expect(outcomes).toEqual([{ kind: "rendered", html: "<h1>hi</h1>", source: "# hi" }]);
   });
 
   it("stops a render that runs past its budget, starts a fresh worker, and says why", () => {
@@ -66,7 +66,7 @@ describe("the preview renderer", () => {
     expect(workers).toHaveLength(2);
     workers[1].ready();
     workers[1].answer("<p>fine</p>");
-    expect(outcomes.at(-1)).toEqual({ kind: "rendered", html: "<p>fine</p>" });
+    expect(outcomes.at(-1)).toEqual({ kind: "rendered", html: "<p>fine</p>", source: "fine" });
   });
 
   it("does not count the worker's own start-up against the budget", () => {
@@ -76,7 +76,7 @@ describe("the preview renderer", () => {
     expect(outcomes).toEqual([]);
     workers[0].ready();
     workers[0].answer("<p>a</p>");
-    expect(outcomes).toEqual([{ kind: "rendered", html: "<p>a</p>" }]);
+    expect(outcomes).toEqual([{ kind: "rendered", html: "<p>a</p>", source: "a" }]);
   });
 
   it("gives up on a worker that never starts", () => {
@@ -100,6 +100,19 @@ describe("the preview renderer", () => {
     expect(outcomes.map((o) => (o.kind === "rendered" ? o.html : o.kind))).toEqual(["<p>one</p>", "<p>three</p>"]);
   });
 
+  it("says which text each render was drawn from, so an export can tell it is current", () => {
+    // "two" was overtaken while "one" was drawing, and never drawn. What is
+    // on screen after the second answer is "three", not "two".
+    const { r, workers, outcomes } = setup();
+    r.render("one");
+    workers[0].ready();
+    r.render("two");
+    r.render("three");
+    workers[0].answer("<p>one</p>");
+    workers[0].answer("<p>three</p>");
+    expect(outcomes.map((o) => (o.kind === "rendered" ? o.source : o.kind))).toEqual(["one", "three"]);
+  });
+
   it("moves on to the newest text after a render is stopped", () => {
     const { r, workers, outcomes } = setup();
     r.render("slow");
@@ -115,9 +128,9 @@ describe("the preview renderer", () => {
     r.render("old");
     workers[0].ready();
     r.render("");
-    expect(outcomes).toEqual([{ kind: "rendered", html: "" }]);
+    expect(outcomes).toEqual([{ kind: "rendered", html: "", source: "" }]);
     workers[0].answer("<p>old</p>", 0);
-    expect(outcomes).toEqual([{ kind: "rendered", html: "" }]);
+    expect(outcomes).toEqual([{ kind: "rendered", html: "", source: "" }]);
   });
 
   it("reports a render that failed, and ignores answers it did not ask for", () => {
@@ -162,7 +175,7 @@ describe("the preview renderer", () => {
     workers[0].answer("<p>a</p>");
     r.render("[a] ".repeat(1000));
     workers[0].onmessage?.({ data: { type: "too-large", id: workers[0].sent[1].id } });
-    expect(outcomes).toEqual([{ kind: "rendered", html: "<p>a</p>" }, { kind: "too-large" }]);
+    expect(outcomes).toEqual([{ kind: "rendered", html: "<p>a</p>", source: "a" }, { kind: "too-large" }]);
     // The worker answered, so it is kept for the next render.
     expect(workers[0].terminated).toBe(false);
     r.render("b");

@@ -467,11 +467,14 @@ and the preview keeps the last good render with a note saying the document
 is too large to preview. What remains is that such a document cannot be
 previewed or exported to PDF in its current form, and each change to it
 costs a worker 1.5 seconds of CPU on every member's machine. The PDF is
-printed from the preview, so while the preview holds an older render the
-PDF export refuses and says why: otherwise a member could freeze everyone's
-preview at a moment they choose and keep every later edit, by anyone, out
-of every PDF without a word. Markdown export writes the editor's text and
-is not affected. The worker holds a copy of the text; it is stopped in the
+printed from the preview's render, so the export records which text that
+render was drawn from and refuses, saying why, unless it is the text in the
+editor at the click. That covers the stall, where otherwise a member could
+freeze everyone's preview at a moment they choose and keep every later
+edit, by anyone, out of every PDF without a word, and also the ordinary
+moment after any edit while the preview waits and draws (up to about three
+seconds when each render takes close to the budget). Markdown export writes
+the editor's text and is not affected. The worker holds a copy of the text; it is stopped in the
 wipe and dies with the page.
 
 The unlisted room key travels in the URL fragment. A fragment is never sent

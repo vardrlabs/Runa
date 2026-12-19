@@ -12,7 +12,9 @@
 import type { RenderRequest } from "./protocol";
 
 export type PreviewOutcome =
-  | { kind: "rendered"; html: string }
+  /// `source` is the text this HTML was drawn from, so the page can tell
+  /// whether what it shows is the text in the editor now.
+  | { kind: "rendered"; html: string; source: string }
   | { kind: "too-complex" }
   | { kind: "too-large" }
   | { kind: "failed" };
@@ -83,7 +85,7 @@ export class PreviewRenderer {
     if (source === "") {
       this.pending = null;
       if (this.job) this.job.discard = true;
-      this.onOutcome({ kind: "rendered", html: "" });
+      this.onOutcome({ kind: "rendered", html: "", source: "" });
       return;
     }
     this.pending = source;
@@ -141,7 +143,7 @@ export class PreviewRenderer {
     const job = this.job;
     if (!job || m.id !== job.id) return;
     if (m.type === "rendered" && typeof m.html === "string") {
-      this.complete(job, { kind: "rendered", html: m.html });
+      this.complete(job, { kind: "rendered", html: m.html, source: job.source });
     } else if (m.type === "too-large") {
       this.complete(job, { kind: "too-large" });
     } else if (m.type === "failed") {

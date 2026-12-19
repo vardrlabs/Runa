@@ -63,25 +63,56 @@ async function loadPaged(): Promise<PagedModule> {
   return pagedLoader;
 }
 
-/// Said instead of printing while the preview shows an older version.
+/// Said instead of printing while the preview shows an older version
+/// because it stopped drawing.
 export const STALE_PDF_COPY =
   "The preview couldn't draw the latest version of this document, so a PDF would show an older one. Markdown export writes what is in the editor now.";
 
-/// Prints what the preview shows. `previewIsStale` is true while the preview
-/// is holding an older render because the document became too complex to
-/// draw in time, too large to hold, or failed to draw (`render/preview.ts`). Any member can bring
-/// that about at a moment they choose, by appending a slow tail, and every
-/// edit after it, by anyone, would then be missing from the PDF with nothing
-/// in the PDF to say so. So the export refuses instead, and says why.
-export async function exportPdf(density: ExportDensity = "normal", previewIsStale = false): Promise<void> {
-  if (previewIsStale) {
-    window.alert(STALE_PDF_COPY);
+/// Said instead of printing while the preview is still drawing the latest
+/// edits.
+export const BEHIND_PDF_COPY =
+  "The preview hasn't caught up with the latest edits yet, so a PDF would leave them out. Try again once it has. Markdown export writes what is in the editor now.";
+
+/// What a PDF would be printed from.
+export interface PdfPreview {
+  /// The render on screen, and the text it was drawn from.
+  shown: { source: string; html: string };
+  /// The text in the editor now.
+  current: string;
+  /// The preview stopped drawing: the document became too complex to draw in
+  /// time, too large to hold, or failed to draw (`render/preview.ts`).
+  stalled: boolean;
+}
+
+/// Why a PDF can't be printed now, or null when it can.
+///
+/// The PDF is printed from the preview's render, so it is exact only when
+/// that render was drawn from the text in the editor now. Otherwise it would
+/// leave out every edit since, with nothing in the PDF to say so. That
+/// happens briefly after every edit, while the preview waits a moment and
+/// then draws (up to about three seconds when a render is already running
+/// and each takes close to the 1.5 s budget), and for good once the preview
+/// has stalled, which any member can bring about at a moment they choose by
+/// appending a slow tail. So the export refuses until the two match, and
+/// says why.
+export function pdfRefusal(preview: PdfPreview): string | null {
+  if (preview.shown.source === preview.current) return null;
+  return preview.stalled ? STALE_PDF_COPY : BEHIND_PDF_COPY;
+}
+
+/// Prints the preview's render, when it was drawn from the text in the
+/// editor now (`pdfRefusal`).
+export async function exportPdf(density: ExportDensity, preview: PdfPreview): Promise<void> {
+  const refusal = pdfRefusal(preview);
+  if (refusal !== null) {
+    window.alert(refusal);
     return;
   }
   if (!confirmedThisSession && !window.confirm(CONFIRM_COPY)) return;
   confirmedThisSession = true;
 
-  const sourceHtml = document.querySelector(".preview-body")?.innerHTML ?? "";
+  // The render that was checked above, not whatever the page holds by now.
+  const sourceHtml = preview.shown.html;
   if (!sourceHtml) {
     window.print();
     return;

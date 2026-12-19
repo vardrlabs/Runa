@@ -27,6 +27,9 @@ async function fresh() {
   return import("./paged");
 }
 
+/// A preview that shows the text in the editor now.
+const CURRENT = { shown: { source: "x", html: `<p>x</p><a href="/r/abc">a link</a>` }, current: "x", stalled: false };
+
 let printed: number;
 let alerted: string[];
 beforeEach(() => {
@@ -51,9 +54,9 @@ afterEach(() => {
 describe("PDF export", () => {
   it("prints the preview when it shows the document as it is", async () => {
     const { exportPdf } = await fresh();
-    await exportPdf("normal", false);
+    await exportPdf("normal", { shown: { source: "now", html: "<p>Now</p>" }, current: "now", stalled: false });
     expect(laidOut).toHaveLength(1);
-    expect(laidOut[0].content).toContain("An older version");
+    expect(laidOut[0].content).toBe("<p>Now</p>");
     expect(printed).toBe(1);
     expect(alerted).toEqual([]);
   });
@@ -63,12 +66,35 @@ describe("PDF export", () => {
     // appending text too complex to draw in time. A PDF then would silently
     // leave out every later edit, by anyone.
     const { exportPdf, STALE_PDF_COPY } = await fresh();
-    await exportPdf("normal", true);
+    await exportPdf("normal", { shown: { source: "old", html: "<p>Old</p>" }, current: "old and slow", stalled: true });
     expect(printed).toBe(0);
     expect(laidOut).toEqual([]);
     expect(alerted).toEqual([STALE_PDF_COPY]);
     expect(STALE_PDF_COPY).toMatch(/older/);
     expect(STALE_PDF_COPY).toMatch(/Markdown/);
+  });
+
+  it("refuses, and says why, while the preview is still drawing the latest text", async () => {
+    // Between an edit and its render (the pause before drawing, a render in
+    // flight, and the one queued behind it), the preview holds the previous
+    // text, and it has not stalled. A PDF then would leave the edit out.
+    const { exportPdf, BEHIND_PDF_COPY } = await fresh();
+    await exportPdf("normal", { shown: { source: "before", html: "<p>Before</p>" }, current: "before, after", stalled: false });
+    expect(printed).toBe(0);
+    expect(laidOut).toEqual([]);
+    expect(alerted).toEqual([BEHIND_PDF_COPY]);
+    expect(BEHIND_PDF_COPY).toMatch(/Markdown/);
+  });
+
+  it("prints a render that matches the text now, even after a stall it has recovered from", async () => {
+    // Someone took the slow tail out again: the text is back to what the
+    // preview drew, so the PDF is exact, whatever the stall note says.
+    const { exportPdf, pdfRefusal } = await fresh();
+    const preview = { shown: { source: "same", html: "<p>Same</p>" }, current: "same", stalled: true };
+    expect(pdfRefusal(preview)).toBeNull();
+    await exportPdf("compact", preview);
+    expect(laidOut.map((l) => l.content)).toEqual(["<p>Same</p>"]);
+    expect(printed).toBe(1);
   });
 
   it("lays the pages out where a click on a link does nothing", async () => {
@@ -78,7 +104,7 @@ describe("PDF export", () => {
     // the room's tab to a path on this server, or open another site without
     // the question the preview asks.
     const { exportPdf } = await fresh();
-    await exportPdf("normal", false);
+    await exportPdf("normal", CURRENT);
     expect(laidOut).toHaveLength(1);
     expect(laidOut[0].inDocument).toBe(true);
     expect(laidOut[0].inert).toBe(true);
@@ -88,7 +114,7 @@ describe("PDF export", () => {
   it("takes the pages away even when the layout fails", async () => {
     layoutFails = true;
     const { exportPdf } = await fresh();
-    await exportPdf("normal", false);
+    await exportPdf("normal", CURRENT);
     expect(printed).toBe(1);
     expect(document.getElementById("runa-paged-host")).toBeNull();
     expect(document.body.classList.contains("paged-mode")).toBe(false);
