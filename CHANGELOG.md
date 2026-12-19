@@ -4,6 +4,20 @@ Newest first. The release workflow reads the section matching the tag and
 publishes it as the release notes, and refuses to build a tag that has no
 section — so this file is not documentation of the release, it is part of it.
 
+## 0.5.5
+
+### Security
+
+- **serde_json 1.0.157.** It fixes RUSTSEC-2026-0650, RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0659, published in December 2026. The server also reads the
+  small JSON bodies a joined client sends (a sync request, a TTL extension and
+  a purge acknowledgement) into fixed types rather than a general JSON value,
+  and a test sends crafted JSON in each of them. Everyone running 0.5.4 or
+  earlier should update.
+- **Withdrawn crates replaced.** `pin-project-lite` 0.2.17 and `serde`
+  1.0.229 had been withdrawn by their authors, and `url` moves to 2.5.9 for
+  RUSTSEC-2026-0592, which only the test suite could reach.
+
 ## 0.5.4
 
 ### Security
