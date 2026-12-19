@@ -16,6 +16,39 @@ use crate::runar::evict::{decide, PeerView, Refusal, Target};
 use crate::runar::log::{AppendError, LogBudget, RoomLog};
 use crate::runar::names;
 
+/// The time a room's own bookkeeping reads: when a departure happened, when
+/// a request was relayed, when an ack arrived. Always `Instant::now()`,
+/// except in a build with the `fuzzing` feature, where a fuzz target may set
+/// it (`fuzz_clock::set`) to drive the purge cohort and the removal rules
+/// through arbitrary clocks.
+fn clock() -> Instant {
+    #[cfg(feature = "fuzzing")]
+    if let Some(t) = fuzz_clock::get() {
+        return t;
+    }
+    Instant::now()
+}
+
+/// The settable clock behind `clock`, per thread, for the fuzz targets only.
+#[cfg(feature = "fuzzing")]
+pub mod fuzz_clock {
+    use std::cell::Cell;
+    use std::time::Instant;
+
+    thread_local! {
+        static NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    /// What the room reads as the time from now on; None for the real one.
+    pub fn set(now: Option<Instant>) {
+        NOW.with(|c| c.set(now));
+    }
+
+    pub(super) fn get() -> Option<Instant> {
+        NOW.with(|c| c.get())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TtlKind {
     Absolute,
@@ -1095,7 +1128,7 @@ impl Room {
     /// An EVICT_REQUEST from `sender` is being relayed (amendment K). Remember
     /// who could have seen it: everyone who joined before now.
     pub fn note_evict_request(&self, sender: [u8; 16]) {
-        self.note_evict_request_at(sender, Instant::now());
+        self.note_evict_request_at(sender, clock());
     }
 
     fn note_evict_request_at(&self, sender: [u8; 16], now: Instant) {
@@ -1149,7 +1182,7 @@ impl Room {
     /// server cannot read which request it cancels, so it ends whatever hold
     /// this sender's requests have open.
     pub fn note_evict_cancel(&self, sender: [u8; 16]) {
-        self.note_evict_cancel_at(sender, Instant::now());
+        self.note_evict_cancel_at(sender, clock());
     }
 
     fn note_evict_cancel_at(&self, sender: [u8; 16], now: Instant) {
@@ -1199,7 +1232,7 @@ impl Room {
         kx: Option<PeerKx>,
         tx: PeerTx,
     ) -> Result<RosterEntry, JoinError> {
-        self.admit(None, pubkey, kx, tx, Instant::now()).map(|(entry, _)| entry)
+        self.admit(None, pubkey, kx, tx, clock()).map(|(entry, _)| entry)
     }
 
     /// Add a peer whose key was checked at `generation` (`check_auth`), and
@@ -1213,7 +1246,7 @@ impl Room {
         kx: Option<PeerKx>,
         tx: PeerTx,
     ) -> Result<(RosterEntry, AccessView), JoinError> {
-        self.admit(Some(generation), pubkey, kx, tx, Instant::now())
+        self.admit(Some(generation), pubkey, kx, tx, clock())
     }
 
     #[cfg(test)]
@@ -1312,7 +1345,7 @@ impl Room {
     /// (review r5 I1). Lock order: `shred` alone.
     pub fn connection_ended(&self, dropped: &DropFlag) {
         if dropped.end_departing() {
-            let now = Instant::now();
+            let now = clock();
             let mut shred = self.shred.lock().unwrap();
             shred.departing = shred.departing.saturating_sub(1);
             shred.last_departure = Some(shred.last_departure.map_or(now, |at| at.max(now)));
@@ -1349,7 +1382,7 @@ impl Room {
         if gone.is_empty() {
             return false;
         }
-        let now = Instant::now();
+        let now = clock();
         if peers.is_empty() {
             *self.last_peer_left.lock().unwrap() = now;
         }
@@ -1667,7 +1700,7 @@ impl Room {
     /// connection being closed neither moves the purge cohort nor reaches
     /// anyone.
     pub fn relay_shred_request(&self, frame: &Bytes, sender: [u8; 16]) -> bool {
-        self.relay_from(frame, sender, |peers| self.open_shred(peers, Instant::now()))
+        self.relay_from(frame, sender, |peers| self.open_shred(peers, clock()))
     }
 
     /// Record every connection live in `peers`, which the caller holds under
@@ -1795,7 +1828,7 @@ impl Room {
     }
 
     pub fn note_purge_ack(&self, request_id: &str, peer_id: [u8; 16]) -> PurgeAckStatus {
-        self.note_purge_ack_at(request_id, peer_id, Instant::now())
+        self.note_purge_ack_at(request_id, peer_id, clock())
     }
 
     fn note_purge_ack_at(&self, request_id: &str, peer_id: [u8; 16], now: Instant) -> PurgeAckStatus {
@@ -1884,7 +1917,7 @@ impl Room {
     /// its wait has run. `Deferred` again means wait again: someone else
     /// left without acking meanwhile.
     pub fn settle_purge(&self, request_id: &str) -> PurgeAckStatus {
-        self.settle_purge_at(request_id, Instant::now())
+        self.settle_purge_at(request_id, clock())
     }
 
     fn settle_purge_at(&self, request_id: &str, now: Instant) -> PurgeAckStatus {

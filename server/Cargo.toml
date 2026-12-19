@@ -4,6 +4,12 @@ version = "0.5.4"
 edition = "2021"
 license = "Apache-2.0"
 
+[features]
+# Hooks for the fuzz targets in fuzz/ and nothing else: a clock the room's
+# own bookkeeping reads, which a target sets (`runar::room::fuzz_clock`). No
+# build that serves anyone turns it on.
+fuzzing = []
+
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
