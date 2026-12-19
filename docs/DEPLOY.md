@@ -182,7 +182,11 @@ closes a connection: a frame over it waits its turn, and so does a join, which
 pays for the join and leave notices every member receives. Waiting frames are
 shared out evenly between client addresses, so behind Caddy
 `RUNA_TRUSTED_PROXY=1` matters here too: without it every visitor is one
-address. Details are in PROTOCOL.md, "Flow limits".
+address. A frame can wait for a whole frame from everyone else in the room,
+and the page allows a waiting frame two minutes, so the server caps
+`RUNA_MAX_PEERS` at what keeps that wait under 100 seconds:
+`100 × RUNA_ROOM_BYTE_RATE / (RUNA_MAX_FRAME + 88)`, about 100 people at the
+defaults. Details are in PROTOCOL.md, "Flow limits".
 
 Two variables must stay unset in production:
 

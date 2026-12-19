@@ -206,22 +206,30 @@ The room's budget is not a reason to close anyone: a frame it cannot take yet
 waits, the server stops reading that connection until the room can take it,
 and the sender's own TCP window pushes back. A join it cannot pay for yet waits
 the same way. Frames from one connection keep their order. Waiting frames are
-served in turn by start-time fair queueing. A frame's place in line is where
-its connection's previous frame ended, or the room's progress if that is
-later, and each frame moves its connection's place on by its cost times the
-number of connections its client address has in the room. Frames go in order
-of place, and a frame passes once the budget holds enough for it and for
-every frame ahead of it, so nobody spends what a frame ahead of them is
-waiting for. Bytes are therefore shared evenly between the client addresses
-that keep something waiting, and evenly between one address's connections: a
-member with 31 connections from one address gets one address's share, not 31.
-A connection that has sent little lately is next in line, so its frame,
-however large, waits for about one frame from each connection ahead of it and
-for the budget to hold its own size: on the shipped settings, under a flood
-from 31 connections, about 0.1 seconds for 64 KiB and one second for a whole
-1 MiB frame, from the same address as the flood or another. A connection that
-keeps sending gets its share and waits for it. An IPv6 client counts by its
-/64, as for every per-address limit. A client
+served in turn by weighted fair queueing on two levels: client addresses take
+turns, and within an address its connections take turns. Each frame gets a
+finishing tag, where its address's (or connection's) previous frame finished
+or the room's virtual time if that is later, plus its cost; the virtual time
+moves on by each frame's cost over the addresses (or connections) that have
+something waiting, as a perfectly fair server's would. Frames go in order of
+their tags, smaller frame first on a tie, and a frame passes once the budget
+holds enough for it and for every frame ahead of it, so nobody spends what a
+frame ahead of them is waiting for. Bytes are therefore shared evenly between
+the client addresses that keep something waiting, and evenly between one
+address's connections: a member with 31 connections from one address gets
+one address's share, not 31. A small frame from someone who has sent little
+lately finishes early and goes next, whatever size the flood's frames are:
+measured on the shipped settings, a typed edit or a join under a flood of
+whole 1 MiB frames from 31 connections waits 0 to 4 ms, whether they come
+from one address or 31. A large frame waits about what its share takes to
+carry it, its size times the addresses (or, within its own address, the
+connections) waiting, over the room's rate: under 31 connections sending
+4 KiB frames, 0.1 seconds for 64 KiB and 3 seconds for a whole 1 MiB frame
+from another address, 1.9 and 31 seconds from the flood's own address. The
+server keeps the worst of this, a whole frame from every connection in the
+room, under 100 seconds by capping the room's size if it has to (see
+`RUNA_MAX_PEERS`), so it stays within the two minutes a client allows a held
+frame. An IPv6 client counts by its /64, as for every per-address limit. A client
 over Tor arrives with an address per circuit, so an onion flooder gets a
 share per circuit, as every connection did before; nobody gets less than one
 connection's share. A frame whose connection has not asked for 500 ms (busy
@@ -471,10 +479,11 @@ nowhere.
   queue. It goes only to a connection that asked for `heartbeat`. A client
   then counts its ack and PING deadlines from the latest HELD instead of from
   when it sent, so a connection that is only waiting its turn behind someone
-  else's flood is not given up for dead. It counts them from no later than
-  two minutes (the longest vote) after the first HELD since its last ack or
-  PONG, so a server that kept sending HELD and never took anything cannot
-  hold a page on that connection for good. A client that predates HELD
+  else's flood is not given up for dead. Each pending thing, the oldest
+  unacknowledged frame or an unanswered PING, counts from no later than two
+  minutes (the longest vote) after it was sent, and nothing restarts that,
+  so a server that kept sending HELD and never took anything cannot hold a
+  page on that connection for good, whatever else it answers. A client that predates HELD
   ignores it: released clients up to and including 0.5.5 read an unknown
   frame type, find nothing to do with it and drop it, as they do any frame
   they cannot place.

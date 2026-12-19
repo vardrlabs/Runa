@@ -106,9 +106,12 @@ section, so this file is not documentation of the release, it is part of it.
   yet waits on its sender's connection, so nobody is closed for it, and
   waiting frames take turns, shared evenly between client addresses and then
   between one address's connections, so 31 connections from one address get
-  one address's share, and someone who has sent little lately goes next:
-  their large paste or snapshot waits about a second, not for as long as the
-  flood goes on. While a frame
+  one address's share. A typed edit, a vote or a join from someone who has
+  sent little lately goes next, a few milliseconds even behind whole-frame
+  floods, and a large paste or snapshot waits about what its share takes to
+  carry it (a few seconds, half a minute at worst on the shipped settings),
+  not for as long as the flood goes on. The server makes a room smaller
+  rather than let that wait pass the two minutes a page allows. While a frame
   waits, the server tells the page so every few seconds, and the page doesn't
   give the connection up for dead meanwhile (for up to two minutes). Joining
   pays for the notices every member gets about the join and the leave, so

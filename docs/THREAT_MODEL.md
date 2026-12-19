@@ -177,14 +177,17 @@ notices every member receives, so connecting and disconnecting over and over
 adds nothing either. A frame over budget waits on its sender's connection
 rather than closing anyone, and waiting frames are served in turn, shared
 evenly between client addresses and then between one address's connections:
-31 connections from one address get one address's share. Someone who has sent
-little lately goes next, so a large frame from them (a paste, or the snapshot
-the longest member takes) waits about one frame from each flooding connection
-and the time the budget takes to hold it, not for as long as the flood runs:
-measured on the shipped settings under 31 flooding connections, 0.1 seconds
-for 64 KiB and one second for a whole 1 MiB snapshot, whether the flood comes
-from the member's own address (an office) or another. A member who keeps
-sending large frames gets their address's share and waits for it. While a
+31 connections from one address get one address's share. A small frame from
+someone who has sent little lately (an edit, a vote, a cancel, a join) goes
+next whatever the flood sends: measured on the shipped settings under 31
+connections flooding whole 1 MiB frames, from one address or 31, it waits 0
+to 4 ms. A large frame (a paste, or the snapshot the longest member takes)
+waits about what its share takes to carry it, not for as long as the flood
+runs: under 31 connections sending small frames, 0.1 seconds for 64 KiB and
+3 seconds for a whole 1 MiB snapshot when the flood comes from another
+address, and 1.9 and 31 seconds when it comes from the member's own address
+(an office, or the onion service). The server keeps the longest such wait
+under 100 seconds by capping the room's size. While a
 connection's frame waits for more than a second, the server tells its page so
 every few seconds, and the page counts its acknowledgement and heartbeat
 deadlines from the latest of those notices rather than giving the connection
