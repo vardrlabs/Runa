@@ -420,8 +420,12 @@ rotated more often than that since its root can no longer be joined, which at
 one rotation per 5 seconds takes over eleven hours of continuous departures.
 A receiver checks the signature against its roster, unwraps its own entry,
 derives, and compares `confirm`. A frame
-that fails any of these is refused, and the refusal is shown. It also compares
-the roster hash with its own: a mismatch is shown as a warning that someone may
+that fails any of these is refused, and the refusal is shown. The roster it
+checks against is the one it held when the frame arrived, not when its turn
+came: the server relays a frame before the PEER_LEAVE of a sender that closes
+straight after sending it, and a member still applies what the server applied.
+A step from a sender that roster did not list is refused and shown. It also
+compares the roster hash with that roster: a mismatch is shown as a warning that someone may
 be hidden from the room, but does not stop the step, because two honest peers
 can briefly disagree about a departure that is still in flight.
 
@@ -780,7 +784,8 @@ the other, and whichever commit arrives first wins.
 
 *Members.* A member applies a commit only for a request it saw, opened and
 still holds a record of, and only if, one at a time with every EPOCH_KEY it
-receives: the sender signed it and is one of the voters; its target, target key
+receives: the sender signed it, under the key the roster listed for it when
+the commit arrived (the sender may have left since), and is one of the voters; its target, target key
 digest and verifier are those of that request, the digest being SHA-256 of its
 `targetKey`; its header epoch is the epoch this member holds, and the root that
 request named is still this member's root; its votes cover exactly the members

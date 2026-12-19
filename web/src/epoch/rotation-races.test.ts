@@ -13,6 +13,7 @@ import { EvictCoordinator, type ReRooted } from "../evict/coordinator";
 import { newLinkWayIn, newPassWayIn } from "../evict/reroot";
 import { encodeHeader, FT, PROTOCOL_VERSION } from "../transport/frame";
 import { EpochCoordinator, type KeyStatus, type MemberView } from "./coordinator";
+import { encodeEpochKey } from "./frame";
 import { Keyring } from "./keyring";
 import { LEAVE_GRACE_MS, ROTATOR_FALLBACK_MS } from "./rotation";
 
@@ -241,6 +242,27 @@ async function reads(gone: Peer, stayer: Peer): Promise<boolean> {
   return sameKey(gone.keyring.keyFor(cur.epoch), cur.contentKey);
 }
 
+/// A signed handover at the room's epoch, addressed to nobody here: every
+/// member checks its signature on the queue, then drops it. Three of them
+/// ahead of a frame keep the queue busy past the next task.
+async function busyFrame(from: Peer, hub: Hub): Promise<Uint8Array> {
+  const h = header(FT.EPOCH_KEY, hub.epoch);
+  return encodeEpochKey(
+    h,
+    {
+      kind: "handover",
+      from: hub.epoch,
+      to: hub.epoch,
+      root: 0,
+      sender: from.id.slice(),
+      roster: new Uint8Array(32),
+      confirm: from.keyring.current.confirm,
+      wraps: [{ p: new Uint8Array(16).fill(0xee), iv: new Uint8Array(12), ct: new Uint8Array(16) }],
+    },
+    from.identity,
+  );
+}
+
 describe("a departure noted while a commit is being applied (J1)", () => {
   it("rotates out a voter who closes as soon as the commit is relayed", async () => {
     const { hub, peers } = await room(3);
@@ -340,5 +362,114 @@ describe("a departure noted while a commit is being applied (J1)", () => {
     await longAfter(hub);
     expect(hub.epoch).toBe(2);
     expect(await reads(c, a)).toBe(false);
+  });
+});
+
+describe("a frame whose sender leaves before the frame's turn on the queue (J2)", () => {
+  async function commitThenLeave(mode: "sync" | "busy") {
+    const { hub, peers } = await room(3);
+    const [a, b, c] = peers;
+    const busy = mode === "busy" ? await busyFrame(a, hub) : null;
+    expect(await a.ev.propose(null, newLinkWayIn())).toBeNull();
+    await hub.flush();
+    let left: Promise<void> | null = null;
+    const relay = hub.commit.bind(hub);
+    hub.commit = (from, h, body) => {
+      if (busy && from === a) for (let i = 0; i < 3; i++) hub.relayEpochKey(a, header(FT.EPOCH_KEY, hub.epoch), busy);
+      const r = relay(from, h, body);
+      if (from === a) {
+        if (mode === "sync") hub.leaveNow(a);
+        else left = nextTask().then(() => hub.leaveNow(a));
+      }
+      return r;
+    };
+    await answerAll(b);
+    await answerAll(c);
+    await hub.flush();
+    if (left) await left;
+    await nextTask();
+    await hub.flush();
+    return { hub, b, c };
+  }
+
+  it("applies a commit whose sender's PEER_LEAVE was handled before the commit's task started", async () => {
+    const { hub, b, c } = await commitThenLeave("sync");
+    expect(hub.epoch).toBe(1);
+    for (const p of [b, c]) {
+      expect(p.keyring.rootEpoch).toBe(1);
+      expect(p.refusals).toEqual([]);
+    }
+  });
+
+  it("applies it when signed frames ahead of it keep the queue busy past the leave", async () => {
+    const { hub, b, c } = await commitThenLeave("busy");
+    expect(hub.epoch).toBe(1);
+    for (const p of [b, c]) {
+      expect(p.keyring.rootEpoch).toBe(1);
+      expect(p.refusals).toEqual([]);
+    }
+  });
+
+  async function stepThenLeave(mode: "sync" | "busy") {
+    const { hub, peers } = await room(3);
+    const [a, b, c] = peers;
+    hub.captured = [];
+    await (a.coord as unknown as { sendStep(me: Uint8Array): Promise<void> }).sendStep(a.id);
+    const step = hub.captured[0];
+    hub.captured = null;
+    expect(step).toBeDefined();
+    if (mode === "busy") {
+      const j = await busyFrame(a, hub);
+      for (let i = 0; i < 3; i++) hub.relayEpochKey(a, header(FT.EPOCH_KEY, hub.epoch), j);
+    }
+    hub.relayEpochKey(a, step.h, step.body);
+    if (mode === "sync") hub.leaveNow(a);
+    else {
+      await nextTask();
+      hub.leaveNow(a);
+    }
+    await hub.flush();
+    return { hub, a, b, c };
+  }
+
+  it("applies a step whose sender's PEER_LEAVE was handled before the step's task started", async () => {
+    const { hub, b, c } = await stepThenLeave("sync");
+    expect(hub.epoch).toBe(1);
+    for (const p of [b, c]) {
+      expect(p.keyring.current.epoch).toBe(1);
+      // The roster the step was sent against is the one it arrived in.
+      expect(p.statuses.at(-1)).toBe("ok");
+    }
+  });
+
+  it("applies it when signed frames ahead of it keep the queue busy past the leave", async () => {
+    const { hub, b, c } = await stepThenLeave("busy");
+    expect(hub.epoch).toBe(1);
+    for (const p of [b, c]) {
+      expect(p.keyring.current.epoch).toBe(1);
+      expect(p.statuses).not.toContain("refused");
+    }
+  });
+
+  it("does not keep the key-agreement key of a sender that left once its frame is handled", async () => {
+    const { a, b } = await stepThenLeave("sync");
+    expect(b.keyring.current.epoch).toBe(1);
+    const verified = (b.coord as unknown as { verifiedKx: Map<string, Uint8Array> }).verifiedKx;
+    const aHex = Array.from(a.id, (x) => x.toString(16).padStart(2, "0")).join("");
+    expect(verified.has(aHex)).toBe(false);
+  });
+
+  it("shows a step from a sender nobody here knew as refused, rather than dropping it in silence", async () => {
+    const { hub, peers } = await room(3);
+    const [a, b] = peers;
+    hub.captured = [];
+    await (a.coord as unknown as { sendStep(me: Uint8Array): Promise<void> }).sendStep(a.id);
+    const step = hub.captured[0];
+    hub.captured = null;
+    // The roster never listed A here (a PEER_JOIN this tab missed, say).
+    hub.peers = hub.peers.filter((p) => p !== a);
+    await b.coord.receive(step.h, 1, a.id, step.body);
+    expect(b.keyring.current.epoch).toBe(0);
+    expect(b.statuses.at(-1)).toBe("refused");
   });
 });

@@ -75,6 +75,30 @@ function eq(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
+/// What this member knew of a frame's sender when the frame arrived: its
+/// roster entry, if listed, and the roster itself, each copied.
+interface Arrival {
+  from: MemberView | undefined;
+  roster: MemberView[];
+}
+
+function copyView(m: MemberView): MemberView {
+  return {
+    peerId: m.peerId.slice(),
+    pubkey: m.pubkey?.slice(),
+    kxPub: m.kxPub?.slice(),
+    kxSig: m.kxSig?.slice(),
+    joinedAtSeq: m.joinedAtSeq,
+  };
+}
+
+/// Exported for the evict coordinator, which reads a commit's sender the
+/// same way.
+export function arrivalOf(members: MemberView[], sender: Uint8Array): Arrival {
+  const roster = members.map(copyView);
+  return { from: roster.find((m) => eq(m.peerId, sender)), roster };
+}
+
 async function rosterDigest(members: MemberView[]): Promise<Uint8Array> {
   const bytes = canonicalRosterBytes(members);
   return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as BufferSource));
@@ -111,18 +135,25 @@ export class EpochCoordinator {
 
   constructor(private d: CoordinatorDeps) {}
 
-  private async noteMember(m: MemberView): Promise<void> {
+  /// The member's key-agreement key once its signature checks out, or null.
+  /// Kept for later only while the member is listed: a frame whose sender has
+  /// left since it arrived is still opened with the key it came with, but
+  /// that key is not remembered for a connection that is gone.
+  private async noteMember(m: MemberView): Promise<Uint8Array | null> {
     const id = hex(m.peerId);
-    if (this.verifiedKx.has(id) || !m.pubkey || !m.kxPub || !m.kxSig) return;
+    const known = this.verifiedKx.get(id);
+    if (known) return known;
+    if (!m.pubkey || !m.kxPub || !m.kxSig) return null;
     const alg = algForPubkey(m.pubkey);
-    if (!alg || m.kxPub.length !== 65 || m.kxPub[0] !== 0x04) return;
+    if (!alg || m.kxPub.length !== 65 || m.kxPub[0] !== 0x04) return null;
     try {
-      if (await verifyPayload(alg, m.pubkey, m.kxSig, kxStatement(this.d.roomId, m.kxPub))) {
-        this.verifiedKx.set(id, m.kxPub);
-      }
+      if (!(await verifyPayload(alg, m.pubkey, m.kxSig, kxStatement(this.d.roomId, m.kxPub)))) return null;
     } catch {
       // Left unverified: no one wraps for this member, and it rejoins.
+      return null;
     }
+    if (this.d.members().some((r) => eq(r.peerId, m.peerId))) this.verifiedKx.set(id, m.kxPub);
+    return m.kxPub;
   }
 
   /// Drop a step this member sent once the keyring has reached its epoch,
@@ -293,8 +324,7 @@ export class EpochCoordinator {
       const wraps: Wrap[] = [];
       for (const m of this.d.members()) {
         if (eq(m.peerId, me)) continue;
-        await this.noteMember(m);
-        const kxPub = this.verifiedKx.get(hex(m.peerId));
+        const kxPub = await this.noteMember(m);
         if (!kxPub) continue;
         try {
           const key = await wrapKey(this.d.kx, kxPub, this.d.roomId, to, me, m.peerId);
@@ -339,8 +369,7 @@ export class EpochCoordinator {
   private async sendHandover(me: Uint8Array, peerHex: string): Promise<boolean> {
     const target = this.d.members().find((m) => hex(m.peerId) === peerHex);
     if (!target) return true;
-    await this.noteMember(target);
-    const kxPub = this.verifiedKx.get(peerHex);
+    const kxPub = await this.noteMember(target);
     if (!kxPub) return false;
     const ring = this.d.keyring;
     const cur = ring.current;
@@ -387,14 +416,25 @@ export class EpochCoordinator {
   }
 
   /// Handles one EPOCH_KEY after every earlier one has settled. Never rejects.
+  ///
+  /// The sender and the roster are read here, when the frame arrives, not
+  /// when its turn on the queue comes. The server relays a frame before the
+  /// PEER_LEAVE of a sender that closes straight after it, and the socket
+  /// hands both over at once, so by the frame's turn its sender may be gone
+  /// from the roster although the server applied what it sent.
   receive(header: Uint8Array, headerEpoch: number, sender: Uint8Array, bytes: Uint8Array): Promise<void> {
-    return this.exclusive(() => this.receiveNow(header, headerEpoch, sender, bytes)).catch(() => undefined);
+    let arrival: Arrival;
+    try {
+      arrival = arrivalOf(this.d.members(), sender);
+    } catch {
+      return Promise.resolve();
+    }
+    return this.exclusive(() => this.receiveNow(header, headerEpoch, sender, bytes, arrival)).catch(() => undefined);
   }
 
   /// A member's key-agreement key, once its signature has checked out.
   async kxOf(m: MemberView): Promise<Uint8Array | null> {
-    await this.noteMember(m);
-    return this.verifiedKx.get(hex(m.peerId)) ?? null;
+    return this.noteMember(m);
   }
 
   /// The room re-rooted (amendment K): a step this member was building is
@@ -425,14 +465,19 @@ export class EpochCoordinator {
     this.d.status("ok");
   }
 
-  private async receiveNow(header: Uint8Array, headerEpoch: number, sender: Uint8Array, bytes: Uint8Array): Promise<void> {
+  private async receiveNow(header: Uint8Array, headerEpoch: number, sender: Uint8Array, bytes: Uint8Array, arrival: Arrival): Promise<void> {
     if (!this.serverRotates) return;
     const decoded = decodeEpochKey(bytes);
     if (!decoded) return;
     const { body } = decoded;
     if (body.to !== headerEpoch || !eq(body.sender, sender)) return;
-    const from = this.d.members().find((m) => eq(m.peerId, sender));
-    if (!from?.pubkey) return;
+    const from = arrival.from;
+    if (!from?.pubkey) {
+      // Nobody this member knew sent it. A handover is no business of this
+      // member's, but a step the server took leaves it behind, so that shows.
+      if (body.kind === "step" && body.to > this.d.keyring.current.epoch) this.d.status("refused");
+      return;
+    }
     const alg = algForPubkey(from.pubkey);
     if (!alg || !(await verifyEpochKey(header, decoded, alg, from.pubkey))) {
       this.d.status("refused");
@@ -441,14 +486,13 @@ export class EpochCoordinator {
     const me = this.d.me();
     if (!me) return;
     if (body.kind === "handover") await this.receiveHandover(header, body, from, me);
-    else await this.receiveStep(header, body, from, me);
+    else await this.receiveStep(header, body, from, me, arrival.roster);
   }
 
   private async unwrapFrom(header: Uint8Array, body: EpochKeyBody, from: MemberView, me: Uint8Array): Promise<Uint8Array | null> {
     const wrap = body.wraps.find((w) => eq(w.p, me));
     if (!wrap) return null;
-    await this.noteMember(from);
-    const kxPub = this.verifiedKx.get(hex(from.peerId));
+    const kxPub = await this.noteMember(from);
     if (!kxPub) return null;
     try {
       const key = await wrapKey(this.d.kx, kxPub, this.d.roomId, body.to, from.peerId, me);
@@ -458,7 +502,8 @@ export class EpochCoordinator {
     }
   }
 
-  private async receiveStep(header: Uint8Array, body: EpochKeyBody, from: MemberView, me: Uint8Array): Promise<void> {
+  /// `roster` is the roster as it stood when the step arrived.
+  private async receiveStep(header: Uint8Array, body: EpochKeyBody, from: MemberView, me: Uint8Array, roster: MemberView[]): Promise<void> {
     const ring = this.d.keyring;
     if (body.to <= ring.current.epoch) return; // already held: a late duplicate
     // Left out of the winning step for this epoch or an earlier one: the
@@ -516,7 +561,9 @@ export class EpochCoordinator {
     for (const k of covered) this.departed.delete(k);
     this.dueSince = null;
     this.awaitingEpoch = null;
-    const digest = await rosterDigest(this.d.members());
+    // Compared with the roster the step arrived in: a stepper that left
+    // straight after sending it was still listed by the room it stepped.
+    const digest = await rosterDigest(roster);
     this.d.status(eq(digest, body.roster) ? "ok" : "roster-mismatch");
     this.d.snapshotSoon();
   }

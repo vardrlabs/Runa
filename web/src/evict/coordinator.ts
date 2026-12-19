@@ -1,7 +1,7 @@
 import { confirmsEqual } from "../crypto/epoch";
 import { signPayload, type Identity } from "../crypto/identity";
 import { algForPubkey, openWrap, sealWrap, wrapKey, type KxPair } from "../crypto/kx";
-import type { MemberView } from "../epoch/coordinator";
+import { arrivalOf, type MemberView } from "../epoch/coordinator";
 import type { Wrap } from "../epoch/frame";
 import type { Keyring } from "../epoch/keyring";
 import { encryptRoomConfig } from "../keys-session";
@@ -779,11 +779,21 @@ export class EvictCoordinator {
     if (!this.d.sendSigned(header, body)) this.abandon(v, "not-sent");
   }
 
+  /// The sender is read from the roster here, when the commit arrives, not
+  /// when its turn on the queue comes: the server relays a commit before the
+  /// PEER_LEAVE of a sender that closes straight after it, so by its turn the
+  /// sender may be gone although the server applied the commit.
   receiveCommit(header: Uint8Array, headerEpoch: number, sender: Uint8Array, body: Uint8Array): Promise<void> {
-    return this.run(() => this.receiveCommitNow(header, headerEpoch, sender, body), undefined);
+    let from: MemberView | undefined;
+    try {
+      from = arrivalOf(this.d.members(), sender).from;
+    } catch {
+      return Promise.resolve();
+    }
+    return this.run(() => this.receiveCommitNow(header, headerEpoch, sender, body, from), undefined);
   }
 
-  private async receiveCommitNow(header: Uint8Array, headerEpoch: number, sender: Uint8Array, body: Uint8Array): Promise<void> {
+  private async receiveCommitNow(header: Uint8Array, headerEpoch: number, sender: Uint8Array, body: Uint8Array, from: MemberView | undefined): Promise<void> {
     const me = this.d.me()?.slice() ?? null;
     if (this.dead || !me) return;
     // The epoch is the one the signed header names; a separate one that
@@ -801,7 +811,6 @@ export class EvictCoordinator {
     if (tail.root !== epoch + 1 || !eq(tail.sender, sender)) return this.refused("malformed-commit");
     // Only someone who approved may send a commit, as the server also checks.
     if (!clear.votes.some((v) => eq(v.voter, sender))) return this.refused("commit-policy");
-    const from = this.d.members().find((m) => eq(m.peerId, sender));
     const alg = from?.pubkey ? algForPubkey(from.pubkey) : null;
     if (!from?.pubkey || !alg || !(await verifyCommit(header, dec, alg, from.pubkey))) return this.refused("commit-signature");
     if (this.dead || ring.current.epoch > epoch) return;
