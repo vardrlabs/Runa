@@ -620,12 +620,29 @@ consistently. For a room with an absolute expiry, JOIN_ACK reports the time
 remaining and `elapsed_secs`, the room's age by the server's clock. The client
 adds the two and compares the sum with the duration sealed in the room's
 encrypted config, and warns, and keeps the sealed value, if the server claims
-less. A server that also inflates `elapsed_secs` makes the sum come out right
-while ending the room early, and no warning appears. A server that omits
-`elapsed_secs` skips that comparison, though the check that the kind of expiry
-matches still runs. Neither gains the server anything, since it can delete a
-room whenever it likes. What the check does is stop a server from shortening a
-room by changing one number, and make a bug that does so visible.
+less. A server that omits `elapsed_secs` gets the same warning, since its claim
+can't be checked. For an idle room the window it reports is compared with the
+sealed window, and one shorter is a contradiction. A server that also inflates
+`elapsed_secs` makes the sum come out right while ending the room early, and on
+a page's first join no warning appears. After that the page holds the server
+to what it already knows: neither a later JOIN_ACK nor a TTL_EXTEND can move
+the expiry earlier than the page's own reckoning of what is left, or shrink an
+idle window, and one that tries changes nothing and shows the warning. The page
+counts the time since with whichever of its two clocks has moved further,
+because the monotonic one stops while some machines sleep, and it lets a figure
+fall up to 30 seconds short for network delay without warning, though it never
+moves the expiry earlier for it. A later JOIN_ACK that leaves out the sealed
+config, or sends one that won't open, is checked against the config the page
+already holds, which it keeps, and can't change the kind of expiry; it shows the
+warning. On a page's first join the sealed config is all the page has to go on:
+if the server leaves it out, the page takes the server's clear expiry as it
+stands, with no warning, and if it sends one that won't open, the page warns
+and sets no local deadline of its own. Through 0.5.5 TTL_EXTEND skipped every
+one of these checks, so a single frame could end a room a second later on
+every page, and a reconnect without the sealed config could do the same.
+None of this gains the server anything, since it can delete a room whenever it
+likes. What the checks do is stop a server from shortening a room by changing
+one number, and make a bug that does so visible.
 
 The restart warning is server-authored and unauthenticated, like every other
 server event. A hostile server can announce a restart that never comes, or stop
@@ -663,3 +680,43 @@ the AEAD. A server that lied about them could have a snapshot cover entries the
 client never received, and those would be lost to later joiners. That is the
 same power as dropping the entries, which the server holding the log always
 had.
+
+A page gives up an update split into parts when none of its parts has arrived
+for two minutes of the page being awake and connected; time it spent offline,
+frozen or asleep does not count. The first time, it counts nothing and asks the
+server for the log again from the update's first part. Only an update that runs
+out again after the server answered, or that the answer brought nothing more
+of, has its entries counted as read, and never while the page is waiting for a
+key. An ask counts as answered for an update only once a replay that began at
+or below the update's first part has reached an entry the log already held at
+or past its last part, since the server drops a sync request while another
+replay is still running and a long replay can be partway through. An update
+given up whose parts a snapshot covers is forgotten, so the page stops asking
+for it. Only replayed document updates count:
+a replayed snapshot looks exactly like one relayed live, so no snapshot answers
+an ask, and one that covers an update's parts moves the page past them anyway.
+So a part whose siblings never come holds back the snapshots after it for a few
+minutes rather than for good. Through 0.5.5 such parts were never counted, and
+one of them, from a tab closed halfway through a large paste, stopped the
+room's history from being trimmed for the rest of its life. Counting them then
+loses nothing the page could have had: it has just read what the log holds of
+the update, and half an update can't be read. The page that sent it keeps it
+until every part is stored, sending every part again on each reconnect and
+after its parts stall for more than 100 seconds on either of its clocks. Once a
+page has counted an update, a part at an entry it counted is ignored, and a part
+at a new entry asks for the log at most once more in that update's life, from
+that entry on. A page asks for the log again at most every 10 seconds and six
+times in ten minutes of being awake, however many parts members send, so a
+burst of parts costs each page at most that many replays.
+A page holds at most four unfinished updates per connection and drops that
+connection's own oldest first, so one connection's unfinished parts can't push
+out another's update, which through 0.5.5 took 32 of them. A member who opens
+many connections at once can still crowd the page's overall bound. A page puts
+parts together per sender and message id, so a member can't slip a part of
+their own into someone else's update or end it with a fake; through 0.5.5 the
+id alone named it, and a member who had read the first part could do either.
+What a member in the room can still do is keep one unfinished update open for
+as long as they stay, by sending a part of it at least once every two minutes,
+which holds snapshots back at that point while they do it. That is no more than
+a member can do by writing until the room's history is full, and it ends when
+they leave.

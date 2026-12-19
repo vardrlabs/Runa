@@ -290,9 +290,15 @@ describe("review of the rewritten check", () => {
       const longs = Array.from({ length: n }, (_, i) => "a".repeat(250) + String.fromCharCode(0x62 + i).repeat(5));
       const input = [...befores, ...longs].join(" ");
       estimatePassphrase(input.replace(/b/g, "c")); // warm up on a twin
-      const t0 = performance.now();
-      estimatePassphrase(input);
-      expect(performance.now() - t0).toBeLessThan(300);
+      // The fastest of five runs: a loaded machine only ever adds time to a
+      // run, while the slow path this guards against was slow in every run.
+      let fastest = Infinity;
+      for (let run = 0; run < 5; run++) {
+        const t0 = performance.now();
+        estimatePassphrase(input);
+        fastest = Math.min(fastest, performance.now() - t0);
+      }
+      expect(fastest).toBeLessThan(300);
     }
   });
 });

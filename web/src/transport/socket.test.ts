@@ -490,6 +490,517 @@ describe("the log index of every entry", () => {
   });
 });
 
+describe("a split update that does not arrive whole", () => {
+  /// An entry from `sender`, sealed under `key`, as the relay delivers it to a
+  /// connection that asked for indexes.
+  async function fromMember(sender: Uint8Array, key: CryptoKey, plaintext: Uint8Array, index: number, epoch = 0) {
+    const header = encodeHeader({ version: PROTOCOL_VERSION, frameType: FT.DOC_UPDATE, roomId: ROOM, epoch, nonceSess: new Uint8Array(4), flags: 0 });
+    const env = await new FrameCipher(key, sender).encrypt(header, plaintext);
+    const i = new Uint8Array(8);
+    new DataView(i.buffer).setBigUint64(0, BigInt(index), false);
+    return concatBytes(header, sender, i, env);
+  }
+  /// Part 0 (or `part`) of a two-part update whose other part never comes,
+  /// under a message id of its own.
+  const orphan = (n: number, part = 0) => {
+    const id = new Uint8Array(8).fill(1);
+    new DataView(id.buffer).setUint16(0, n, false);
+    return splitIntoParts(text("x".repeat(600)), 400, id)[part];
+  };
+
+  async function receiver() {
+    const taken: number[] = [];
+    const applied: Uint8Array[] = [];
+    const { socket, key } = await makeSocket({
+      events: { onEntriesTaken: (i) => taken.push(...i), onDocUpdate: (_s, pt) => applied.push(pt) },
+    });
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck({ indexed: true, log_id: "log-1" }));
+    return { socket, key, ws, taken, applied };
+  }
+
+  let offset = 0;
+  let wall = 0;
+  beforeEach(() => {
+    offset = 0;
+    wall = 0;
+    const realNow = performance.now.bind(performance);
+    const realDate = Date.now.bind(Date);
+    vi.spyOn(performance, "now").mockImplementation(() => realNow() + offset);
+    vi.spyOn(Date, "now").mockImplementation(() => realDate() + wall);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  const syncRequests = (ws: FakeWebSocket) =>
+    ws.sent
+      .filter((f) => f[3] === FT.DOC_SYNC_REQ)
+      .map((f) => (JSON.parse(new TextDecoder().decode(f.slice(HEADER_LEN))) as { from_index: number }).from_index);
+
+  /// Time passes with the page awake and connected, in 30-second steps on
+  /// both clocks; at each the page looks at its reassembly, and `serve`, if
+  /// given, answers the sync requests not yet answered.
+  async function awake(socket: RunaSocket, ws: FakeWebSocket, ms: number, serve?: (from: number) => Promise<void>) {
+    let answered = syncRequests(ws).length;
+    for (let t = 0; t < ms; t += 30_000) {
+      offset += 30_000;
+      wall += 30_000;
+      socket.readyForSnapshot();
+      const reqs = syncRequests(ws);
+      if (serve) for (; answered < reqs.length; answered++) await serve(reqs[answered]);
+      await sleep(10);
+    }
+  }
+
+  it("is counted as taken only after it lapses a second time, after the log was read again", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    const entry = await fromMember(OTHER, key, orphan(1), 4);
+    ws.deliver(entry);
+    await sleep(50);
+    expect(taken).toEqual([]);
+    // An open part does not stop a snapshot against an indexed server: the
+    // watermark stays below it anyway.
+    expect(socket.readyForSnapshot()).toBe(true);
+    const serve = async (from: number) => {
+      if (from <= 4) ws.deliver(entry);
+    };
+    await awake(socket, ws, 150_000, serve);
+    // Lapsed once: the log is asked for again from it, nothing is counted.
+    expect(syncRequests(ws)).toContain(4);
+    expect(taken).toEqual([]);
+    await awake(socket, ws, 150_000, serve);
+    expect(taken).toEqual([4]);
+  });
+
+  it("counts nothing on asks the server never answered (it drops a sync request while a replay runs)", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    const entry = await fromMember(OTHER, key, orphan(1), 4);
+    ws.deliver(entry);
+    await sleep(50);
+    await awake(socket, ws, 1_200_000);
+    expect(syncRequests(ws).length).toBeGreaterThan(0);
+    expect(taken).toEqual([]);
+    // Once the log is read from it, it runs its course.
+    await awake(socket, ws, 900_000, async (from) => {
+      if (from <= 4) ws.deliver(entry);
+    });
+    expect(taken).toEqual([4]);
+  });
+
+  it("R1: a counted message's later part that lapses while a key is missing is counted once the key is in", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    const log = new Map<number, Uint8Array>();
+    const serve = async (from: number) => {
+      for (const [i, f] of log) if (i >= from) ws.deliver(f);
+    };
+    log.set(4, await fromMember(OTHER, key, orphan(1), 4));
+    ws.deliver(log.get(4)!);
+    await sleep(20);
+    await awake(socket, ws, 330_000, serve);
+    expect(taken).toContain(4);
+    // Another part of that message at a new index: a struck group again.
+    log.set(20, await fromMember(OTHER, key, orphan(1, 1), 20));
+    ws.deliver(log.get(20)!);
+    await sleep(20);
+    await awake(socket, ws, 90_000, serve);
+    // A frame under a key this page does not hold yet: it may not count.
+    ws.deliver(await fromMember(OTHER, key, text("ahead"), 21, 1));
+    await sleep(20);
+    await awake(socket, ws, 30_000, serve);
+    expect(taken).not.toContain(20);
+    socket.takeMissedAhead();
+    await awake(socket, ws, 600_000, serve);
+    expect(taken).toContain(20);
+  });
+
+  it("R2: a live snapshot is not an answer to an ask, and a replay answers a message only once it has passed it", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    ws.deliver(await fromMember(OTHER, key, orphan(2), 4));
+    await sleep(10);
+    // The server never answers; the elected member's routine snapshot is
+    // relayed live meanwhile.
+    await awake(socket, ws, 150_000);
+    expect(syncRequests(ws).length).toBeGreaterThan(0);
+    const header = encodeHeader({ version: PROTOCOL_VERSION, frameType: FT.SNAPSHOT, roomId: ROOM, epoch: 0, nonceSess: new Uint8Array(4), flags: 0 });
+    const covers = new Uint8Array(8);
+    new DataView(covers.buffer).setBigUint64(0, 2n, false);
+    ws.deliver(concatBytes(header, new Uint8Array(16).fill(0x31), covers, new Uint8Array(64).fill(7)));
+    await sleep(20);
+    await awake(socket, ws, 300_000);
+    expect(taken).toEqual([]);
+  });
+
+  it("R2: the first entry of a long replay does not answer for a message further along it", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    const a = await fromMember(OTHER, key, orphan(3), 3);
+    ws.deliver(a);
+    ws.deliver(await fromMember(OTHER, key, orphan(4), 10));
+    await sleep(20);
+    // Both lapse and one ask goes out, from 3. The replay gets as far as
+    // entry 3 and no further (a slow link, a long log): entry 10 has not
+    // been read again.
+    let served = false;
+    await awake(socket, ws, 900_000, async (from) => {
+      if (!served && from <= 3) ws.deliver(a);
+      served = true;
+    });
+    expect(taken).toContain(3);
+    expect(taken).not.toContain(10);
+  });
+
+  it("R3: a replay that started above a lapsed message does not answer for it, though its ask was dropped", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    ws.deliver(await fromMember(OTHER, key, orphan(3), 10));
+    ws.deliver(await fromMember(new Uint8Array(16).fill(0x31), key, orphan(4), 5));
+    const later: Uint8Array[] = [];
+    for (let i = 11; i < 40; i++) later.push(await fromMember(OTHER, key, text("e" + i), i));
+    for (const f of later) ws.deliver(f);
+    await sleep(30);
+    // Both lapse and ask; the server drops the asks, busy with a replay that
+    // started at 12 and streams 12..39, none of which is either message.
+    await awake(socket, ws, 150_000);
+    expect(syncRequests(ws).length).toBeGreaterThan(0);
+    for (const f of later.slice(1)) ws.deliver(f);
+    await sleep(30);
+    await awake(socket, ws, 300_000);
+    expect(taken).not.toContain(5);
+    expect(taken).not.toContain(10);
+  });
+
+  it("R4: a lapsed message whose entries a snapshot covers stops asking", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    ws.deliver(await fromMember(OTHER, key, orphan(5), 4));
+    await sleep(10);
+    // Every ask is answered with only the snapshot that trimmed index 4:
+    // nobody has written since.
+    const header = encodeHeader({ version: PROTOCOL_VERSION, frameType: FT.SNAPSHOT, roomId: ROOM, epoch: 0, nonceSess: new Uint8Array(4), flags: 0 });
+    const env = await new FrameCipher(key, OTHER).encrypt(header, text("state"), 5n);
+    const body = new Uint8Array(8 + env.length);
+    new DataView(body.buffer).setBigUint64(0, 5n, false);
+    body.set(env, 8);
+    const snap = concatBytes(header, OTHER, body);
+    await awake(socket, ws, 300_000, async () => ws.deliver(snap));
+    const asked = syncRequests(ws).length;
+    expect(asked).toBeGreaterThan(0);
+    await awake(socket, ws, 3_600_000, async () => ws.deliver(snap));
+    expect(syncRequests(ws).length).toBe(asked);
+    expect(taken).toContain(4);
+  });
+
+  it("Q2: twenty orphans from one connection in a log nobody trims settle after a few asks, and the asks stop", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    const log = new Map<number, Uint8Array>();
+    for (let k = 0; k < 20; k++) log.set(4 + k, await fromMember(OTHER, key, orphan(k), 4 + k));
+    for (const [, f] of log) ws.deliver(f);
+    await sleep(50);
+    const serve = async (from: number) => {
+      for (const [i, f] of log) if (i >= from) ws.deliver(f);
+    };
+    await awake(socket, ws, 1_800_000, serve);
+    const firstHalf = syncRequests(ws).length;
+    expect(new Set(taken)).toEqual(new Set([...log.keys()]));
+    await awake(socket, ws, 1_800_000, serve);
+    expect(syncRequests(ws).length).toBe(firstHalf);
+    expect(firstHalf).toBeLessThanOrEqual(6);
+  });
+
+  it("Q1: parts under a member's own counted message ids ask at most once each, never from the counted entries", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    const log = new Map<number, Uint8Array>();
+    for (let k = 0; k < 5; k++) log.set(4 + k, await fromMember(OTHER, key, orphan(k), 4 + k));
+    for (const [, f] of log) ws.deliver(f);
+    await sleep(50);
+    await awake(socket, ws, 1_200_000, async (from) => {
+      for (const [i, f] of log) if (i >= from) ws.deliver(f);
+    });
+    expect(new Set(taken)).toEqual(new Set([4, 5, 6, 7, 8]));
+    const before = syncRequests(ws).length;
+    // The counted entries again, as a replay would bring them: ignored.
+    for (const [, f] of log) ws.deliver(f);
+    // Then 30 new parts under the same five ids, one every ten seconds.
+    for (let n = 0; n < 30; n++) {
+      ws.deliver(await fromMember(OTHER, key, orphan(n % 5, 1), 1000 + n));
+      await sleep(5);
+      offset += 10_000;
+      wall += 10_000;
+      socket.readyForSnapshot();
+    }
+    const induced = syncRequests(ws).slice(before);
+    expect(induced.length).toBeLessThanOrEqual(5);
+    for (const from of induced) expect(from).toBeGreaterThanOrEqual(1000);
+  });
+
+  it("is never given up while the page is offline, or across a gap in which it was frozen or asleep", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    ws.deliver(await fromMember(OTHER, key, orphan(1), 4));
+    await sleep(50);
+    // Asleep for ten minutes: the wall clock moved, the monotonic one did not.
+    wall += 600_000;
+    socket.readyForSnapshot();
+    // Frozen for ten minutes: both moved, nothing looked.
+    offset += 600_000;
+    wall += 600_000;
+    socket.readyForSnapshot();
+    expect(syncRequests(ws)).toEqual([]);
+    // Offline for ten minutes, looking every 30 s.
+    ws.close();
+    for (let t = 0; t < 20; t++) {
+      offset += 30_000;
+      wall += 30_000;
+      socket.readyForSnapshot();
+    }
+    expect(taken).toEqual([]);
+  });
+
+  it("holds at most what its byte bound allows, counting the slots of a part list as well as the data", async () => {
+    const { socket, key, ws } = await receiver();
+    // One-byte parts of messages that claim 65535 parts, from 200 connections.
+    for (let k = 0; k < 200; k++) {
+      const id = new Uint8Array(8).fill(2);
+      new DataView(id.buffer).setUint16(0, k, false);
+      const part = new Uint8Array(256);
+      const view = new DataView(part.buffer);
+      view.setUint32(0, PART_MARKER, false);
+      part.set(id, 4);
+      view.setUint16(12, 0, false);
+      view.setUint16(14, 65535, false);
+      view.setUint32(16, 1, false);
+      const sender = new Uint8Array(16).fill(0x70);
+      sender[0] = k;
+      ws.deliver(await fromMember(sender, key, part, k));
+    }
+    await sleep(100);
+    const r = socket as unknown as { reassembly: Map<string, unknown>; reassemblyBytes: number };
+    // Each open group's part list (65535 slots) is counted toward the bound.
+    expect(r.reassemblyBytes).toBeGreaterThanOrEqual(r.reassembly.size * 65535 * 8);
+    expect(r.reassemblyBytes).toBeLessThanOrEqual(64 * 1024 * 1024);
+  });
+
+  it("from one sender never pushes out another sender's, however many it sends", async () => {
+    const { key, ws, taken, applied } = await receiver();
+    const paste = text("P".repeat(2000));
+    const parts = splitIntoParts(paste, Math.ceil(paste.length / 2) + 1, new Uint8Array(8).fill(0xaa));
+    let i = 0;
+    ws.deliver(await fromMember(PEER, key, parts[0], i++));
+    for (let k = 0; k < 300; k++) ws.deliver(await fromMember(OTHER, key, orphan(k), i++));
+    ws.deliver(await fromMember(PEER, key, parts[1], i++));
+    await waitFor(() => applied.length === 1);
+    expect(applied[0]).toEqual(paste);
+    // The paste's entries are counted. The orphans the per-sender bound gave
+    // up are not yet: each is read again before it can be.
+    expect([...taken].sort((a, b) => a - b)).toEqual([0, 301]);
+  });
+
+  it("from many senders, gives up the small ones before a large one", async () => {
+    const { key, ws, applied } = await receiver();
+    const paste = text("P".repeat(4000));
+    const parts = splitIntoParts(paste, Math.ceil(paste.length / 2) + 1, new Uint8Array(8).fill(0xaa));
+    let i = 0;
+    ws.deliver(await fromMember(PEER, key, parts[0], i++));
+    for (let k = 0; k < 200; k++) {
+      const sender = new Uint8Array(16).fill(0x60);
+      sender[0] = k;
+      ws.deliver(await fromMember(sender, key, orphan(k), i++));
+    }
+    ws.deliver(await fromMember(PEER, key, parts[1], i++));
+    await waitFor(() => applied.length === 1);
+    expect(applied[0]).toEqual(paste);
+  });
+
+  it("is put together only from its own sender's parts, so another member cannot inject one or fake its end", async () => {
+    const { key, ws, applied } = await receiver();
+    const paste = text("P".repeat(2000));
+    const id = new Uint8Array(8).fill(0xaa);
+    const parts = splitIntoParts(paste, Math.ceil(paste.length / 2) + 1, id);
+    const fake = splitIntoParts(text("F".repeat(2000)), Math.ceil(paste.length / 2) + 1, id);
+    let i = 0;
+    ws.deliver(await fromMember(PEER, key, parts[0], i++));
+    // Another member, having read part 0, sends a part 1 of their own under
+    // the same id, then a whole fake message under it.
+    ws.deliver(await fromMember(OTHER, key, fake[1], i++));
+    await sleep(50);
+    expect(applied).toEqual([]);
+    ws.deliver(await fromMember(OTHER, key, fake[0], i++));
+    await waitFor(() => applied.length === 1);
+    ws.deliver(await fromMember(PEER, key, parts[1], i++));
+    await waitFor(() => applied.length === 2);
+    // Each sender's message is its own: the fake is OTHER's, and the paste
+    // arrives whole and unchanged.
+    expect(applied[1]).toEqual(paste);
+  });
+
+  it("from a sender that reconnected halfway completes from the copy it sends on its new connection", async () => {
+    const { socket, key, ws, taken, applied } = await receiver();
+    const update = text("R".repeat(3000));
+    const parts = splitIntoParts(update, 1100, new Uint8Array(8).fill(0xbb));
+    expect(parts.length).toBe(3);
+    const before = new Uint8Array(16).fill(0x51);
+    const after = new Uint8Array(16).fill(0x52);
+    // Two parts go out, then the connection drops; the same tab joins again
+    // under a new peer id and sends every part again.
+    ws.deliver(await fromMember(before, key, parts[0], 10));
+    ws.deliver(await fromMember(before, key, parts[1], 11));
+    for (let p = 0; p < parts.length; p++) ws.deliver(await fromMember(after, key, parts[p], 12 + p));
+    await waitFor(() => applied.length === 1);
+    expect(applied[0]).toEqual(update);
+    expect([...taken].sort((a, b) => a - b)).toEqual([12, 13, 14]);
+    // The first connection's half is given up in time and counted too: the
+    // log read again brings it back alone, and it lapses again.
+    const old = [await fromMember(before, key, parts[0], 10), await fromMember(before, key, parts[1], 11)];
+    await awake(socket, ws, 360_000, async (from) => {
+      for (const [k, f] of old.entries()) if (10 + k >= from) ws.deliver(f);
+    });
+    expect([...taken].sort((a, b) => a - b)).toEqual([10, 11, 12, 13, 14]);
+  });
+
+  it("from a log that has been replaced is forgotten without counting its entries", async () => {
+    const { socket, key, ws, taken } = await receiver();
+    ws.deliver(await fromMember(OTHER, key, orphan(1), 4));
+    await sleep(50);
+    ws.close();
+    await waitFor(() => FakeWebSocket.all.length === 2);
+    const ws2 = latest();
+    ws2.open();
+    ws2.deliver(joinAck({ indexed: true, log_id: "log-2" }));
+    offset += 121_000;
+    socket.readyForSnapshot();
+    await sleep(20);
+    expect(taken).toEqual([]);
+  });
+});
+
+describe("sending a split update", () => {
+  const LIMIT = 16 * 1024;
+  const big = () => wrapWithLengthAndPad(new Uint8Array(40 * 1024).fill(4));
+
+  it("sends every part again on a new connection, the acknowledged ones too", async () => {
+    const { socket, key } = await makeSocket();
+    const first = latest();
+    first.open();
+    first.deliver(joinAck({ limits: { ...LIMITS, max_frame_bytes: LIMIT } }));
+    const update = big();
+    await socket.sendUpdate(update.slice());
+    await waitFor(() => docFrames(first).length >= 3);
+    const total = readPart(await readAsPeer(docFrames(first)[0], key))!.total;
+    expect(total).toBeGreaterThan(2);
+    // The first two parts are stored, then the connection goes.
+    first.deliver(docAck());
+    first.deliver(docAck());
+    first.close();
+
+    await waitFor(() => FakeWebSocket.all.length === 2);
+    const second = latest();
+    second.open();
+    second.deliver(joinAck({ limits: { ...LIMITS, max_frame_bytes: LIMIT } }));
+    await waitFor(() => docFrames(second).length === total);
+    const indexes = await Promise.all(docFrames(second).map(async (f) => readPart(await readAsPeer(f, key))!.index));
+    expect(indexes).toEqual([...Array(total).keys()]);
+    // It leaves the outbox once every part of this round is stored.
+    for (let i = 0; i < total - 1; i++) second.deliver(docAck());
+    await sleep(20);
+    expect(socket.readyForSnapshot()).toBe(false);
+    second.deliver(docAck());
+    await waitFor(() => socket.readyForSnapshot());
+  });
+
+  it("starts again from its first part when its parts stalled longer than receivers wait", async () => {
+    let offset = 0;
+    const realNow = performance.now.bind(performance);
+    vi.spyOn(performance, "now").mockImplementation(() => realNow() + offset);
+    try {
+      const { socket, key } = await makeSocket();
+      const ws = latest();
+      ws.open();
+      // One frame a second, so the update goes out over a few seconds.
+      ws.deliver(joinAck({ limits: { max_frame_bytes: LIMIT, frames_per_sec: 2, bytes_per_sec: 64 * 1024 * 1024 } }));
+      await socket.sendUpdate(big());
+      // The rate allows two frames at once, then one a second.
+      await waitFor(() => docFrames(ws).length >= 2);
+      const total = readPart(await readAsPeer(docFrames(ws)[0], key))!.total;
+      expect(total).toBe(3);
+      // Both are stored; then the tab is frozen for two minutes before its
+      // third part, with the connection still up.
+      ws.deliver(docAck());
+      ws.deliver(docAck());
+      await sleep(10);
+      offset += 120_000;
+      const all = 3 + total;
+      for (;;) {
+        const sent = docFrames(ws).length;
+        if (sent >= all) break;
+        await waitFor(() => docFrames(ws).length > sent, 5000);
+      }
+      const order = await Promise.all(docFrames(ws).map(async (f) => readPart(await readAsPeer(f, key))!.index));
+      expect(order).toEqual([0, 1, 2, 0, 1, 2]);
+      // The acks still due for the first round are counted off; only the
+      // second round's end it.
+      for (let i = 2; i < all - 1; i++) ws.deliver(docAck());
+      await sleep(20);
+      expect(socket.readyForSnapshot()).toBe(false);
+      ws.deliver(docAck());
+      await waitFor(() => socket.readyForSnapshot());
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+});
+
+describe("a split update's sender against throttled and sleeping clocks", () => {
+  const LIMIT = 16 * 1024;
+  const big = () => wrapWithLengthAndPad(new Uint8Array(40 * 1024).fill(4));
+  afterEach(() => vi.restoreAllMocks());
+
+  it("P3: starts again from its first part after the machine slept with the connection up, though only the wall clock moved", async () => {
+    const perf = 0;
+    let wall = 0;
+    const realNow = performance.now.bind(performance);
+    const realDate = Date.now.bind(Date);
+    vi.spyOn(performance, "now").mockImplementation(() => realNow() + perf);
+    vi.spyOn(Date, "now").mockImplementation(() => realDate() + wall);
+    const { socket, key } = await makeSocket();
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck({ limits: { max_frame_bytes: LIMIT, frames_per_sec: 2, bytes_per_sec: 64 * 1024 * 1024 } }));
+    await socket.sendUpdate(big());
+    await waitFor(() => docFrames(ws).length >= 2);
+    ws.deliver(docAck());
+    ws.deliver(docAck());
+    await sleep(10);
+    wall += 300_000;
+    for (;;) {
+      const sent = docFrames(ws).length;
+      if (sent >= 6) break;
+      await waitFor(() => docFrames(ws).length > sent, 5000);
+    }
+    const order = await Promise.all(docFrames(ws).map(async (f) => readPart(await readAsPeer(f, key))!.index));
+    expect(order).toEqual([0, 1, 2, 0, 1, 2]);
+    for (let i = 2; i < 6; i++) ws.deliver(docAck());
+    await waitFor(() => socket.readyForSnapshot());
+  });
+
+  it("P4: keeps going when its parts leave a little over a minute apart, as in a hidden tab whose timers wake once a minute", async () => {
+    let perf = 0;
+    const realNow = performance.now.bind(performance);
+    vi.spyOn(performance, "now").mockImplementation(() => realNow() + perf);
+    const { socket, key } = await makeSocket({ ackTimeoutMs: 600_000 });
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck({ limits: { max_frame_bytes: LIMIT, frames_per_sec: 1000, bytes_per_sec: 64 * 1024 * 1024 } }));
+    socket.setSteady(1);
+    await socket.sendUpdate(big());
+    const gaps = [61_000, 63_000, 65_000, 61_000, 65_000];
+    for (const gap of gaps) {
+      await socket.sendQueuedOne();
+      ws.deliver(docAck());
+      await sleep(5);
+      perf += gap;
+    }
+    const order = await Promise.all(docFrames(ws).map(async (f) => readPart(await readAsPeer(f, key))!.index));
+    expect(order).toEqual([0, 1, 2]);
+    expect(socket.readyForSnapshot()).toBe(true);
+  });
+});
+
 describe("a restart that hands the room over", () => {
   it("passes on the ticket, and joins again once the room is back although the refusal stopped retries", async () => {
     const tickets: string[] = [];
@@ -1073,6 +1584,27 @@ describe("updates under the root a re-root left (amendment K)", () => {
     // Given time to arrive, the old-root update is still not read.
     await sleep(30);
     expect(got).toEqual([text("under the new root")]);
+  });
+
+  it("M6: still reads an old-root entry in a sync response asked for mid-session, past the log length at join", async () => {
+    const got: Uint8Array[] = [];
+    const { socket, key, keyring } = await makeSocket({ epochOverlapMs: 0, events: { onDocUpdate: (_s, pt) => got.push(pt) } });
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck({ indexed: true, log_len: 2 }));
+    await sleep(0);
+    // Written under the root before the re-root, at index 4, after this page joined.
+    const entry = await incomingIndexed(0, key, text("written before the re-root"), 4);
+    ws.deliver(entry);
+    await waitFor(() => got.length === 1);
+    const content = await crypto.subtle.importKey("raw", new Uint8Array(32).fill(0x51), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+    const chain = await crypto.subtle.importKey("raw", new Uint8Array(32).fill(0x52), "HKDF", false, ["deriveBits", "deriveKey"]);
+    expect(await keyring.reroot(1, content, chain)).not.toBeNull();
+    socket.adoptEpoch(1);
+    // A sync request mid-session, as a re-ask sends, and the server's answer.
+    socket.sendSyncRequest(3);
+    ws.deliver(entry);
+    await waitFor(() => got.length === 2, 1000);
   });
 
   it("still reads old-root entries inside a sync response after the overlap, and only those", async () => {

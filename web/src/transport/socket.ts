@@ -80,7 +80,10 @@ export interface SocketEvents {
   onPeerJoin(entry: RosterEntry): void;
   onPeerLeave(peerId: Uint8Array, reason?: number): void;
   onPurge(reason: string): void;
-  onTtlExtended(addSecs: number, effectiveSecs: number, addedBy: string): void;
+  /// The server extended the room's expiry. `remainingSecs` is what it says
+  /// is left (for an idle room, the window), `addSecs` what was asked for,
+  /// `kind` the kind of expiry it names. All of it is the server's word.
+  onTtlExtended(remainingSecs: number, addSecs: number, addedBy: string, kind?: string): void;
   onError(code: number): void;
   /// The document has outgrown a single snapshot frame, so its edit history
   /// can no longer be compacted.
@@ -173,21 +176,61 @@ const ACK_TIMEOUT_MS = 10_000;
 /// everyone else's edits went nowhere.
 const HEARTBEAT_MS = 15_000;
 
-/// Split updates this client has finished assembling, remembered so that a
-/// part arriving again afterwards (a resend of one whose ack was lost) is
-/// recognised instead of starting an assembly that can never complete.
+/// Split updates this client has finished assembling, by sender and id,
+/// remembered so that a part the same connection sends again afterwards (a
+/// restart after a stall) is recognised instead of starting an assembly that
+/// can never complete. A sender that reconnects sends every part again under
+/// its new peer id, which completes again and applies twice, harmlessly.
 const COMPLETED_PARTS_REMEMBERED = 256;
 
 /// Updates queued while disconnected are merged once there are this many,
 /// rather than holding one entry per keystroke for the whole outage.
 const COMPACT_WHILE_OFFLINE_AT = 256;
 
+/// Split updates being put back together, across all senders, bound memory
+/// here; one sender (one connection, so one peer id) may hold only a few at a
+/// time. An honest sender has one open at a time, so the per-sender bound
+/// only ever removes a sender's own, and one connection's orphaned parts
+/// cannot push out another's update. Through 0.5.5 the bound was 32 groups
+/// in all, oldest first, so a member who sent 32 one-part orphans between the
+/// parts of someone else's large paste made every receiver drop the paste,
+/// live and on every replay. A group's list of part slots counts toward the
+/// byte bound as well as the data.
 const REASSEMBLY_MAX_BYTES = 64 * 1024 * 1024;
-const REASSEMBLY_MAX_GROUPS = 32;
-/// A message whose parts stop arriving is abandoned after this long. Parts
-/// can be orphaned legitimately: a sender whose connection died mid-message,
-/// or a snapshot that compacted away the first parts of one already applied.
+const REASSEMBLY_MAX_GROUPS = 128;
+const REASSEMBLY_MAX_GROUPS_PER_SENDER = 4;
+const REASSEMBLY_SLOT_BYTES = 8;
+/// A message none of whose parts has arrived for this long, counted on the
+/// page's awake clock (`aliveNow`), lapses. The first time, nothing is
+/// counted: the log is asked for again from its first part, since the rest
+/// may well be there (this page was busy, or a key was late). Only a message
+/// that lapses again after the server answered that ask has its entries
+/// counted as taken (`lapse`). Through 0.5.5 a lapsed message was dropped and
+/// never counted, so its first part held the watermark for the room's life.
 const REASSEMBLY_STALE_MS = 120_000;
+/// The awake clock only counts the time between two looks at it that are at
+/// most this far apart, on whichever of performance.now() and Date.now()
+/// moved further. A page that is frozen, asleep or offline is not waiting
+/// for parts it could have received. A hidden tab that Chrome wakes about
+/// once a minute is still counted as awake.
+const ALIVE_GAP_MS = 75_000;
+/// Asks for the log again go out at most this often; the lowest index
+/// wanted meanwhile is asked for.
+const REASK_MIN_MS = 10_000;
+/// And at most this many in any REASK_WINDOW_MS of awake time, whatever the
+/// room's members send, so no burst of parts can keep a page replaying.
+const REASK_BUDGET = 6;
+const REASK_WINDOW_MS = 600_000;
+/// Lapsed messages remembered, so a later part of one asks for the log again
+/// from its first part instead of starting a message that cannot complete.
+const GIVEN_UP_REMEMBERED = 1024;
+/// A split update whose previous part went out this long ago, on whichever
+/// of the two clocks moved further (the monotonic one stops while some
+/// machines sleep), starts again from its first part. It sits below the 120 s
+/// receivers wait, less a margin for delivery, and well above the minute a
+/// hidden tab's throttled timers can take between parts, so a throttled tab
+/// still makes progress. Each such gap restarts it once.
+const SPLIT_RESTART_GAP_MS = 100_000;
 
 /// A DOC_UPDATE too large for one frame travels as parts. Each part's
 /// plaintext opens with a length no real payload can have, so a client that
@@ -253,6 +296,18 @@ export function readPart(plaintext: Uint8Array): Part | null {
   return { id, index, total, data: plaintext.slice(PART_HEADER_LEN, PART_HEADER_LEN + len) };
 }
 
+function hex(b: Uint8Array): string {
+  let out = "";
+  for (const x of b) out += x.toString(16).padStart(2, "0");
+  return out;
+}
+
+/// Lexicographic order of two equal-length number lists.
+function compareRanks(a: number[], b: number[]): number {
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] - b[i];
+  return 0;
+}
+
 /// One update this client has written, held until the room has stored it.
 interface Pending {
   wrapped: Uint8Array;
@@ -264,16 +319,46 @@ interface Pending {
   sent: number;
   /// The log refused it. Resending cannot help.
   refused: boolean;
+  /// For a split update: when its last part went out on this connection,
+  /// on both clocks.
+  partAt?: { perf: number; wall: number };
+}
+
+/// A split update this page lapsed (`lapse`).
+interface GivenUp {
+  sender: string;
+  /// Where the log is asked for again from.
+  first: number;
+  /// Entries not yet counted; empty once counted.
+  indexes: number[];
+  /// The entries counted for it, once it has been. A part at one of these is
+  /// not news: a replay brings them all again.
+  counted: Set<number> | null;
+  /// On the awake clock: when it lapsed or was last asked for.
+  at: number;
+  /// The server answered an ask for it: a replay that began at or below
+  /// `first` has delivered an entry at or past its last index.
+  served: boolean;
+  /// A counted message asks for the log once more at most, for a part at an
+  /// index it has not counted.
+  reasked: boolean;
 }
 
 interface Group {
+  /// Hex of the peer id that sent it. Groups are keyed by this and the
+  /// message id together, and the per-sender bound counts by it.
+  sender: string;
   total: number;
   parts: (Uint8Array | undefined)[];
   have: number;
+  /// Part data plus the part-slot list.
   bytes: number;
+  /// On the awake clock (`aliveNow`).
   at: number;
+  /// Lapsed before and asked for again (`lapse`).
+  struck: boolean;
   /// Log indexes of the entries that carried these parts, reported once the
-  /// whole update has been applied.
+  /// whole update has been applied, or once it is given up.
   indexes: number[];
 }
 
@@ -325,6 +410,25 @@ export class RunaSocket {
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
   private reassembly = new Map<string, Group>();
   private reassemblyBytes = 0;
+  /// A document entry under an epoch ahead of the keyring arrived and could
+  /// not be read yet.
+  private missedAhead = false;
+  /// Lapsed split updates, oldest first.
+  private givenUp = new Map<string, GivenUp>();
+  /// The lowest index the log is to be asked for again from, and when the
+  /// last asks went out, on the awake clock.
+  private askFrom: number | null = null;
+  private askedAt = -Infinity;
+  private askTimes: number[] = [];
+  /// The highest log index relayed to this page so far, and the last sync
+  /// request still waiting for a sign that the server answered it: an entry
+  /// at or above `from` that the log already held when it was asked.
+  private maxSeenIndex = -1;
+  private syncProbe: { from: number; upTo: number; lowest: number } | null = null;
+  /// The awake clock (`aliveNow`).
+  private alive = { ms: 0, perf: 0, wall: 0, on: false };
+  /// The log the half-received updates above came from (amendment I).
+  private reassemblyLog: string | null = null;
   private completedParts: string[] = [];
   private completedPartsSet = new Set<string>();
   private indexed = false;
@@ -370,6 +474,15 @@ export class RunaSocket {
 
   get isAwaitingKeys(): boolean {
     return this.awaitingKeys;
+  }
+
+  /// Whether a document entry arrived under a key this tab did not hold yet
+  /// since the last time this was asked, or since the last join (whose sync
+  /// request covers it). Asking clears it.
+  takeMissedAhead(): boolean {
+    const missed = this.missedAhead;
+    this.missedAhead = false;
+    return missed;
   }
 
   /// Start encrypting under `epoch`, which the keyring now holds as current.
@@ -516,8 +629,10 @@ export class RunaSocket {
   /// Everything a connection held that dies with it. Queued updates survive:
   /// they are resent on the next connection.
   private connectionLost(): void {
+    this.aliveNow();
     this.joined = false;
     this.replay = null;
+    this.syncProbe = null;
     this.generation += 1;
     this.inflight = [];
     this.stopLiveness();
@@ -555,9 +670,7 @@ export class RunaSocket {
     }
     this.outbox = [];
     this.inflight = [];
-    for (const g of this.reassembly.values()) for (const p of g.parts) p?.fill(0);
-    this.reassembly.clear();
-    this.reassemblyBytes = 0;
+    this.clearReassembly();
     this.stopLiveness();
   }
 
@@ -679,6 +792,7 @@ export class RunaSocket {
   }
 
   private async handleMessage(bytes: Uint8Array): Promise<void> {
+    this.aliveNow();
     const parsed = parseFrame(bytes);
     if (!parsed) return;
     const { header } = parsed;
@@ -726,7 +840,9 @@ export class RunaSocket {
       } catch {
         return;
       }
+      this.aliveNow();
       this.joined = true;
+      this.aliveNow();
       this.restartTicket = null;
       this.replay = null;
       this.joinLogLen = typeof ack.log_len === "number" && Number.isSafeInteger(ack.log_len) && ack.log_len >= 0 ? ack.log_len : 0;
@@ -758,7 +874,34 @@ export class RunaSocket {
       this.heartbeat = ack.heartbeat === true;
       this.limits = limitsFrom(ack.limits);
       this.bucket = { frames: this.limits.framesPerSec, bytes: this.limits.bytesPerSec, at: performance.now() };
-      for (const item of this.outbox) item.sent = item.acked;
+      // A split update goes out whole again, every part, acknowledged or not.
+      // Receivers may have given up what they had of it (REASSEMBLY_STALE_MS)
+      // and counted those entries, and a snapshot may have covered them, so
+      // completing it must not depend on parts sent before. Through 0.5.5
+      // only the unacknowledged parts went out, which could never complete
+      // once receivers had dropped the rest. Receivers that still hold the
+      // earlier parts ignore the copies.
+      for (const item of this.outbox) {
+        if (item.parts) {
+          item.sent = 0;
+          item.acked = 0;
+          item.partAt = undefined;
+        } else {
+          item.sent = item.acked;
+        }
+      }
+      // Half-received updates from a log that has been replaced (a room
+      // brought back after a restart) carry that log's indexes, which must
+      // never be counted against the new one.
+      if (ack.log_id !== undefined) {
+        if (this.reassemblyLog !== null && ack.log_id !== this.reassemblyLog) this.clearReassembly();
+        this.reassemblyLog = ack.log_id;
+      }
+      // The sync request every join sends covers whatever was missed before,
+      // and resumes from the watermark, which is below every message not
+      // yet counted.
+      this.missedAhead = false;
+      this.askFrom = null;
       this.compactOutbox();
       if (this.acksEnabled || this.heartbeat) this.startLiveness();
       this.events.onJoinAck(ack);
@@ -835,15 +978,23 @@ export class RunaSocket {
     }
     if (header.frameType === FT.TTL_EXTEND) {
       try {
-        const j = JSON.parse(textDecoder.decode(parsed.body)) as {
-          add_secs: number;
-          effective_secs: number;
-          remaining_secs?: number;
-          added_by: string;
-        };
+        const j = JSON.parse(textDecoder.decode(parsed.body)) as Record<string, unknown>;
+        const secs = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
         // The server clamps extensions at a ceiling, so re-anchor on the
-        // value it computed rather than adding our own request locally.
-        this.events.onTtlExtended(j.remaining_secs ?? j.effective_secs, j.effective_secs, j.added_by);
+        // value it computed rather than adding our own request locally. A
+        // server that predates `remaining_secs` sent only the total, which
+        // for an idle room is the window and for an absolute one errs late.
+        const remaining = secs(j.remaining_secs) ?? secs(j.effective_secs);
+        if (remaining === null) return;
+        // `add_secs` is the amount asked for. Through 0.5.5 the total
+        // lifetime was passed here, so a half-hour extension of a day-long
+        // room read "EXTENDED +1470m".
+        this.events.onTtlExtended(
+          remaining,
+          secs(j.add_secs) ?? 0,
+          typeof j.added_by === "string" ? j.added_by : "",
+          typeof j.kind === "string" ? j.kind : undefined,
+        );
       } catch {
         return;
       }
@@ -910,8 +1061,21 @@ export class RunaSocket {
     }
     // An epoch this member holds no key for is read from the log later, once
     // a member hands the key over; it is not counted as taken meanwhile.
+    // "Later" has to be asked for: a live entry under a key that is still on
+    // its way is marked here, and the session asks for the log again once the
+    // key is in (`takeMissedAhead`). Through 0.5.5 nothing asked, so an edit
+    // that overtook the step it was written under stayed missing until a
+    // reconnect or a divergence repair, and held the watermark meanwhile.
     const key = this.opts.keyring.keyFor(header.epoch);
-    if (!key) return;
+    if (!key) {
+      if (
+        (header.frameType === FT.DOC_UPDATE || header.frameType === FT.SNAPSHOT) &&
+        header.epoch > this.opts.keyring.current.epoch
+      ) {
+        this.missedAhead = true;
+      }
+      return;
+    }
 
     switch (header.frameType) {
       case FT.DOC_UPDATE: {
@@ -925,12 +1089,13 @@ export class RunaSocket {
           if (i > BigInt(Number.MAX_SAFE_INTEGER)) return;
           index = Number(i);
           body = body.slice(8);
+          this.noteRelayedIndex(index);
         }
         if (this.oldRootUpdate(header.epoch, index)) return;
         let taken: number[];
         try {
           const pt = await decryptEnvelope(key, bytes.slice(0, HEADER_LEN), senderId, body);
-          const accepted = this.acceptPlaintext(pt, index);
+          const accepted = this.acceptPlaintext(pt, index, senderId);
           if (accepted.whole) this.events.onDocUpdate(senderId, accepted.whole);
           taken = accepted.taken;
         } catch {
@@ -954,6 +1119,7 @@ export class RunaSocket {
             snapshotCoversOf(env.body),
           );
           this.events.onSnapshot(senderId, covers, pt, header.epoch);
+          this.snapshotCovered(covers);
         } catch {
           return;
         }
@@ -1043,36 +1209,86 @@ export class RunaSocket {
   /// sends them. Returns a whole update to apply, or null while a split one is
   /// still arriving, and the log indexes that are taken in once it is applied.
   ///
-  /// An incomplete split update holds back its indexes, and so every snapshot
-  /// from its first part on, for as long as it stays incomplete. That is the
-  /// price of never claiming to cover half of something.
-  private acceptPlaintext(pt: Uint8Array, index: number | null): { whole: Uint8Array | null; taken: number[] } {
+  /// An incomplete split update holds back its indexes, and so the watermark
+  /// at its first part, until it completes, or until it has lapsed twice and
+  /// its entries are counted (`lapse`).
+  private acceptPlaintext(
+    pt: Uint8Array,
+    index: number | null,
+    sender: Uint8Array,
+  ): { whole: Uint8Array | null; taken: number[] } {
     const own = index === null ? [] : [index];
     if (!isPart(pt)) return { whole: pt, taken: own };
     const part = readPart(pt);
     if (!part) return { whole: null, taken: own };
-    if (this.completedPartsSet.has(part.id)) return { whole: null, taken: own };
+    // A message is its sender's: parts are put together per (sender, id).
+    // Through 0.5.5 the id alone named it, so a member who had read part 0 of
+    // someone's update could send a part of their own under its id, or a
+    // whole fake message first, and every receiver assembled garbage or
+    // ignored the real parts. A sender that reconnects has a new peer id and
+    // sends every part again from the new one, so nothing honest spans two.
+    const from = hex(sender);
+    const key = `${from}:${part.id}`;
+    if (this.completedPartsSet.has(key)) return { whole: null, taken: own };
+    // An entry already counted for a message this page gave up is not news:
+    // every replay brings it again. Through ac8dce8 it started the message
+    // again and asked for the log, so a member could keep every page
+    // replaying with a burst of parts.
+    const gaveUp = this.givenUp.get(key);
+    if (gaveUp?.counted && index !== null && gaveUp.counted.has(index)) return { whole: null, taken: own };
     this.pruneReassembly();
-    let group = this.reassembly.get(part.id);
+    let group = this.reassembly.get(key);
     if (group && group.total !== part.total) return { whole: null, taken: own };
     if (!group) {
-      group = { total: part.total, parts: new Array(part.total), have: 0, bytes: 0, at: performance.now(), indexes: [] };
-      this.reassembly.set(part.id, group);
+      group = {
+        sender: from,
+        total: part.total,
+        parts: new Array(part.total),
+        have: 0,
+        bytes: part.total * REASSEMBLY_SLOT_BYTES,
+        at: this.aliveNow(),
+        struck: false,
+        indexes: [],
+      };
+      this.reassemblyBytes += group.bytes;
+      // A part of a message this page gave up starts it again, already
+      // struck once. One not yet counted takes over its entries (the ask
+      // that lapse sent is what brings the rest). One counted asks once more
+      // at most, from the lowest index it has not counted: a sender that
+      // stalled sends every part again anyway (SPLIT_RESTART_GAP_MS).
+      if (gaveUp) {
+        group.struck = true;
+        if (gaveUp.counted) {
+          if (!gaveUp.reasked && index !== null) {
+            gaveUp.reasked = true;
+            this.askFor(index);
+          }
+        } else {
+          this.givenUp.delete(key);
+          group.indexes.push(...gaveUp.indexes);
+        }
+      }
+      this.reassembly.set(key, group);
     }
-    group.indexes.push(...own);
+    // A part read again (a replay, or a restarted round) arrives at an index
+    // already held or at a new one; each entry is listed once.
+    for (const i of own) if (!group.indexes.includes(i)) group.indexes.push(i);
+    // Any part keeps it alive, one already held too: a sender starting again
+    // from its first part (SPLIT_RESTART_GAP_MS) resends parts this one has,
+    // and the group must not lapse while they arrive.
+    group.at = this.aliveNow();
     if (group.parts[part.index]) return { whole: null, taken: [] };
     group.parts[part.index] = part.data;
     group.have += 1;
     group.bytes += part.data.length;
-    group.at = performance.now();
     this.reassemblyBytes += part.data.length;
     if (group.have < group.total) {
-      this.enforceReassemblyBounds(part.id);
+      this.enforceReassemblyBounds(key);
       return { whole: null, taken: [] };
     }
-    this.dropGroup(part.id, group);
-    this.completedParts.push(part.id);
-    this.completedPartsSet.add(part.id);
+    this.dropGroup(key, group);
+    this.completedParts.push(key);
+    this.completedPartsSet.add(key);
     while (this.completedParts.length > COMPLETED_PARTS_REMEMBERED) {
       this.completedPartsSet.delete(this.completedParts.shift() as string);
     }
@@ -1084,25 +1300,272 @@ export class RunaSocket {
     this.reassemblyBytes -= group.bytes;
   }
 
-  private pruneReassembly(): void {
-    const now = performance.now();
-    for (const [id, g] of this.reassembly) {
-      if (now - g.at > REASSEMBLY_STALE_MS) this.dropGroup(id, g);
+  /// The awake clock: milliseconds this page has spent joined and looking,
+  /// for timing out half-received messages. Each look adds the time since
+  /// the one before, on whichever of performance.now() and Date.now() moved
+  /// further, but only when this page was joined at the earlier look and the
+  /// two looks are at most ALIVE_GAP_MS apart. A page frozen, asleep or
+  /// offline across a gap has not been waiting for parts it could receive,
+  /// and through the first H2 fix it counted that time and gave messages up
+  /// that were complete in the log.
+  private aliveNow(): number {
+    const perf = performance.now();
+    const wall = Date.now();
+    const a = this.alive;
+    if (a.on) {
+      const d = Math.max(perf - a.perf, wall - a.wall);
+      if (d > 0 && d <= ALIVE_GAP_MS) a.ms += d;
+    }
+    a.perf = perf;
+    a.wall = wall;
+    a.on = this.joined;
+    return a.ms;
+  }
+
+  /// Ask for the log again from `index`, at most every REASK_MIN_MS, from
+  /// the lowest index wanted meanwhile. Offline, the next join's sync request
+  /// covers it: it resumes from the watermark, which is below every message
+  /// not yet counted.
+  private askFor(index: number): void {
+    if (!this.indexed) return;
+    this.askFrom = this.askFrom === null ? index : Math.min(this.askFrom, index);
+    this.flushAsk();
+  }
+
+  private flushAsk(): void {
+    if (this.askFrom === null || !this.joined) return;
+    const now = this.aliveNow();
+    if (now - this.askedAt < REASK_MIN_MS) return;
+    this.askTimes = this.askTimes.filter((t) => now - t < REASK_WINDOW_MS);
+    if (this.askTimes.length >= REASK_BUDGET) return;
+    this.askTimes.push(now);
+    this.askedAt = now;
+    const from = this.askFrom;
+    this.askFrom = null;
+    this.sendSyncRequest(from);
+  }
+
+  /// Whether a lapsed message may be counted now. Not while this page is
+  /// waiting for a key, or has dropped an entry under a key it does not hold
+  /// yet: the rest of the message may be in what it could not read.
+  private mayCount(): boolean {
+    return !this.awaitingKeys && !this.missedAhead;
+  }
+
+  /// A split update stopped arriving, or a bound pushed it out. The first
+  /// time, its entries stay uncounted and the log is asked for again from
+  /// its first part; the replay brings whatever of it the log holds, which
+  /// starts it again, struck. Its entries are counted as taken only when a
+  /// struck one lapses again, or when the server answered an ask from at or
+  /// below its first part and none of it came back. Asks the server never
+  /// answered (it drops a sync request while a replay is running) count for
+  /// nothing.
+  ///
+  /// Counting then cannot lose text the page could have had: the log has
+  /// been read again from its first part, and what it held of the message
+  /// was not enough. The rest can only come from the sender, which keeps the
+  /// update until every part is stored, and sends every part again on a new
+  /// connection and after its parts stall (SPLIT_RESTART_GAP_MS).
+  private lapse(key: string, group: Group): void {
+    this.dropGroup(key, group);
+    for (const p of group.parts) p?.fill(0);
+    if (!this.indexed || group.indexes.length === 0) return;
+    const first = Math.min(...group.indexes);
+    const known = this.givenUp.get(key);
+    if (group.struck && this.mayCount()) {
+      this.events.onEntriesTaken?.(group.indexes);
+      const counted = known?.counted ?? new Set<number>();
+      for (const i of group.indexes) counted.add(i);
+      this.remember(key, {
+        sender: group.sender,
+        first: Math.min(first, known?.first ?? first),
+        indexes: [],
+        counted,
+        at: this.aliveNow(),
+        served: false,
+        reasked: known?.reasked ?? false,
+      });
+      return;
+    }
+    if (known?.counted) {
+      // A message already counted, started again by a part at a new index
+      // and gone quiet: it is not asked for again.
+      known.indexes.push(...group.indexes);
+      known.at = this.aliveNow();
+      return;
+    }
+    this.remember(key, { sender: group.sender, first, indexes: group.indexes, counted: null, at: this.aliveNow(), served: false, reasked: false });
+    this.askFor(first);
+  }
+
+  private remember(key: string, g: GivenUp): void {
+    this.givenUp.delete(key);
+    this.givenUp.set(key, g);
+    while (this.givenUp.size > GIVEN_UP_REMEMBERED) {
+      // Counted ones go first, oldest first. Then the oldest of the sender
+      // with the most, counted now: only a flood of lapsed messages gets
+      // here, and the flood's own sender holds the most.
+      let victim: [string, GivenUp] | null = null;
+      for (const e of this.givenUp) {
+        if (e[1].counted) {
+          victim = e;
+          break;
+        }
+      }
+      // A counted one may still hold entries waiting to be counted: they are
+      // counted now rather than forgotten.
+      if (victim && victim[1].indexes.length) this.events.onEntriesTaken?.(victim[1].indexes);
+      if (!victim) {
+        const load = new Map<string, number>();
+        for (const r of this.givenUp.values()) load.set(r.sender, (load.get(r.sender) ?? 0) + 1);
+        for (const e of this.givenUp) if (!victim || load.get(e[1].sender)! > load.get(victim[1].sender)!) victim = e;
+        if (victim && victim[1].indexes.length) this.events.onEntriesTaken?.(victim[1].indexes);
+      }
+      this.givenUp.delete(victim![0]);
     }
   }
 
-  private enforceReassemblyBounds(current: string): void {
-    while (this.reassembly.size > REASSEMBLY_MAX_GROUPS || this.reassemblyBytes > REASSEMBLY_MAX_BYTES) {
-      let oldest: [string, Group] | null = null;
-      for (const e of this.reassembly) {
-        if (e[0] !== current && (!oldest || e[1].at < oldest[1].at)) oldest = e;
+  /// Called with the index of every relayed DOC_UPDATE before it is opened.
+  /// An entry in [from, upTo] of the last sync request is the server's
+  /// replay (the log already held it when it was asked, so it is not live),
+  /// and it has read the log again as far as that entry: every message given
+  /// up whose entries all lie between `from` and it has been answered, as
+  /// long as some entry at or below the message's first has come back since
+  /// the ask. That last part tells this request's replay from one already
+  /// running from a higher index, which the server kept while it dropped
+  /// this request; through c535e6a the running replay answered for it. Only
+  /// replayed DOC_UPDATEs are evidence. A replayed snapshot looks exactly like
+  /// the elected member's snapshot relayed live (the server marks neither),
+  /// so a snapshot answers nothing; one that covers a message's entries moves
+  /// the watermark past them anyway. Through 8696cda any snapshot, and the
+  /// first entry of a replay, answered every message at once.
+  private noteRelayedIndex(index: number): void {
+    const p = this.syncProbe;
+    if (p && index >= p.from && index <= p.upTo) {
+      p.lowest = Math.min(p.lowest, index);
+      for (const r of this.givenUp.values()) {
+        if (r.counted || r.served || r.first < p.from || p.lowest > r.first) continue;
+        if (Math.max(...r.indexes) <= index) r.served = true;
       }
-      if (!oldest) {
-        const g = this.reassembly.get(current);
-        if (g) this.dropGroup(current, g);
+      if (index >= p.upTo) this.syncProbe = null;
+    }
+    if (index > this.maxSeenIndex) this.maxSeenIndex = index;
+  }
+
+  /// A snapshot covering everything below `covers` came in. A message given
+  /// up whose entries all lie below it is forgotten and its entries counted:
+  /// the log no longer holds them, so asking again would only bring the
+  /// snapshot back each time (through c535e6a, at the budget's ceiling in a
+  /// quiet room), and the snapshot already moved the watermark past them.
+  private snapshotCovered(covers: bigint): void {
+    if (covers > BigInt(Number.MAX_SAFE_INTEGER)) return;
+    const c = Number(covers);
+    for (const [key, r] of this.givenUp) {
+      let highest = r.first;
+      for (const i of r.indexes) highest = Math.max(highest, i);
+      for (const i of r.counted ?? []) highest = Math.max(highest, i);
+      if (highest >= c) continue;
+      if (r.indexes.length) this.events.onEntriesTaken?.(r.indexes);
+      this.givenUp.delete(key);
+    }
+  }
+
+  /// Forget every half-received update without counting anything: for a log
+  /// that has been replaced, whose indexes mean nothing in the new one.
+  private clearReassembly(): void {
+    for (const g of this.reassembly.values()) for (const p of g.parts) p?.fill(0);
+    this.reassembly.clear();
+    this.reassemblyBytes = 0;
+    this.givenUp.clear();
+    this.askFrom = null;
+    this.maxSeenIndex = -1;
+    this.syncProbe = null;
+  }
+
+  private pruneReassembly(): void {
+    const now = this.aliveNow();
+    for (const [id, g] of this.reassembly) {
+      if (now - g.at > REASSEMBLY_STALE_MS) this.lapse(id, g);
+    }
+    for (const [id, r] of this.givenUp) {
+      if (now - r.at <= REASSEMBLY_STALE_MS) continue;
+      if (r.counted) {
+        // Entries of a counted message whose later group lapsed while this
+        // page could not count (`lapse`): counted once it can. Through
+        // 8696cda they were never counted, and held the watermark for good.
+        if (r.indexes.length && this.mayCount()) {
+          this.events.onEntriesTaken?.(r.indexes);
+          for (const i of r.indexes) r.counted.add(i);
+          r.indexes = [];
+        }
+        continue;
+      }
+      if (!r.served || !this.mayCount()) {
+        // Not answered yet: ask again (within the budget).
+        r.at = now;
+        this.askFor(r.first);
+      } else {
+        // Answered, and none of it came back: the log no longer holds it.
+        this.events.onEntriesTaken?.(r.indexes);
+        this.givenUp.set(id, { ...r, indexes: [], counted: new Set(r.indexes) });
+      }
+    }
+    this.flushAsk();
+  }
+
+  /// Keep reassembly inside its bounds after `current` grew. A sender over
+  /// its own bound loses its own least recently fed group. Over the bounds
+  /// for everyone, the sender holding the most (groups, or bytes when bytes
+  /// are the pressure) loses one first, and among equals the smallest and
+  /// then the least recently fed group goes, so a large update from someone
+  /// else outlasts a crowd of small orphans. A group pushed out lapses
+  /// (`lapse`): it is read again before it can be counted, unless it was
+  /// started again from a replay already.
+  private enforceReassemblyBounds(current: string): void {
+    const cur = this.reassembly.get(current);
+    if (!cur) return;
+    for (;;) {
+      let oldest: [string, Group] | null = null;
+      let count = 0;
+      for (const e of this.reassembly) {
+        // A group started again from a replay is not pushed out by its
+        // sender's bound: that would ask for the log once more each time.
+        // It lapses on time, and the overall bounds still hold it.
+        if (e[1].sender !== cur.sender || e[0] === current || e[1].struck) continue;
+        count += 1;
+        if (!oldest || e[1].at < oldest[1].at) oldest = e;
+      }
+      if (!oldest || count < REASSEMBLY_MAX_GROUPS_PER_SENDER) break;
+      this.lapse(oldest[0], oldest[1]);
+    }
+    while (this.reassembly.size > REASSEMBLY_MAX_GROUPS || this.reassemblyBytes > REASSEMBLY_MAX_BYTES) {
+      const byBytes = this.reassemblyBytes > REASSEMBLY_MAX_BYTES;
+      const load = new Map<string, { groups: number; bytes: number }>();
+      for (const g of this.reassembly.values()) {
+        const l = load.get(g.sender) ?? { groups: 0, bytes: 0 };
+        l.groups += 1;
+        l.bytes += g.bytes;
+        load.set(g.sender, l);
+      }
+      const rank = (g: Group): number[] => {
+        const l = load.get(g.sender)!;
+        return byBytes ? [l.bytes, -g.at] : [l.groups, -g.bytes, -g.at];
+      };
+      let victim: [string, Group] | null = null;
+      let victimRank: number[] = [];
+      for (const e of this.reassembly) {
+        if (e[0] === current) continue;
+        const r = rank(e[1]);
+        if (!victim || compareRanks(r, victimRank) > 0) {
+          victim = e;
+          victimRank = r;
+        }
+      }
+      if (!victim) {
+        this.lapse(current, cur);
         return;
       }
-      this.dropGroup(oldest[0], oldest[1]);
+      this.lapse(victim[0], victim[1]);
     }
   }
 
@@ -1136,14 +1599,22 @@ export class RunaSocket {
   }
 
   /// Whether a snapshot taken now would cover what it claims to: joined, with
-  /// nothing of ours still unstored and nothing of anyone's half-received.
+  /// nothing of ours still unstored and, without indexes, nothing of anyone's
+  /// half-received.
+  ///
+  /// Against a server sending indexes, a half-received update does not stop
+  /// a snapshot: its parts are not counted, so the watermark, which is what a
+  /// snapshot covers, stays below its first part anyway. Waiting for it as
+  /// well let a member who kept one orphaned part open at all times stop
+  /// every snapshot. Without indexes the cover is an estimate, and waiting is
+  /// what keeps it honest.
   readyForSnapshot(): boolean {
     this.pruneReassembly();
     return (
       this.canSendDocuments() &&
       this.outbox.length === 0 &&
       this.inflight.length === 0 &&
-      this.reassembly.size === 0
+      (this.indexed || this.reassembly.size === 0)
     );
   }
 
@@ -1155,6 +1626,26 @@ export class RunaSocket {
     const room = this.limits.maxFrameBytes - DOC_FRAME_OVERHEAD - PART_HEADER_LEN - 255;
     item.parts = splitIntoParts(item.wrapped, Math.max(1024, Math.min(room, Math.floor(this.limits.bytesPerSec / 2))), id);
     return item.parts;
+  }
+
+  /// Called as each frame goes out. A split update whose previous part went
+  /// out more than SPLIT_RESTART_GAP_MS ago, on whichever clock moved further
+  /// (the tab was frozen, or the machine slept with the connection up, which
+  /// stops performance.now() on some machines), starts again from its first
+  /// part: receivers may have given up on it before this part arrived. Acks
+  /// still due for parts already in flight are counted off first, so the
+  /// update leaves the outbox only once every part of the new round is
+  /// stored. The restarted round's first part resets the gap, so one long
+  /// gap restarts it once.
+  private restartIfStalled(item: Pending): void {
+    if (!item.parts) return;
+    const now = { perf: performance.now(), wall: Date.now() };
+    const last = item.partAt;
+    item.partAt = now;
+    if (last === undefined || !this.outbox.includes(item)) return;
+    if (Math.max(now.perf - last.perf, now.wall - last.wall) <= SPLIT_RESTART_GAP_MS) return;
+    item.sent = 0;
+    item.acked = -this.inflight.filter((e) => e.item === item).length;
   }
 
   private removeFromOutbox(item: Pending): void {
@@ -1296,6 +1787,7 @@ export class RunaSocket {
           this.events.onUpdatesStored?.(1);
           if (item.acked >= this.framesFor(item).length) this.removeFromOutbox(item);
         }
+        this.restartIfStalled(item);
       }
     } finally {
       this.pumping = false;
@@ -1351,6 +1843,7 @@ export class RunaSocket {
         this.stopLiveness();
         return;
       }
+      this.aliveNow();
       const now = performance.now();
       const oldest = this.inflight[0];
       if (oldest && now - oldest.sentAt > timeout) {
@@ -1422,7 +1915,14 @@ export class RunaSocket {
   sendSyncRequest(fromIndex: number): void {
     // Without indexes nothing tells a sync response from a live update; such a
     // server predates re-roots.
-    if (this.indexed) this.replay = { next: Math.max(0, fromIndex), end: this.joinLogLen };
+    // The log holds at least what this connection has seen relayed, which
+    // mid-session is past its length at join: through ac8dce8 a re-ask's
+    // replay treated an old-root entry written after the join as live and
+    // dropped it once the overlap had passed.
+    if (this.indexed) {
+      this.replay = { next: Math.max(0, fromIndex), end: Math.max(this.joinLogLen, this.maxSeenIndex + 1) };
+      this.syncProbe = { from: fromIndex, upTo: this.maxSeenIndex, lowest: Infinity };
+    }
     this.rawSend(
       buildJsonFrame(FT.DOC_SYNC_REQ, this.opts.roomId, this.epoch, { from_index: fromIndex }),
     );

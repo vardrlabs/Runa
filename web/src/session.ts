@@ -97,6 +97,36 @@ export function absoluteTtlShortened(
   return claimedTotal < cfg.secs - 1;
 }
 
+/// How far below what this tab already knows a server's word on an absolute
+/// expiry may fall before it is taken as a shortening. It absorbs network
+/// delay and whole-second rounding, both well under this. It is not a budget
+/// a server can spend again and again: a value inside it never moves the
+/// deadline earlier, it only goes unremarked.
+export const TTL_SLACK_MS = 30_000;
+
+/// Where an absolute expiry stood when this tab last set it: `remainingMs`
+/// left at `perfAt` on performance.now() and `wallAt` on Date.now().
+export interface ExpiryAnchor {
+  perfAt: number;
+  wallAt: number;
+  remainingMs: number;
+}
+
+/// What an absolute expiry certainly still has left now. The time since the
+/// anchor is the larger of the two clocks' readings: performance.now() stops
+/// while some machines sleep, and Date.now() can be set back, but neither
+/// runs fast, so the larger one never says less time has passed than did.
+export function remainingAtLeastMs(a: ExpiryAnchor, perfNow: number, wallNow: number): number {
+  const since = Math.max(0, perfNow - a.perfAt, wallNow - a.wallAt);
+  return a.remainingMs - since;
+}
+
+/// Whether a server's figure for an expiry can be used at all: a finite
+/// number of seconds, not negative.
+function validSecs(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0;
+}
+
 /// Replace a roster with the server's authoritative one.
 ///
 /// This existed inline as a loop that only ever called `set`, so a JOIN_ACK
@@ -246,7 +276,7 @@ export type LadderPhase =
 
 type ExpiryModel =
   | { kind: "none" }
-  | { kind: "absolute"; deadlinePerfMs: number }
+  | { kind: "absolute"; deadlinePerfMs: number; anchor: ExpiryAnchor }
   | { kind: "idle"; windowMs: number; lastActivityPerfMs: number };
 
 export interface SessionEvents {
@@ -378,6 +408,8 @@ export class Session {
   /// The room's sealed config as this tab last opened it, for a commit to
   /// seal again under the new key.
   private sealed: SealedConfig | null = null;
+  /// `sealed` came from a config blob that opened, at this join or before.
+  private sealedFromBlob = false;
   /// When the last re-root was applied, until the keys before it are dropped.
   private rerootAt: number | null = null;
   /// Whether a snapshot under the latest root has been made or received.
@@ -559,8 +591,8 @@ export class Session {
         onPeerJoin: (entry) => peerJoined(entry, true),
         onPeerLeave: (peerId, reason) => peerLeft(peerId, reason),
         onPurge: (reason) => events.onPurge(reason),
-        onTtlExtended: (remaining, effective, addedBy) =>
-          sessionRef?.handleTtlExtended(remaining, effective, addedBy),
+        onTtlExtended: (remaining, added, addedBy, kind) =>
+          sessionRef?.handleTtlExtended(remaining, added, addedBy, kind),
         onError: (code) => {
           // Removed from the room (amendment K): its old key opens nothing,
           // so trying again would only ever be refused.
@@ -798,46 +830,82 @@ export class Session {
     this.events.onPeersChanged(this.internals.roster.size);
 
     // The AEAD-protected room config is authoritative over the cleartext
-    // TTL the server reports (spec §5.9.3). A server that omits or garbles
-    // the blob falls back to its clear value; a server that contradicts it
-    // gets the mismatch banner AND loses the dispute.
+    // TTL the server reports (spec §5.9.3). A server that contradicts it
+    // gets the mismatch banner AND loses the dispute. On a first join, a
+    // server that omits the blob is taken at its clear value, and one whose
+    // blob will not open gets the banner and no local deadline; on a
+    // reconnect, the config this page already holds stands in for either.
     let effectiveTtl = ack.ttl;
     // How this room wants its key kept comes only from the sealed config. A
     // config that is missing or will not open is treated as the strictest
     // level, so a server cannot strip it to have a highest-security room's
     // key written into the tab's saved state.
-    const cfg = ack.config_blob ? await this.decryptConfigBlob(ack.config_blob) : null;
+    const opened = ack.config_blob ? await this.decryptConfigBlob(ack.config_blob) : null;
+    // On a reconnect the sealed config this page already holds stands in for
+    // one the server leaves out or that does not open, and the server's word
+    // is checked against it. Through 0.5.5 such a join took the server's
+    // clear values instead, so a reconnect without the blob could change the
+    // kind of expiry and end the room a second later with no warning.
+    const kept = this.sealed;
+    const cfg = opened?.ttl ? opened : kept;
     const level = securityLevelOf(cfg);
-    if (ack.config_blob) {
-      const cfgTtl = cfg?.ttl;
-      if (cfgTtl) {
-        const kindMismatch =
-          cfgTtl.kind === "none" ? ack.ttl.kind !== "none" : cfgTtl.kind !== ack.ttl.kind;
-        const shortenedAbsolute = absoluteTtlShortened(cfgTtl, ack.ttl, ack.elapsed_secs);
-        if (kindMismatch || shortenedAbsolute) {
-          this.events.onTtlMismatch();
-          effectiveTtl =
-            cfgTtl.kind === "none"
-              ? { kind: "none", secs: 0 }
-              : { kind: cfgTtl.kind as typeof ack.ttl.kind, secs: cfgTtl.secs };
-        }
-      } else {
-        this.events.onTtlMismatch();
+    // Said at most once per join, however many checks below disagree.
+    let mismatchSaid = false;
+    const sayMismatch = () => {
+      if (!mismatchSaid) this.events.onTtlMismatch();
+      mismatchSaid = true;
+    };
+    // A blob that will not open, or one left out once this page has seen the
+    // room's, is a contradiction in itself.
+    if ((ack.config_blob && !opened?.ttl) || (!ack.config_blob && this.sealedFromBlob)) sayMismatch();
+    const cfgTtl = cfg?.ttl;
+    if (cfgTtl) {
+      const kindMismatch =
+        cfgTtl.kind === "none" ? ack.ttl.kind !== "none" : cfgTtl.kind !== ack.ttl.kind;
+      const shortenedAbsolute = absoluteTtlShortened(cfgTtl, ack.ttl, ack.elapsed_secs);
+      // Without the room's age the sum cannot be checked, and a claim that
+      // cannot be checked is not taken: through 0.5.5 leaving the age out
+      // let one number end the room at any moment, with no warning.
+      const uncheckedAbsolute =
+        cfgTtl.kind === "absolute" &&
+        ack.ttl.kind === "absolute" &&
+        (!validSecs(ack.elapsed_secs) || !validSecs(ack.ttl.secs));
+      // An idle room's window is the sealed one plus any extensions, so a
+      // shorter one is a contradiction. Through 0.5.5 it was never compared.
+      const shrunkIdle =
+        cfgTtl.kind !== "none" &&
+        cfgTtl.kind !== "absolute" &&
+        cfgTtl.kind === ack.ttl.kind &&
+        !(validSecs(ack.ttl.secs) && ack.ttl.secs >= cfgTtl.secs);
+      if (kindMismatch || shortenedAbsolute || uncheckedAbsolute || shrunkIdle) {
+        sayMismatch();
+        effectiveTtl =
+          cfgTtl.kind === "none"
+            ? { kind: "none", secs: 0 }
+            : { kind: cfgTtl.kind as typeof ack.ttl.kind, secs: cfgTtl.secs };
       }
+    } else if (ack.config_blob) {
+      // A first join whose blob does not open has nothing to hold the server
+      // to. The page keeps the kind the server names but sets no local
+      // deadline of its own: an unverifiable figure ends nothing early.
+      effectiveTtl = { kind: ack.ttl.kind, secs: Infinity };
     }
+    // A first join without a blob takes the server's clear values as they
+    // are; THREAT_MODEL.md says so. The room's own expiry is all the server
+    // offers then, and the page has nothing else to compare it with.
     this.events.onSecurityLevel?.(level);
     this.securityLevel = level;
     // What a commit seals again under the new key. A commit cannot change
     // the room's expiry or level, so a re-root that lands during the await
     // above changes nothing read here.
-    // Both fallbacks run when the config is missing or will not open (`cfg`
-    // is null): the clear values are all there is then. The coordinator's
-    // check of a commit's config compares only the expiry and the level.
-    this.sealed = {
-      ttl: cfg?.ttl ?? { kind: ack.ttl.kind, secs: ack.ttl.secs },
-      ceilingOptout: cfg?.ceilingOptout ?? ack.ceiling_optout,
-      level,
-    };
+    // Once a page holds a sealed config it keeps it until a blob that opens
+    // replaces it; the server's clear values are used only on a first join
+    // without a usable blob. The coordinator's check of a commit's config
+    // compares only the expiry and the level.
+    this.sealed = cfg
+      ? { ttl: cfg.ttl, ceilingOptout: cfg.ceilingOptout, level }
+      : { ttl: { kind: ack.ttl.kind, secs: ack.ttl.secs }, ceilingOptout: ack.ceiling_optout, level };
+    if (opened?.ttl) this.sealedFromBlob = true;
     // Members who left while this tab was away count as departures, the same
     // as a PEER_LEAVE it saw (amendment J), and an open vote they were part
     // of fails as voter-left now rather than at its deadline (amendment K).
@@ -853,23 +921,50 @@ export class Session {
     // heartbeat. One still waiting for keys says it when they arrive.
     if (!this.socket.isAwaitingKeys) void this.announcePresence();
 
-    switch (effectiveTtl.kind) {
+    // A tab that was here before already knows where the expiry stood, and
+    // a join does not take time off it: on a reconnect a server could
+    // otherwise inflate the room's age and cut what is left by as much, with
+    // the sum still matching the sealed duration.
+    const before = this.expiry;
+    // Nor does a join change the kind of expiry a page already keeps.
+    const kindNow = effectiveTtl.kind === "none" ? "none" : effectiveTtl.kind === "absolute" ? "absolute" : "idle";
+    if (before.kind !== "none" && kindNow !== before.kind) {
+      sayMismatch();
+      this.armExpiryClock(before);
+    } else switch (effectiveTtl.kind) {
       case "none":
         this.armExpiryClock({ kind: "none" });
         break;
-      case "absolute":
+      case "absolute": {
+        const perfNow = performance.now();
+        const wallNow = Date.now();
+        // A figure that is not a number of seconds ends nothing early.
+        let remainingMs = validSecs(effectiveTtl.secs) ? effectiveTtl.secs * 1000 : Infinity;
+        if (before.kind === "absolute") {
+          const floor = remainingAtLeastMs(before.anchor, perfNow, wallNow);
+          if (remainingMs < floor - TTL_SLACK_MS) sayMismatch();
+          remainingMs = Math.max(remainingMs, floor);
+        }
         this.armExpiryClock({
           kind: "absolute",
-          deadlinePerfMs: performance.now() + effectiveTtl.secs * 1000,
+          deadlinePerfMs: perfNow + remainingMs,
+          anchor: { perfAt: perfNow, wallAt: wallNow, remainingMs },
         });
         break;
-      default:
+      }
+      default: {
+        let windowMs = validSecs(effectiveTtl.secs) ? effectiveTtl.secs * 1000 : Infinity;
+        if (before.kind === "idle") {
+          if (windowMs < before.windowMs) sayMismatch();
+          windowMs = Math.max(windowMs, before.windowMs);
+        }
         this.armExpiryClock({
           kind: "idle",
-          windowMs: effectiveTtl.secs * 1000,
+          windowMs,
           lastActivityPerfMs: performance.now(),
         });
         break;
+      }
     }
 
     this.events.onPeersChanged(this.internals.roster.size);
@@ -902,8 +997,13 @@ export class Session {
     // an epoch the room has left, and is built again (amendment K). Called
     // from inside the task that applied the step, so it is only queued.
     void this.evict?.stepped();
+    // Asked for again too when an entry under this key arrived before the
+    // key did: it was dropped unread, and nothing else asks for it.
+    const missed = this.socket.takeMissedAhead();
     if (this.syncDeferred && !this.socket.isAwaitingKeys) {
       this.syncDeferred = false;
+      this.socket.sendSyncRequest(this.indexed ? this.doc.cursor.watermark : this.doc.syncFrom());
+    } else if (missed && !this.syncDeferred) {
       this.socket.sendSyncRequest(this.indexed ? this.doc.cursor.watermark : this.doc.syncFrom());
     }
   }
@@ -1264,11 +1364,41 @@ export class Session {
   /// the local clock would drift past the real deadline, and the extender
   /// used to count its own request twice, once locally and once from the
   /// broadcast it also receives.
-  handleTtlExtended(remainingSecs: number, addSecs: number, addedBy: string): void {
-    if (this.expiry.kind === "absolute" && remainingSecs > 0) {
-      this.expiry.deadlinePerfMs = performance.now() + remainingSecs * 1000;
+  ///
+  /// The frame is the server's and nothing authenticates it, so it may only
+  /// move the expiry later (amendment D). Through 0.5.5 it was taken as it
+  /// came: one frame saying a second was left ended a day-long room a second
+  /// later on every page, with no warning, past the sealed-config check that
+  /// JOIN_ACK gets. Now a frame that would end the room earlier than this tab
+  /// already knows it ends, shrink an idle window, or name another kind of
+  /// expiry than the room's changes nothing and raises the same mismatch
+  /// warning as a JOIN_ACK that contradicts the sealed config. What this tab
+  /// knows already respects the sealed config, since JOIN_ACK checked it.
+  handleTtlExtended(remainingSecs: number, addSecs: number, addedBy: string, kind?: string): void {
+    const sealedKind = this.sealed?.ttl.kind;
+    if (kind !== undefined && sealedKind !== undefined && kind !== sealedKind) {
+      this.events.onTtlMismatch();
+      return;
+    }
+    if (this.expiry.kind === "absolute") {
+      const perfNow = performance.now();
+      const wallNow = Date.now();
+      const floor = remainingAtLeastMs(this.expiry.anchor, perfNow, wallNow);
+      const claimed = remainingSecs * 1000;
+      if (claimed < floor - TTL_SLACK_MS) {
+        this.events.onTtlMismatch();
+        return;
+      }
+      const remainingMs = Math.max(claimed, floor);
+      this.expiry.deadlinePerfMs = perfNow + remainingMs;
+      this.expiry.anchor = { perfAt: perfNow, wallAt: wallNow, remainingMs };
     } else if (this.expiry.kind === "idle") {
-      if (remainingSecs > 0) this.expiry.windowMs = remainingSecs * 1000;
+      const claimed = remainingSecs * 1000;
+      if (claimed < this.expiry.windowMs) {
+        this.events.onTtlMismatch();
+        return;
+      }
+      this.expiry.windowMs = claimed;
       this.refreshActivity();
     }
     this.wiped = false;

@@ -215,8 +215,18 @@ cannot pin a room in memory indefinitely. The broadcast carries both
 (what is actually left, measured by the server). Clients re-anchor on
 `remaining_secs`: `add_secs` is a request, not a result, and a client that
 added its own request locally would drift past the real deadline once the
-clamp engaged. The clear-text form is acceptable because TTL is public
-scheduling information by design: the server must know it to enforce it.
+clamp engaged. The broadcast is the server's word, so a client takes it only
+when it moves the expiry later: one that would end the room sooner than the
+client already knows it ends (counting the time since by whichever of its
+clocks moved further, with 30 seconds' allowance that never shortens
+anything), shrink an idle window, or name another kind of expiry is ignored
+and raises the TTL-mismatch warning. Through 0.5.5 it was taken as sent, so one
+frame with `remaining_secs: 1` ended a room a second later. A reconnect's
+JOIN_ACK is held to the same rule, and one that leaves out the config blob or
+sends one that will not open is checked against the sealed config the client
+already holds, which it keeps, and cannot change the kind of expiry. The
+clear-text form is acceptable because TTL is public scheduling information by
+design: the server must know it to enforce it.
 
 **E · DOC_ACK (0x09), resending, and split updates.** DOC_UPDATE was
 fire-and-forget, so a client could not tell an update the server stored from
@@ -244,7 +254,47 @@ window were lost, and nothing noticed.
   padding to a 256-byte bucket. The marker is larger than any real length
   prefix, so a client that predates parts drops one as corrupt rather than
   applying half an update. Receivers apply the update once every part has
-  arrived, and do not take a snapshot while any message is incomplete.
+  arrived. A message lapses when no part of it has arrived for two minutes
+  of the receiver being joined and awake (gaps of more than 75 s between the
+  receiver's looks, on whichever of its clocks moved further, do not count,
+  so time offline, frozen or asleep does not). The first lapse counts
+  nothing and asks for the log again from the message's first index; only a
+  message that lapses again after the server answered, or whose answered
+  ask brought none of it back, has its entries counted (amendment H), and
+  not while the receiver waits for a key. An ask is answered for a message
+  once a DOC_UPDATE in [from, highest index relayed when it was asked]
+  arrives at or past the message's last index, after one at or below its
+  first index: the log held them, so they are a replay that began at or
+  below the message (not one already running from higher up, kept while
+  this request was dropped), and it has passed the message. The server drops a
+  sync request while a replay runs, and such an ask answers nothing. A
+  SNAPSHOT is no evidence, since a replayed one and a live relay look the
+  same; one that covers the message's entries moves the watermark past them.
+  A counted message whose later group lapsed while the receiver waited for
+  a key has those entries counted once it may count again. A message given
+  up whose entries a snapshot covers is forgotten, its entries counted. A part at an entry already counted for its message is
+  ignored; a part at a new entry asks once more at most in the message's
+  life, from that entry. Asks go out at most every 10 s and six times in
+  ten minutes awake. A receiver holds at most four unfinished
+  messages per sender connection (dropping that connection's oldest first)
+  and 128 messages or 64 MiB in all, counting each message's part-slot list
+  (dropping from the sender holding the most first); a dropped message
+  lapses the same way. Without indexes (amendment H) it takes no snapshot
+  while any message is incomplete. A sender sends every part of a message
+  again on each new connection, acknowledged or not, and starts again from
+  the first part when more than 100 s passed since its previous part went
+  out, on whichever of its clocks moved further. That is below the
+  receivers' two minutes less a margin for delivery, and above the minute a
+  hidden tab's throttled timers can take between parts. Receivers ignore a
+  part they already hold. A message is its
+  sender's: receivers put parts together per (sender peer id, message id),
+  so a part under another sender's id starts a message of its own and can
+  neither complete nor replace someone else's. Through 0.5.5 the id alone
+  named a message. A 0.5.5 or earlier sender that reconnects mid-message
+  sends only its unacknowledged parts, from a new peer id, which a receiver
+  keying by sender cannot complete. Newer receivers then miss that message
+  unless a snapshot from a member that holds it (the sender, or another
+  older client that assembled it) reaches them.
 
 The server writes DOC_ACK straight to the sender's socket rather than through
 its outbound queue, so a queue full of log replay cannot cost a client its
@@ -298,10 +348,15 @@ refused.
 - The client counts an entry once its content is in the document: applied,
   its own and acknowledged (DOC_ACK already carries the index), or covered by
   a snapshot it applied. An entry nobody can decrypt counts as well, since
-  nothing will ever read it. A part of a split update counts only when the
-  whole update has been applied, so an incomplete one holds back every
-  snapshot after its first part. The snapshot index is the length of the
-  unbroken run from zero, and sync requests resume from it.
+  nothing will ever read it. A part of a split update counts when the whole
+  update has been applied, or when the update has lapsed twice (amendment
+  E), so an incomplete one holds back every snapshot after its first part
+  only while it may still complete. Through 0.5.5 a part given up was never
+  counted, and held the watermark for the room's life. The snapshot index is
+  the length of the unbroken run from zero, and sync requests resume from
+  it. An entry under an epoch the client holds no key for yet is not
+  counted; once the key arrives, the client asks for the log again from its
+  watermark.
 - The index is written by the server and is outside the AEAD. A server that
   lied about it could make a snapshot cover entries the client never saw, and
   those would be lost. That is no new power, since it holds the log and can drop any

@@ -252,6 +252,97 @@ section, so this file is not documentation of the release, it is part of it.
   keeps at least one. Before turning the limits on I checked them against what
   the page sends, and it already holds its edits to half of what the server
   allows.
+- **A server could end a room early by saying it had been extended.** When
+  someone extends a room, the server tells every page how long is left, and
+  from 0.2.0-rc.2 through 0.5.5 the page took that figure as it came. One
+  extension message saying a second was left ended a day-long room a second
+  later on every open page, wiping each page's copy, with no warning, and the
+  status line even said the room had been extended. The page compares the
+  expiry a server reports on joining with the one sealed in the room's
+  encrypted config, and warns if the server claims less, but this message
+  never went through that check. An idle room's window was open to the same
+  trick, and so was the report on joining: an idle room's window was never
+  compared with the sealed one, and a server that left out the room's age
+  skipped the comparison for a timed room. Now an extension can only move
+  the expiry later. One that would end the room sooner than the page already
+  knows it ends, shrink an idle window or name another kind of expiry
+  changes nothing and shows the same warning, and so does a report on
+  joining that shrinks an idle window, leaves out the room's age, or, on a
+  reconnect, takes time off what the page already knew was left. A report on
+  reconnecting that left out the room's sealed config, or sent one that
+  wouldn't open, could also change the kind of expiry and end the room a
+  second later. The page now checks such a report against the sealed config
+  it already holds, keeps that config and the kind of expiry, and shows the
+  warning. On a page's very first join without a sealed config, the server's
+  figures are all there is, and the page takes them. Allowing for
+  network delay, the page accepts a figure up to 30 seconds short without
+  warning, but it never moves the expiry earlier for it. A server that runs
+  the room can still delete it whenever it likes, which the threat model
+  already said. What it can't do any more is pass off an early end as the
+  room's own expiry. Nothing in a room was exposed. The status line also
+  said "EXTENDED +1470m" for a half-hour extension of a day-long room, because
+  it was handed the room's whole lifetime, and it now shows what was added.
+- **One stray piece of a large update could stop a room from ever cleaning up
+  its history.** An update bigger than one message travels in parts, and each
+  page waits for all of them before it applies it. From 0.5.0 through 0.5.5 a
+  page gave up an update whose parts stopped arriving after two minutes, and
+  forgot where in the room's history those parts sat, so it never counted
+  them as read. Its count of what it had read then stopped there for good:
+  no snapshot covered anything after it, the server never trimmed the
+  history, and the history grew until the room refused every edit, which
+  takes hours to days. A tab closed halfway through sending a big paste was
+  enough, with nobody doing anything wrong, and it lasted as long as the
+  room did. The same code let one member hide another member's large paste
+  from everyone else: a page kept at most 32 unfinished updates and dropped
+  the oldest first, so 32 small unfinished pieces sent between the parts of
+  someone's paste made every page drop it, and do it again on every reload.
+  The person who pasted saw it on their own screen and nobody else did.
+
+  Now a page that gives up an update doesn't count it straight away. It asks
+  the server for the history again from the update's first part, because the
+  rest may well be there. Only an update that runs out a second time after
+  the server has answered, or that the answer brought nothing more of, is
+  counted as read. That loses nothing the page could have had: it has just
+  read what the history holds of the update, and nobody can read half of
+  one. An ask counts as answered only once the server has replayed the
+  history from the update's first part to past its last. A snapshot doesn't
+  count, because a page can't tell one sent in answer from one passed on as
+  it was taken. Time the page
+  spent offline, frozen in the background or asleep doesn't count toward
+  giving up, and it doesn't count anything while it is waiting for a key.
+  Once a page has counted an update, a part it has already counted is
+  ignored, and a part at a new place in the history asks for the history at
+  most once more, from that part on. A page asks again at most every 10
+  seconds and at most six times in any ten minutes, so nobody can keep pages
+  replaying the history by sending pieces. The page sending a large update now sends every part again whenever
+  it reconnects, and starts again from the first part when more than 100
+  seconds passed since its previous part went out, measured on whichever of
+  its clocks moved further, which covers a laptop that slept with the
+  connection up. A page now keeps at most four unfinished updates from any
+  one connection, dropping that connection's own oldest first, and when it
+  has to drop one to stay inside its memory limit it takes it from whoever
+  holds the most, so one connection's unfinished pieces can't push out
+  someone else's update. Someone holding many connections at once still
+  could. The memory limit now counts each unfinished update's list of parts
+  as well as the data. A page also no longer waits for every update to
+  finish before it takes a snapshot, since the snapshot already stops short
+  of an unfinished one. Nothing in a room was exposed.
+
+  A page also used to put an update together from any parts that carried
+  its id, whoever sent them. A member who had read the first part of someone
+  else's paste could send a part of their own under the same id, or a whole
+  fake message first, and every other page then pieced together garbage or
+  threw the real parts away. A page now puts an update together only from
+  parts sent by the same connection. There is one cost while people update:
+  a tab still running 0.5.5 or earlier that reconnects halfway through
+  sending a large paste sends only the rest from its new connection, and
+  pages on this version can't piece that together, so they miss the paste.
+  It reaches them only in a snapshot taken by a tab that has it, which is the
+  sender or another older tab, and only if that tab is the one whose turn it
+  is to take snapshots. Reloading the older tab moves it to this version,
+  which stops it happening again but doesn't bring back a paste already
+  missed. A tab on this version sends every part again when it reconnects,
+  so its pastes arrive.
 - **url 2.5.9, clear of an advisory published in November 2026.**
   RUSTSEC-2026-0592 is a stack overflow in `Url::origin()`: a `blob:` URL
   nested thousands of times makes it call itself until the process aborts.

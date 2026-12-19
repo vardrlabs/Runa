@@ -52,6 +52,7 @@ vi.mock("./transport/socket", async (importOriginal) => {
     heldRestartTicket = () => null;
     dropRestartTicket = () => {};
     sendSyncRequest = () => {};
+    takeMissedAhead = () => false;
     sendUpdate = async () => {};
     sendSnapshot = async () => {};
     sendAwareness = async () => {};
