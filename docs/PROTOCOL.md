@@ -75,7 +75,10 @@ no message for three minutes (`socket_idle_limit`). Every limit on a
 connection counts whole messages, so without it a connection could hold an
 unfinished one in the websocket layer for good. Only a complete binary message
 counts; WebSocket ping and pong frames do not, since they may arrive between
-the fragments of an unfinished message. A client that pings (amendment G)
+the fragments of an unfinished message. A message the room's budget holds
+back (see "Flow limits") has been completed, and while it waits the server
+reads nothing more from that connection, so the wait does not count: the three
+minutes start again when the room takes it. A client that pings (amendment G)
 never sees it. A client that sees it reconnects as after any other drop.
 
 4014 arrives as an ERROR and then as the close code of the connection of a
