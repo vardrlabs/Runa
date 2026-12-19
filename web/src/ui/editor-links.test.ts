@@ -4,6 +4,9 @@ import { StandaloneServices } from "monaco-editor/esm/vs/editor/standalone/brows
 import { IOpenerService, type OpenerService } from "monaco-editor/esm/vs/platform/opener/common/opener.js";
 import { computeLinks } from "monaco-editor/esm/vs/editor/common/languages/linkComputer.js";
 import { Uri } from "monaco-editor/esm/vs/editor/editor.api";
+import { MarkdownString } from "monaco-editor/esm/vs/base/common/htmlContent.js";
+import { renderMarkdown } from "monaco-editor/esm/vs/base/browser/markdownRenderer.js";
+import { DisposableStore } from "monaco-editor/esm/vs/base/common/lifecycle.js";
 import { createLinkFollower, LEAVING_RUNA, type LinkHost } from "./follow-link";
 import { routeEditorLinks } from "./editor-links";
 
@@ -150,10 +153,59 @@ describe("a link Cmd/Ctrl-clicked in the editor", () => {
     expect(seen.monaco).toEqual(["mailto:someone@example.org"]);
   });
 
-  it("still writes a Uri from Monaco's other callers back as an address", async () => {
+  it("opens nothing for a Uri, which only a link provider would send, and leaves it to no one", async () => {
+    // RÚNA registers no link or definition provider, so every link reaches
+    // the opener as a string. A Uri has already decoded every escape and
+    // cannot be written back exactly, so one is not opened at all.
     const seen = route(true);
     expect(await openers.open(Uri.parse("https://example.org/s?q=1&b=2#f"), { fromUserGesture: true })).toBe(true);
-    expect(seen.opened).toEqual(["https://example.org/s?q=1&b=2#f"]);
+    expect(seen).toEqual({ asked: [], opened: [], monaco: [] });
+  });
+});
+
+/// The link hover's "Follow link", as Monaco builds it from the link the
+/// detector found (`contrib/links/browser/links.js`, getHoverMessage) and
+/// renders it: a markdown link whose click hands the opener a string.
+function followFromHover(url: string): Promise<boolean> {
+  const md = new MarkdownString("", true).appendLink(url.replace(/ /g, "%20"), "Follow link", "").appendMarkdown(" (cmd + click)");
+  const store = new DisposableStore();
+  let opened: Promise<boolean> = Promise.resolve(false);
+  const rendered = renderMarkdown(md, {
+    actionHandler: {
+      callback: (href: string) => {
+        opened = openers.open(href, { fromUserGesture: true, allowContributedOpeners: true, allowCommands: true });
+      },
+      disposables: store,
+    },
+  });
+  const anchor = rendered.element.querySelector("a");
+  expect(anchor).not.toBeNull();
+  anchor?.dispatchEvent(new MouseEvent("click", { bubbles: true, button: 0 }));
+  store.dispose();
+  return opened;
+}
+
+describe("a link followed from the editor's link hover", () => {
+  it.each(ESCAPED.slice(0, 5))("reaches the follower as a string and opens %s as written", async (href) => {
+    const seen = route(true);
+    expect(await followFromHover(href)).toBe(true);
+    expect(seen.opened).toEqual([href]);
     expect(seen.monaco).toEqual([]);
+  });
+
+  it("opens what Monaco's markdown renderer makes of a backslash, after the same question", async () => {
+    // The renderer drops a backslash escape, so the hover opens a_b where a
+    // Cmd/Ctrl-click reads the backslash as a path separator; both go
+    // through the follower, which asks about the address it really opens.
+    const seen = route(true);
+    expect(await followFromHover("https://example.com/a\\_b")).toBe(true);
+    expect(seen.asked).toEqual([LEAVING_RUNA]);
+    expect(seen.opened).toEqual(["https://example.com/a_b"]);
+  });
+
+  it("opens nothing for a command link, though the hover would allow commands", async () => {
+    const seen = route(true);
+    expect(await followFromHover("command:editor.action.selectAll")).toBe(true);
+    expect(seen).toEqual({ asked: [], opened: [], monaco: [] });
   });
 });

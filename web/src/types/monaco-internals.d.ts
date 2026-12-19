@@ -37,3 +37,30 @@ declare module "monaco-editor/esm/vs/editor/common/languages/linkComputer.js" {
     getLineContent(lineNumber: number): string;
   }): Array<{ url: string; range: unknown }>;
 }
+
+// For the tests only: how Monaco's link hover renders its "Follow link".
+declare module "monaco-editor/esm/vs/base/common/htmlContent.js" {
+  export class MarkdownString {
+    constructor(value?: string, isTrusted?: boolean);
+    appendLink(target: string, label: string, title?: string): MarkdownString;
+    appendMarkdown(value: string): MarkdownString;
+  }
+}
+
+declare module "monaco-editor/esm/vs/base/common/lifecycle.js" {
+  export class DisposableStore {
+    dispose(): void;
+  }
+}
+
+declare module "monaco-editor/esm/vs/base/browser/markdownRenderer.js" {
+  export function renderMarkdown(
+    markdown: import("monaco-editor/esm/vs/base/common/htmlContent.js").MarkdownString,
+    options: {
+      actionHandler: {
+        callback(href: string): void;
+        disposables: import("monaco-editor/esm/vs/base/common/lifecycle.js").DisposableStore;
+      };
+    },
+  ): { element: HTMLElement };
+}

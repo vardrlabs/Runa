@@ -1,6 +1,6 @@
 import { StandaloneServices } from "monaco-editor/esm/vs/editor/standalone/browser/standaloneServices.js";
 import { IOpenerService } from "monaco-editor/esm/vs/platform/opener/common/opener.js";
-import { editorLinkHref, type LinkFollower, type LinkHost } from "./follow-link";
+import type { LinkFollower, LinkHost } from "./follow-link";
 
 /// Sends every link Monaco would open (a Cmd/Ctrl-clicked link in the editor)
 /// through the same follower as the preview, and returns true for every link
@@ -16,13 +16,15 @@ import { editorLinkHref, type LinkFollower, type LinkHost } from "./follow-link"
 /// the string and gives it to the follower unchanged, as the preview gives it
 /// the `href` written. Openers registered here run before Monaco's own.
 ///
-/// A `Uri` still reaches here from Monaco's other callers (a link in a hover
-/// message); it is written back as an address by `editorLinkHref`.
+/// The link hover's "Follow link" arrives as a string too, after Monaco's
+/// markdown renderer has had it: backslash escapes are gone, so `a\_b` opens
+/// as `a_b`, where a Cmd/Ctrl-click reads the backslash as a path separator.
+/// Either way the follower asks about the address actually opened. A `Uri`
+/// would come only from a link or definition provider, and RÚNA registers
+/// none; it has already decoded every escape and can't be written back
+/// exactly, so one opens nothing.
 export function routeEditorLinks(follow: LinkFollower, host: () => LinkHost): { dispose(): void } {
   return StandaloneServices.get(IOpenerService).registerOpener({
-    open: (target) => {
-      const href = typeof target === "string" ? target : editorLinkHref(target);
-      return Promise.resolve(href === null || !follow(href, host()));
-    },
+    open: (target) => Promise.resolve(typeof target !== "string" || !follow(target, host())),
   });
 }
