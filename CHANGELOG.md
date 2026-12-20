@@ -77,6 +77,12 @@ as before. If you run a server, please pass this on to the people who use it.
 
 ### Fixed
 
+- **A local connection that said nothing no longer holds up Tor visitors.**
+  The onion listener read each connection's PROXY line before it accepted the
+  next one, so one connection from the box that sent nothing delayed every
+  onion visitor behind it by two seconds. It now reads the line in each
+  connection's own task. Only a process on the server itself could do this:
+  the listener takes connections from loopback only.
 - **The deploy never actually let unattended-upgrades patch Caddy.** 0.5.4
   checked where Caddy comes from with `apt-cache policy caddy | grep -q`, and
   the deploy runs under `pipefail`. `grep -q` stops at the first match,
@@ -430,7 +436,8 @@ as before. If you run a server, please pass this on to the people who use it.
 - **Requests to the API are held to a size and a deadline.** A request body
   can now be at most 80 KiB, which still fits the largest restart ticket, and
   once its headers are in, every `/api` request has ten seconds for its body to
-  arrive and its answer to go out. Until now a body could be up to 1 MiB and
+  arrive and its answer to be ready. Sending the answer is covered by the write
+  limit below. Until now a body could be up to 1 MiB and
   take as long as it liked. This shipped first in 0.5.5.
 - **A connection can no longer hold memory by never finishing its request.**
   The HTTP server hyper needs a timer to enforce its header timeout, and the
@@ -456,6 +463,52 @@ as before. If you run a server, please pass this on to the people who use it.
   the vhost it appends, and builds and checks the new Caddyfile before
   renaming it into place. A failed accept, such as running out of file
   descriptors, now reaches the log.
+- **A client that never read its answer could keep its connection open for
+  good.** Once a request's headers were in, nothing limited how long the
+  answer could take to go out, so a client that asked for something and then
+  stopped reading held the connection, and for a static file a second file
+  descriptor, until the process exited. Enough of them used up the descriptors
+  both listeners share, and then nobody could load the page, join a room or
+  bring a room back after a restart until the client let go. Rooms already
+  open kept working. Every release had this, and through the onion listener
+  Tor connects straight to RÚNA, so Caddy was no buffer there. Now a write
+  that makes no progress for 30 seconds drops the connection
+  (`RUNA_HTTP_WRITE_STALL_SECS`). It counts time without progress, not the
+  length of a download: RÚNA asks the kernel to wake it as soon as most of
+  what it handed over has gone out, so visitors fetching the editor bundle
+  at 10 KB/s and up finish it. Each listener also serves at most 128 HTTP
+  connections at once (`RUNA_MAX_HTTP_CONNECTIONS`), enough for about a
+  hundred people loading the app together, and one client at most 64 of them
+  (`RUNA_MAX_HTTP_CONNS_PER_IP`), enough for a classroom behind one address.
+  When a listener is full it is shared out fairly: a newcomer whose client
+  holds at least two fewer connections than the biggest holder takes that
+  holder's oldest one, whatever the holders are doing with theirs, and a
+  newcomer that would become the biggest holder is turned away. An IPv6
+  client is counted in its /64, /56 and /48 together, so one /48 can't pose
+  as thousands of clients. The biggest holder gives way first, and under
+  attack that can be an office behind one address or a Tor Browser loading
+  the page, whose oldest downloads are then cut. Someone with as many IPv4
+  addresses, IPv6 /48s or Tor circuits as the listener has places can still
+  fill it. Each listener
+  has its own places, so a flood on one leaves the other serving, and both
+  stay far below the descriptor limit. On the onion listener a client is a
+  Tor circuit, and the deploy now has tor tear down a circuit that opens more
+  than 64 streams at once. Behind Caddy, where every connection comes from
+  Caddy, a client is its forwarded address and what counts is its requests in
+  flight. The memory ceiling in `deploy/runa.env`, `docs/DEPLOY.md` and the
+  server's `worst_case_mib` now counts these connections, measured on Linux
+  with the kernel's buffers included, at 416 KB a place. To make room for
+  them under `MemoryHigh=1700M`, the shipped values allow 184 websockets
+  (`RUNA_MAX_CONNECTIONS`) and 46 from one address, where they would
+  otherwise have allowed 200 and 50; the memory ceiling entry below has the
+  whole sum. A box that kept an older `runa.env` needs those two lines
+  changed by hand, and the deploy warns about it.
+- **One client could be counted as holding fewer connections than it did.**
+  Releasing a connection's place and taking a new one for the same address at
+  the same moment could lose the new one from the count, so a busy client
+  could drift past its share of websockets (`RUNA_MAX_CONNS_PER_IP`). Every
+  release had this; I found it with a stress test, not in the wild. The count
+  is now updated in one step.
 - **The documented memory ceiling wasn't one.** `deploy/runa.env` and
   `docs/DEPLOY.md` gave the worst case as about 1549 MB under the unit's
   `MemoryMax=2G`, and a process the cgroup kills takes every live document with
@@ -493,12 +546,14 @@ as before. If you run a server, please pass this on to the people who use it.
   harness, 60 readers each kept 1.03 MiB after one relayed 1 MiB frame).
   The server prints its own worst case at boot as `worst_case_mib`. The old
   deploy values come to about 3.6 GB by it, so the shipped ones are now 400
-  MB of history and 200 connections (50 from one address) with a 2048 KB
-  queue, about 1631 MB with the records of ended rooms below, under `MemoryHigh=1700M`; a test fails if `runa.env`
-  and the unit's `MemoryHigh` drift apart. The Dockerfile's defaults said
-  they suited a 256 MB container and allowed about 2 GB; they now come to
-  about 487 MB with 48 connections, and a test holds them to the 512 MB
-  container they say they suit. A server set up before
+  MB of history and 184 connections (46 from one address) with a 2048 KB
+  queue. With the records of ended rooms and the HTTP connections, both in
+  entries below, that is about 1655 MB with the onion service on, under
+  `MemoryHigh=1700M`; a test fails if `runa.env` and the unit's `MemoryHigh`
+  drift apart. The Dockerfile's defaults said they suited a 256 MB container
+  and allowed about 2 GB; they now come to about 507 MB with 48 connections
+  and 48 HTTP places, and a test holds them to the 512 MB container they say
+  they suit. A server set up before
   this keeps its own `/etc/runa/runa.env` through a redeploy, so its values
   have to be changed by hand. All three have been in every release since
   0.2.0-rc.2.

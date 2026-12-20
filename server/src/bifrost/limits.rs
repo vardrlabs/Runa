@@ -42,11 +42,11 @@ impl ConnGuard {
     pub fn release(&self, ip: &str) {
         if let Some(mut c) = self.counts.get_mut(ip) {
             *c = c.saturating_sub(1);
-            if *c == 0 {
-                drop(c);
-                self.counts.remove(ip);
-            }
         }
+        // Removed only if still zero, under the entry's own lock: an
+        // `acquire` that lands between the two steps keeps its count. Done
+        // as one step after the guard above is gone, never while holding it.
+        self.counts.remove_if(ip, |_, c| *c == 0);
     }
 
     pub fn temp_block(&self, ip: &str, duration: Duration) {
@@ -123,5 +123,37 @@ mod tests {
         g.sweep();
         assert_eq!(g.blocked_len(), 1, "only the live block is remembered");
         assert!(!g.acquire("held"), "a sweep must not lift a live block");
+    }
+
+    /// `release` used to decrement, let go of the entry, then remove it, so an
+    /// `acquire` for the same client in between was lost with the entry and
+    /// the client could hold more than its share.
+    #[test]
+    fn a_release_racing_an_acquire_never_lets_a_client_past_its_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let g = Arc::new(ConnGuard::new(1, Duration::ZERO));
+        let live = Arc::new(AtomicUsize::new(0));
+        let worst = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (g, live, worst) = (g.clone(), live.clone(), worst.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..200_000 {
+                        if g.acquire("k") {
+                            let n = live.fetch_add(1, Ordering::SeqCst) + 1;
+                            worst.fetch_max(n, Ordering::SeqCst);
+                            live.fetch_sub(1, Ordering::SeqCst);
+                            g.release("k");
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let worst = worst.load(Ordering::SeqCst);
+        assert!(worst <= 1, "{worst} held at once against a cap of 1");
     }
 }

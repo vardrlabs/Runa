@@ -8,7 +8,7 @@
 //! such connections held 425 MB. Behind Caddy that lands on Caddy, but the
 //! onion listener has Tor connect straight to this process.
 //!
-//! This loop is `axum::serve` (0.8.9) with three limits added to each
+//! This loop is `axum::serve` (0.8.9) with these limits added to each
 //! connection:
 //!
 //! - a request's head has `Config::http_header_timeout` to arrive, counted
@@ -17,8 +17,36 @@
 //!   closes an idle kept-alive connection;
 //! - hyper buffers at most `MAX_HEAD_BYTES` of a connection's input, and a
 //!   head that does not fit is answered 431 and closed;
+//! - a write that makes no progress for `Config::http_write_stall` closes the
+//!   connection. Without it a client that sent a request and never read the
+//!   answer held the connection, its descriptor and its buffers (and for a
+//!   static file a second descriptor) until the process exited, and enough of
+//!   them used up the descriptor table both listeners share. Each socket gets
+//!   a low-water mark on its unsent bytes (`limit_unsent`), so on Linux a
+//!   reader who is still reading shows progress;
+//! - each listener holds at most `Config::max_http_connections` places, and
+//!   one client at most `Config::max_http_conns_per_ip` of them. A place is a
+//!   connection, or behind a trusted proxy a request in flight. A client is
+//!   its address where the listener sees it directly, its Tor circuit on the
+//!   onion listener, and its forwarded address behind a trusted proxy, where
+//!   every connection comes from the proxy. A full listener is shared out
+//!   fairly: a newcomer whose client holds at least two places fewer than
+//!   the biggest holder takes that holder's oldest place, and one that would
+//!   be the biggest holder itself is turned away. What the holders do with
+//!   their places (read slowly, trickle bytes, poll) makes no difference. An
+//!   IPv6 client holds as many places as the largest of its /64, /56 and /48
+//!   groups, so one routed /48 is one holder; Tor circuits and IPv4 addresses
+//!   are one each;
 //! - when the server stops, connections still in flight get `DRAIN_LIMIT`
 //!   to finish before the process exits anyway.
+//!
+//! A connection leaves all of these when it becomes a websocket: hyper hands
+//! the socket to the websocket layer, which has its own caps and its own
+//! write limit, and the connection's task here ends.
+//!
+//! Anything a listener reads before HTTP starts (the onion listener's PROXY
+//! line) is read in the connection's own task, so one connection that sends
+//! nothing delays no other.
 //!
 //! Everything else is as before: HTTP/1.1 only (axum is built without
 //! HTTP/2), websocket upgrades, the peer address as `ConnectInfo`, and the
@@ -32,21 +60,32 @@
 //! same moment as the clearnet one. Before, it kept accepting until the
 //! process exited.
 
+use std::convert::Infallible;
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
-use std::pin::pin;
-use std::time::Duration;
+use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
+use axum::body::{Body, HttpBody};
 use axum::extract::ConnectInfo;
-use axum::serve::Listener;
+use axum::http::{header, HeaderMap, Response, StatusCode};
 use axum::Router;
+use futures_util::future::Either;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
-use tokio::sync::watch;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::Config;
+use crate::heimdall::clientip;
 
 /// The most of a connection's input hyper will hold, and so the largest
 /// request head it accepts. Browsers send well under 8 KiB here (nothing on
@@ -65,6 +104,10 @@ pub struct HttpLimits {
     pub header_timeout: Duration,
     pub max_head_bytes: usize,
     pub drain_limit: Duration,
+    pub write_stall: Duration,
+    pub max_connections: usize,
+    pub max_per_client: usize,
+    pub trusted_proxy: bool,
 }
 
 impl HttpLimits {
@@ -73,6 +116,10 @@ impl HttpLimits {
             header_timeout: cfg.http_header_timeout,
             max_head_bytes: MAX_HEAD_BYTES,
             drain_limit: DRAIN_LIMIT,
+            write_stall: cfg.http_write_stall,
+            max_connections: cfg.max_http_connections,
+            max_per_client: cfg.max_http_conns_per_ip,
+            trusted_proxy: cfg.trusted_proxy,
         }
     }
 
@@ -86,12 +133,51 @@ impl HttpLimits {
     }
 }
 
+/// A listener `serve` runs: the clearnet `TcpListener` or the onion
+/// listener's `TorListener`.
+pub trait Accept: Send + 'static {
+    /// Whether a trusted reverse proxy may stand between this listener and
+    /// its clients. If so, and `RUNA_TRUSTED_PROXY=1`, the peer is the proxy
+    /// and a client is known only from the request's forwarded address.
+    const MAY_BE_PROXIED: bool;
+
+    /// Whether `handshake` reads anything. A listener whose handshake does
+    /// nothing takes no handshake place.
+    const READS_HANDSHAKE: bool;
+
+    /// The next connection, as soon as the kernel has one. Must not wait on
+    /// anything the client sends.
+    fn accept(&mut self) -> impl Future<Output = (TcpStream, SocketAddr)> + Send;
+
+    /// What the connection must say before HTTP starts, read in the
+    /// connection's own task. `None` drops the connection.
+    fn handshake(
+        stream: TcpStream,
+        peer: SocketAddr,
+    ) -> impl Future<Output = Option<(TcpStream, SocketAddr)>> + Send;
+}
+
+impl Accept for TcpListener {
+    const MAY_BE_PROXIED: bool = true;
+    const READS_HANDSHAKE: bool = false;
+
+    async fn accept(&mut self) -> (TcpStream, SocketAddr) {
+        // axum's handling of accept errors: back off on running out of
+        // descriptors, log it, never give up.
+        axum::serve::Listener::accept(self).await
+    }
+
+    async fn handshake(stream: TcpStream, peer: SocketAddr) -> Option<(TcpStream, SocketAddr)> {
+        Some((stream, peer))
+    }
+}
+
 /// Serve `app` on `listener` until `signal` resolves, then stop accepting,
 /// let open HTTP connections finish (for at most `limits.drain_limit`), and
 /// return. Accept errors are handled by the listener, as under `axum::serve`.
 pub async fn serve<L, F>(mut listener: L, app: Router, limits: HttpLimits, signal: F)
 where
-    L: Listener<Addr = SocketAddr>,
+    L: Accept,
     F: Future<Output = ()> + Send + 'static,
 {
     // As in axum: `signal_tx` closes when the stop signal has resolved, and
@@ -103,14 +189,40 @@ where
         drop(signal_rx);
     });
     let (close_tx, close_rx) = watch::channel(());
-    let builder = limits.builder();
+    let shared = Arc::new(Shared {
+        builder: limits.builder(),
+        app,
+        per_request: limits.trusted_proxy && L::MAY_BE_PROXIED,
+        write_stall: limits.write_stall,
+        max_held: limits.max_connections.max(1),
+        max_per_client: limits.max_per_client.max(1),
+        handshakes: Arc::new(Semaphore::new(HANDSHAKES)),
+        registry: Mutex::new(Registry::default()),
+        next_id: AtomicU64::new(0),
+        origin: Instant::now(),
+        said_full: AtomicU64::new(0),
+    });
 
     loop {
         let (io, peer) = tokio::select! {
             conn = listener.accept() => conn,
             _ = signal_tx.closed() => break,
         };
-        serve_connection(&builder, &app, io, peer, signal_tx.clone(), close_rx.clone());
+        // A connection waits for its handshake (the onion listener's PROXY
+        // line) in a handshake place; past that many at once it is closed.
+        let waiting = if L::READS_HANDSHAKE {
+            match shared.handshakes.clone().try_acquire_owned() {
+                Ok(w) => Some(w),
+                Err(_) => {
+                    drop(io);
+                    shared.say_full();
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        tokio::spawn(serve_connection::<L>(shared.clone(), io, peer, waiting, signal_tx.clone(), close_rx.clone()));
     }
 
     drop(close_rx);
@@ -125,45 +237,601 @@ where
     }
 }
 
-fn serve_connection<I>(
-    builder: &http1::Builder,
-    app: &Router,
-    io: I,
-    peer: SocketAddr,
-    signal_tx: watch::Sender<()>,
-    close_rx: watch::Receiver<()>,
-) where
-    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    // The router as one tower service; each request gets the peer address
-    // the way `into_make_service_with_connect_info` gave it before.
-    let router = TowerToHyperService::new(app.clone());
-    let service = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
-        req.extensions_mut().insert(ConnectInfo(peer));
-        hyper::service::Service::call(&router, req)
-    });
-    let conn = builder.serve_connection(TokioIo::new(io), service).with_upgrades();
+/// Connections the onion listener holds between accept and admission, while
+/// it reads their PROXY line (two seconds at most). The clearnet listener has
+/// nothing to read and takes none. Only a process on the box can hold these
+/// (the onion listener takes loopback only), and only for those two seconds.
+const HANDSHAKES: usize = 64;
 
-    tokio::spawn(async move {
-        let mut conn = pin!(conn);
-        let mut signal_closed = pin!(signal_tx.closed());
-        let mut shutting_down = false;
-        loop {
-            tokio::select! {
-                result = conn.as_mut() => {
-                    if let Err(e) = result {
-                        tracing::debug!(error = %e, "http connection ended with an error");
-                    }
-                    break;
-                }
-                _ = &mut signal_closed, if !shutting_down => {
-                    shutting_down = true;
-                    conn.as_mut().graceful_shutdown();
+/// What every connection of one listener shares.
+struct Shared {
+    builder: http1::Builder,
+    app: Router,
+    /// Behind a trusted proxy: clients are forwarded addresses, known per
+    /// request, so what is held and shared out is requests in flight. Else
+    /// clients are peers, and what is held is connections.
+    per_request: bool,
+    write_stall: Duration,
+    /// Connections (or, behind a proxy, requests in flight) the listener
+    /// holds at once: `Config::max_http_connections`.
+    max_held: usize,
+    max_per_client: usize,
+    handshakes: Arc<Semaphore>,
+    /// A std lock: never held across an await, and every operation on it is
+    /// a map update or a scan of at most a few hundred entries.
+    registry: Mutex<Registry>,
+    next_id: AtomicU64,
+    /// Where every connection's clock starts, so their ages compare.
+    origin: Instant,
+    /// When the listener last said it was full, in ms after `origin` plus one.
+    said_full: AtomicU64,
+}
+
+impl Shared {
+    fn now(&self) -> u64 {
+        ms_since(self.origin)
+    }
+
+    fn registry(&self) -> std::sync::MutexGuard<'_, Registry> {
+        self.registry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Said once a minute at most, since a flood would fill the journal.
+    fn say_full(&self) {
+        let now = self.now();
+        let last = self.said_full.load(Ordering::Relaxed);
+        if (last == 0 || now.saturating_sub(last) >= 60_000)
+            && self.said_full.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            tracing::warn!(
+                max = self.max_held,
+                "HTTP connection ceiling reached on a listener; turning away newcomers whose client already \
+                 holds as many places as anyone, until some finish"
+            );
+        }
+    }
+
+    /// Whether client `key` may take one more place, closing the oldest of
+    /// the biggest holder's to make room if the listener is full.
+    fn take_place(&self, reg: &mut Registry, groups: &[String]) -> Result<(), Refused> {
+        if reg.count(&groups[0]) >= self.max_per_client {
+            return Err(Refused::Share);
+        }
+        if reg.held < self.max_held || reg.make_room_for(groups) {
+            Ok(())
+        } else {
+            Err(Refused::Full)
+        }
+    }
+
+    /// Admits a connection that has said who it is, or says why not.
+    fn admit(&self, id: u64, progress: &Arc<WriteProgress>, peer: SocketAddr) -> Result<(), Refused> {
+        let mut reg = self.registry();
+        let now = self.now();
+        if self.per_request {
+            // Connections behind a proxy belong to nobody between requests.
+            // They are bounded at twice the requests in flight; past that the
+            // oldest idle one goes, which the proxy simply reopens.
+            if reg.conns.len() >= 2 * self.max_held && !reg.close_oldest_idle() {
+                return Err(Refused::Full);
+            }
+            reg.add(id, progress.clone(), None, now);
+        } else {
+            let groups = clientip::client_groups(false, &HeaderMap::new(), peer);
+            self.take_place(&mut reg, &groups)?;
+            reg.add(id, progress.clone(), Some(groups), now);
+        }
+        Ok(())
+    }
+
+    /// Behind a proxy: a request from the forwarded client in `groups`
+    /// starts on connection `id`. Returns the token that ends it.
+    fn start_request(&self, id: u64, groups: Vec<String>) -> Result<u64, Refused> {
+        let mut reg = self.registry();
+        self.take_place(&mut reg, &groups)?;
+        let now = self.now();
+        Ok(reg.set_owner(id, Some(groups), now))
+    }
+
+    fn end_request(&self, id: u64, token: u64) {
+        let mut reg = self.registry();
+        if reg.conns.get(&id).is_some_and(|c| c.token == token) {
+            let now = self.now();
+            reg.set_owner(id, None, now);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Refused {
+    /// The client holds its whole share already.
+    Share,
+    /// The listener is full and the client holds as many as anyone.
+    Full,
+}
+
+/// Who holds a listener's places. A place is a connection, or behind a proxy
+/// a request in flight; its owner is the client it is counted against, as
+/// the groups `clientip::client_groups` gives: the client itself first, and
+/// for IPv6 also its /56 and its /48. A client's holding is the largest count
+/// among its groups, so the /64s of one /48 hold as one.
+#[derive(Default)]
+struct Registry {
+    conns: HashMap<u64, Place>,
+    /// Places held per group.
+    counts: HashMap<String, usize>,
+    /// Places with an owner that is not closing.
+    held: usize,
+    next_token: u64,
+}
+
+struct Place {
+    progress: Arc<WriteProgress>,
+    owner: Option<Vec<String>>,
+    /// When the place was taken, in ms after the listener's origin.
+    since: u64,
+    token: u64,
+    /// Chosen to make room; no longer counted, and on its way out.
+    closing: bool,
+}
+
+impl Registry {
+    fn count(&self, group: &str) -> usize {
+        self.counts.get(group).copied().unwrap_or(0)
+    }
+
+    fn holding(&self, groups: &[String]) -> usize {
+        groups.iter().map(|g| self.count(g)).max().unwrap_or(0)
+    }
+
+    fn count_in(&mut self, groups: &[String]) {
+        for g in groups {
+            *self.counts.entry(g.clone()).or_insert(0) += 1;
+        }
+        self.held += 1;
+    }
+
+    fn uncount(&mut self, groups: &[String]) {
+        for g in groups {
+            if let Some(n) = self.counts.get_mut(g) {
+                *n -= 1;
+                if *n == 0 {
+                    self.counts.remove(g);
                 }
             }
         }
-        drop(close_rx);
+        self.held -= 1;
+    }
+
+    fn add(&mut self, id: u64, progress: Arc<WriteProgress>, owner: Option<Vec<String>>, now: u64) {
+        if let Some(g) = &owner {
+            self.count_in(g);
+        }
+        self.next_token += 1;
+        self.conns.insert(id, Place { progress, owner, since: now, token: self.next_token, closing: false });
+    }
+
+    fn set_owner(&mut self, id: u64, owner: Option<Vec<String>>, now: u64) -> u64 {
+        self.next_token += 1;
+        let token = self.next_token;
+        let Some(place) = self.conns.get_mut(&id) else { return token };
+        if place.closing {
+            return token;
+        }
+        let old = std::mem::replace(&mut place.owner, owner.clone());
+        place.since = now;
+        place.token = token;
+        if let Some(g) = old {
+            self.uncount(&g);
+        }
+        if let Some(g) = owner {
+            self.count_in(&g);
+        }
+        token
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some(place) = self.conns.remove(&id) {
+            if let (Some(g), false) = (place.owner, place.closing) {
+                self.uncount(&g);
+            }
+        }
+    }
+
+    /// Makes room for the client in `groups` if some group holds at least two
+    /// more places than that client's holding: the group's oldest place is
+    /// closed. Otherwise letting the client in would only make it the
+    /// biggest holder, and nothing is closed.
+    fn make_room_for(&mut self, groups: &[String]) -> bool {
+        let mine = self.holding(groups);
+        let Some((top, n)) = self.counts.iter().max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0))) else {
+            return false;
+        };
+        if mine + 2 > *n {
+            return false;
+        }
+        let top = top.clone();
+        let victim = self
+            .conns
+            .iter()
+            .filter(|(_, p)| !p.closing && p.owner.as_ref().is_some_and(|g| g.contains(&top)))
+            .min_by_key(|(_, p)| p.since)
+            .map(|(id, _)| *id);
+        match victim {
+            Some(id) => {
+                self.close(id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Behind a proxy: closes the connection that has been idle longest. A
+    /// connection whose request place was given back may still be writing
+    /// the tail of its answer; one with a write waiting, or a write in the
+    /// last second, is not idle.
+    fn close_oldest_idle(&mut self) -> bool {
+        let victim = self
+            .conns
+            .iter()
+            .filter(|(_, p)| !p.closing && p.owner.is_none() && !p.progress.writing())
+            .min_by_key(|(_, p)| p.since)
+            .map(|(id, _)| *id);
+        victim.map(|id| self.close(id)).is_some()
+    }
+
+    /// Marks a place to close and wakes its task. The task sets `abort` when
+    /// it acts on it: a connection that has become a websocket in between
+    /// keeps its graceful close.
+    fn close(&mut self, id: u64) {
+        let Some(place) = self.conns.get_mut(&id) else { return };
+        place.closing = true;
+        place.progress.evicted.store(true, Ordering::Relaxed);
+        place.progress.wake.notify_one();
+        if let Some(g) = place.owner.clone() {
+            self.uncount(&g);
+        }
+    }
+}
+
+/// Takes a connection off its listener's registry when its task ends.
+struct Listed<'a> {
+    shared: &'a Shared,
+    id: u64,
+}
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        self.shared.registry().remove(self.id);
+    }
+}
+
+async fn serve_connection<L: Accept>(
+    shared: Arc<Shared>,
+    io: TcpStream,
+    peer: SocketAddr,
+    waiting: Option<OwnedSemaphorePermit>,
+    signal_tx: watch::Sender<()>,
+    _close_rx: watch::Receiver<()>,
+) {
+    let (io, peer) = tokio::select! {
+        done = L::handshake(io, peer) => match done {
+            Some(c) => c,
+            None => return,
+        },
+        _ = signal_tx.closed() => return,
+    };
+    let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+    let progress = Arc::new(WriteProgress::new(shared.origin));
+    if let Err(why) = shared.admit(id, &progress, peer) {
+        match why {
+            Refused::Share => tracing::debug!("per-client HTTP connection limit reached; closing"),
+            Refused::Full => shared.say_full(),
+        }
+        return;
+    }
+    let _listed = Listed { shared: &shared, id };
+    drop(waiting);
+
+    limit_unsent(&io);
+
+    // The router as one tower service; each request gets the peer address
+    // the way `into_make_service_with_connect_info` gave it before.
+    let router = TowerToHyperService::new(shared.app.clone());
+    let per_request = shared.per_request.then(|| shared.clone());
+    let service = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
+        req.extensions_mut().insert(ConnectInfo(peer));
+        let held = match &per_request {
+            None => None,
+            Some(shared) => {
+                let groups = clientip::client_groups(true, req.headers(), peer);
+                match shared.start_request(id, groups) {
+                    Ok(token) => Some(RequestHeld { shared: shared.clone(), id, token }),
+                    Err(why) => {
+                        if matches!(why, Refused::Full) {
+                            shared.say_full();
+                        }
+                        return Either::Left(std::future::ready(Ok(too_many_in_flight())));
+                    }
+                }
+            }
+        };
+        let answer = hyper::service::Service::call(&router, req);
+        Either::Right(async move {
+            let res: Response<Body> = answer.await?;
+            Ok::<_, Infallible>(match held {
+                None => res,
+                // Held until hyper has taken the last of the body, or the
+                // connection is gone. The tail of a large answer may still
+                // be in hyper's and the kernel's buffers then.
+                Some(held) => res.map(|body| Body::new(HeldBody { body, _held: held })),
+            })
+        })
     });
+
+    let io = Watched { io, progress: progress.clone() };
+    let conn = shared.builder.serve_connection(TokioIo::new(io), service).with_upgrades();
+    let write_stall = shared.write_stall;
+
+    let mut conn = pin!(conn);
+    let mut signal_closed = pin!(signal_tx.closed());
+    let mut shutting_down = false;
+    loop {
+        // The sleep is worked out again whenever a stall begins (the socket
+        // wakes this task then), so the limit is counted from the stall.
+        let check_in = progress.stalled_for().map_or(write_stall, |d| write_stall.saturating_sub(d));
+        tokio::select! {
+            result = conn.as_mut() => {
+                if let Err(e) = result {
+                    tracing::debug!(error = %e, "http connection ended with an error");
+                }
+                break;
+            }
+            _ = &mut signal_closed, if !shutting_down => {
+                shutting_down = true;
+                conn.as_mut().graceful_shutdown();
+            }
+            _ = progress.wake.notified() => {
+                if progress.evicted.load(Ordering::Relaxed) {
+                    progress.abort.store(true, Ordering::Relaxed);
+                    tracing::debug!(
+                        "a full listener closed the oldest connection of the client holding the most, to make room"
+                    );
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(check_in) => {
+                if progress.stalled_for().is_some_and(|d| d >= write_stall) {
+                    tracing::debug!("http connection wrote nothing for the write limit; closing");
+                    progress.abort.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Behind a proxy, a request's place, given back when its body is done.
+struct RequestHeld {
+    shared: Arc<Shared>,
+    id: u64,
+    token: u64,
+}
+
+impl Drop for RequestHeld {
+    fn drop(&mut self) {
+        self.shared.end_request(self.id, self.token);
+    }
+}
+
+/// How much of an answer the kernel may hold unsent for one HTTP socket.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const UNSENT_LOW_WATER: i32 = 32 * 1024;
+
+/// Sets `TCP_NOTSENT_LOWAT` on an HTTP socket. Linux reports a TCP socket
+/// writable only once a third of its send buffer has drained, and on
+/// loopback, where both production listeners face their relay (Caddy, the
+/// Tor daemon), the kernel sizes that buffer at about 2.6 MB. A visitor
+/// reading steadily at 20 KB/s then went more than 30 s between writes that
+/// moved a byte, and the write limit cut them. With the mark, a write is
+/// taken only while less than `UNSENT_LOW_WATER` is waiting to be sent, and
+/// the socket is writable again as soon as it is, so steady readers of the
+/// editor bundle at 10, 20 and 30 KB/s all finished on Linux, and the kernel
+/// holds at most about that much of an unread answer (the cgroup charges it
+/// to the service). 32 KiB gave the same progress as 128 KiB in those runs:
+/// on loopback the kernel moves data in steps of up to 64 KiB either way.
+/// Bytes already in flight are not limited, so throughput is not either. It
+/// stays on the socket after a websocket upgrade, which on loopback costs
+/// nothing.
+///
+/// Linux only: it is where RÚNA is deployed. macOS's loopback behaves
+/// differently (see `a_reader_at_a_steady_modest_rate_is_never_cut`), and
+/// macOS is a development platform here.
+#[allow(unsafe_code)]
+fn limit_unsent(io: &TcpStream) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let v: libc::c_int = UNSENT_LOW_WATER;
+        // SAFETY: setsockopt on a descriptor this function borrows open, with
+        // a pointer to a live c_int and its exact size; nothing is retained.
+        let rc = unsafe {
+            libc::setsockopt(
+                io.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NOTSENT_LOWAT,
+                (&v as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            tracing::debug!(error = %io::Error::last_os_error(), "could not set TCP_NOTSENT_LOWAT");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = io;
+}
+
+/// The answer to a forwarded client past its share, or holding as many as
+/// anyone on a full listener. It closes the connection, so the proxy does
+/// not reuse one this client may be holding up.
+fn too_many_in_flight() -> Response<Body> {
+    let mut res = Response::new(Body::from("too many requests in flight from one client\n"));
+    *res.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+    let headers = res.headers_mut();
+    headers.insert(header::CONTENT_TYPE, header::HeaderValue::from_static("text/plain; charset=utf-8"));
+    headers.insert(header::CONNECTION, header::HeaderValue::from_static("close"));
+    headers.insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+    res
+}
+
+/// A response body that holds its request's place until hyper drops it,
+/// which is when hyper has taken the last of it (some may still be waiting in
+/// hyper's and the kernel's buffers) or the connection is gone.
+struct HeldBody {
+    body: Body,
+    _held: RequestHeld,
+}
+
+impl HttpBody for HeldBody {
+    type Data = <Body as HttpBody>::Data;
+    type Error = <Body as HttpBody>::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// What a connection's socket reports to its task.
+struct WriteProgress {
+    origin: Instant,
+    /// Milliseconds after `origin`, plus one, since a write has been waiting
+    /// with nothing written; zero while no write is waiting.
+    stalled_since: AtomicU64,
+    /// Set when the task gives up on the connection: the socket is then reset
+    /// on drop rather than closed, so the kernel does not keep the unsent
+    /// answer, and keep probing a client that is not reading, after the
+    /// descriptor is gone.
+    abort: AtomicBool,
+    /// Set when a full listener closes this connection to make room.
+    evicted: AtomicBool,
+    /// Milliseconds after `origin`, plus one, of the last write that moved a
+    /// byte; zero before the first.
+    wrote_at: AtomicU64,
+    /// Wakes the task when a stall begins or the connection is closed to
+    /// make room.
+    wake: Notify,
+}
+
+fn ms_since(origin: Instant) -> u64 {
+    u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX - 1) + 1
+}
+
+impl WriteProgress {
+    fn new(origin: Instant) -> Self {
+        WriteProgress {
+            origin,
+            stalled_since: AtomicU64::new(0),
+            abort: AtomicBool::new(false),
+            evicted: AtomicBool::new(false),
+            wrote_at: AtomicU64::new(0),
+            wake: Notify::new(),
+        }
+    }
+
+    fn note_write(&self, result: &Poll<io::Result<usize>>) {
+        match result {
+            Poll::Pending => {
+                let now = ms_since(self.origin);
+                if self.stalled_since.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                    self.wake.notify_one();
+                }
+            }
+            Poll::Ready(Ok(n)) if *n > 0 => {
+                self.stalled_since.store(0, Ordering::Relaxed);
+                self.wrote_at.store(ms_since(self.origin), Ordering::Relaxed);
+            }
+            Poll::Ready(_) => {}
+        }
+    }
+
+    /// Whether a write is waiting, or one moved a byte in the last second.
+    fn writing(&self) -> bool {
+        let wrote = self.wrote_at.load(Ordering::Relaxed);
+        self.stalled_since.load(Ordering::Relaxed) != 0
+            || (wrote != 0 && ms_since(self.origin).saturating_sub(wrote) < 1000)
+    }
+
+    /// How long a write has been waiting with nothing written, if one is.
+    fn stalled_for(&self) -> Option<Duration> {
+        match self.stalled_since.load(Ordering::Relaxed) {
+            0 => None,
+            since => Some(Duration::from_millis(ms_since(self.origin).saturating_sub(since))),
+        }
+    }
+}
+
+/// A connection's socket, reporting each write's progress. It stays under
+/// the connection after a websocket upgrade, where nothing reads the reports
+/// any more and it is a plain socket.
+struct Watched {
+    io: TcpStream,
+    progress: Arc<WriteProgress>,
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        if self.progress.abort.load(Ordering::Relaxed) {
+            let _ = self.io.set_zero_linger();
+        }
+    }
+}
+
+impl AsyncRead for Watched {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Watched {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.progress.note_write(&result);
+        result
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.progress.note_write(&result);
+        result
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
 }
 
 /// Resolves when the process should stop serving: `main` hands it to both
@@ -239,4 +907,41 @@ async fn hand_over(state: &crate::AppState) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     tracing::info!(rooms, "handed open rooms their tickets to the next process; stopping");
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    fn progress() -> Arc<WriteProgress> {
+        Arc::new(WriteProgress::new(Instant::now()))
+    }
+
+    /// The task sets `abort` when it acts on an eviction. Set here, it would
+    /// reach a connection that finished a websocket upgrade first, and the
+    /// websocket's close would become a reset.
+    #[test]
+    fn choosing_a_victim_does_not_mark_its_socket_for_a_reset() {
+        let mut reg = Registry::default();
+        let p = progress();
+        reg.add(1, p.clone(), None, 1);
+        assert!(reg.close_oldest_idle());
+        assert!(p.evicted.load(Ordering::Relaxed));
+        assert!(!p.abort.load(Ordering::Relaxed), "abort is the task's to set");
+    }
+
+    /// Behind a proxy, a connection with no request place may still be
+    /// writing the tail of an answer; it is not idle.
+    #[test]
+    fn a_connection_still_writing_is_not_the_idle_one_closed() {
+        let mut reg = Registry::default();
+        let writing = progress();
+        writing.note_write(&Poll::Pending);
+        let idle = progress();
+        reg.add(1, writing.clone(), None, 1);
+        reg.add(2, idle.clone(), None, 2);
+        assert!(reg.close_oldest_idle());
+        assert!(!writing.evicted.load(Ordering::Relaxed), "the older one is still writing");
+        assert!(idle.evicted.load(Ordering::Relaxed));
+    }
 }

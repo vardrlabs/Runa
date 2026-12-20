@@ -35,7 +35,7 @@ MEM_HIGH=${RUNA_MEM_HIGH:-1700M}
 LOG_MB=${RUNA_LOG_MB:-400}
 MAX_ROOMS=${RUNA_ROOMS:-512}
 MAX_PEERS=${RUNA_PEERS:-32}
-MAX_CONNS=${RUNA_CONNS:-200}
+MAX_CONNS=${RUNA_CONNS:-184}
 QUEUE_KB=${RUNA_QUEUE_KB:-2048}
 
 # A neighbouring service to health-check at the end. Empty = skip. Set it
@@ -213,6 +213,11 @@ if [ "$ONION" = "1" ]; then
       echo "HiddenServicePort 80 127.0.0.1:${ONION_PORT}"
       echo "HiddenServiceExportCircuitID haproxy"
       [ "$1" = "pow" ] && echo "HiddenServicePoWDefensesEnabled 1"
+      # At most 64 streams at once on one circuit, and a circuit that asks for
+      # more is torn down. A Tor Browser opens at most six HTTP connections to
+      # one site and a websocket per open room, so a visitor is far below it.
+      echo "HiddenServiceMaxStreams 64"
+      echo "HiddenServiceMaxStreamsCloseCircuit 1"
       true
     } | sudo tee "$CONF" >/dev/null
   }
@@ -278,24 +283,30 @@ $SSH "MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
     # The worst case the kept values allow, by the closed form in DEPLOY.md
     # (Config::worst_case_bytes), against the MemoryHigh this deploy installs.
     # A file from an older deploy can allow far more than the unit's cap.
-    awk -F= -v high="$MEM_HIGH" '
+    awk -F= -v high="$MEM_HIGH" -v onion="$ONION" '
       { v = $2; gsub(/["\047]/, "", v) }
       /^RUNA_MAX_TOTAL_LOG_MB=/ { log_mb = v }
       /^RUNA_MAX_CONNECTIONS=/  { conns = v }
       /^RUNA_MAX_ROOMS=/        { rooms = v }
       /^RUNA_MAX_QUEUE_KB=/     { queue = v }
       /^RUNA_MAX_FRAME=/        { frame = v }
+      /^RUNA_MAX_HTTP_CONNECTIONS=/ { http = v }
+      /^RUNA_ONION_BIND=/       { if (v != "") listeners = 2 }
       END {
         if (log_mb == "") log_mb = 512
         if (conns == "")  conns = 1024
         if (rooms == "")  rooms = 512
         if (queue == "")  queue = 4096
         if (frame == "")  frame = 1048576
+        if (http == "")   http = 128
+        if (http < 8)     http = 8
+        if (listeners == "") listeners = (onion == "1") ? 2 : 1
         fk = frame / 1024
         if (queue < 2 * fk) queue = 2 * fk
         tombs = 64 * rooms
         if (tombs < 65536) tombs = 65536
-        worst = 57 + 1.4 * log_mb + conns * (queue + 3 * (fk + 8)) / 1024 + tombs * 160 / 1048576
+        http_mb = listeners * http * 416 / 1024
+        worst = 57 + 1.4 * log_mb + conns * (queue + 3 * (fk + 8)) / 1024 + tombs * 160 / 1048576 + http_mb
         n = substr(high, 1, length(high) - 1) + 0
         if (substr(high, length(high)) == "G") n *= 1024
         printf "  kept values allow about %d MiB at worst; MemoryHigh is %s\n", worst, high
