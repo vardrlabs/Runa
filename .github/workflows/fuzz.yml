@@ -1,10 +1,12 @@
 name: fuzz
 
 # Started by hand from the Actions tab (Run workflow), never on a timer. A run
-# takes about 45 minutes, 40 of them fuzzing, which on a weekly schedule was
+# takes about 80 minutes, 75 of them fuzzing, which on a weekly schedule was
 # most of a month's free CI minutes for a parser that has never had anything
 # to find. Run it after touching anything a target covers: frame parsing,
-# room names, log compaction, the room-creation body, epochs, or eviction commits.
+# room names, log compaction, the room-creation body, epochs, eviction
+# commits, log replay, the room's sending budget, the purge cohort, removal
+# commit checks, or restart tickets.
 on:
   workflow_dispatch:
 
@@ -60,3 +62,8 @@ jobs:
           cargo +nightly fuzz run create_body     -- -max_total_time=900
           cargo +nightly fuzz run epoch_advance   -- -max_total_time=300
           cargo +nightly fuzz run evict_commit    -- -max_total_time=300
+          cargo +nightly fuzz run replay_step     -- -max_total_time=300
+          cargo +nightly fuzz run room_budget     -- -max_total_time=300
+          cargo +nightly fuzz run purge_cohort    -- -max_total_time=300
+          cargo +nightly fuzz run check_commit    -- -max_total_time=300
+          cargo +nightly fuzz run restart_ticket  -- -max_total_time=300
