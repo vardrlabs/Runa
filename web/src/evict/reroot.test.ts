@@ -27,6 +27,7 @@ import {
   newPassWayIn,
   wayFragment,
   wipeWayIn,
+  wayInHolds,
   type WayIn,
 } from "./reroot";
 
@@ -65,6 +66,22 @@ describe("a new way into a room", () => {
     expect(w.secret.every((x) => x === 0)).toBe(true);
     expect(w.phrase).toBe("");
   });
+});
+
+describe("a member's check of a new passphrase", () => {
+  it("refuses a patterned or common passphrase that the old estimate passed", async () => {
+    for (const phrase of ["aaa aaaa aaaaa aaaaaa aaaaaaa", "qwe rty uio asd fgh", "P@ssw0rd!"]) {
+      const way = await newPassWayIn(phrase);
+      expect(await wayInHolds(way, "pass"), phrase).toBe(false);
+      wipeWayIn(way);
+    }
+  }, 30_000);
+
+  it("takes one Generate made", async () => {
+    const way = await newPassWayIn("bulk cloak cupcake disengage emptier");
+    expect(await wayInHolds(way, "pass")).toBe(true);
+    wipeWayIn(way);
+  }, 30_000);
 });
 
 describe("the wrap payload", () => {

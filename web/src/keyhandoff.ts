@@ -38,25 +38,58 @@ function keyState(): KeyState | null {
     : null;
 }
 
+/// What this page last saved in the tab's state for an everyday room, so it
+/// can be put back on a history entry that lost it (see `takeRoomKey`).
+let saved: KeyState | null = null;
+
+/// The fragment the page was opened with, until the route has read it. This
+/// module loads as the page starts, before anything in it can be clicked.
+let openingHash: string | null = window.location.hash;
+
 /// The key for the room at `/r/<roomIdHex>`, from wherever it is: a handoff,
 /// the address (which this then clears), or the tab's saved state. Undefined
 /// if there is none: a highest-security room after a refresh, say.
+///
+/// A key in the address is taken when the page opens, or later only if the
+/// tab holds no key for this room (someone pasting the full link into the
+/// address of a "missing its key" page). Once a room is open, the route is
+/// read again on every navigation within the page, and a link in the
+/// document can cause one: clicking `[x](#k=...)` used to swap in the
+/// writer's key and drop the one this tab had saved, so the next refresh
+/// said the link was missing its key. Now a key the tab already holds always
+/// wins, the address is cleaned, and the saved key is put back on the new
+/// history entry, which the browser creates without any state.
 export function takeRoomKey(roomIdHex: string): string | undefined {
   const hash = window.location.hash;
-  if (hash.startsWith("#k=")) {
+  const here = window.location.pathname + window.location.search;
+  const opening = openingHash !== null && hash === openingHash;
+  openingHash = null;
+  const held = heldKey(roomIdHex);
+  if (hash.startsWith("#k=") && (opening || held === undefined)) {
     // Out of the address bar before anything else runs. Whatever this tab
     // had saved is dropped too: the room has not said yet whether it may be
     // kept, and `applySecurityLevel` puts it back if so.
-    history.replaceState(null, "", window.location.pathname + window.location.search);
+    history.replaceState(null, "", here);
     current = { roomIdHex, fragment: hash };
+    saved = null;
     return hash;
   }
-  if (current && current.roomIdHex === roomIdHex) return current.fragment;
-  const saved = keyState();
-  if (saved && saved.runaRoom === roomIdHex) {
-    current = { roomIdHex, fragment: saved.runaKey };
-    return saved.runaKey;
+  if (held === undefined) return undefined;
+  current = { roomIdHex, fragment: held };
+  const keep = saved && saved.runaRoom === roomIdHex ? saved : null;
+  const stateLost = keep !== null && keyState()?.runaKey !== keep.runaKey;
+  if (hash !== "" || stateLost) {
+    history.replaceState(keep ?? history.state ?? null, "", here);
   }
+  return held;
+}
+
+/// The key this tab holds for the room, in memory or in its saved state.
+function heldKey(roomIdHex: string): string | undefined {
+  if (current && current.roomIdHex === roomIdHex) return current.fragment;
+  const state = keyState();
+  if (state && state.runaRoom === roomIdHex) return state.runaKey;
+  if (saved && saved.runaRoom === roomIdHex) return saved.runaKey;
   return undefined;
 }
 
@@ -75,9 +108,11 @@ export function applySecurityLevel(
 ): void {
   const here = window.location.pathname + window.location.search;
   if (level === "everyday") {
-    history.replaceState({ runaRoom: roomIdHex, runaKey: fragment } satisfies KeyState, "", here);
-  } else if (keyState()) {
-    history.replaceState(null, "", here);
+    saved = { runaRoom: roomIdHex, runaKey: fragment };
+    history.replaceState(saved satisfies KeyState, "", here);
+  } else {
+    saved = null;
+    if (keyState()) history.replaceState(null, "", here);
   }
 }
 

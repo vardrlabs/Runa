@@ -661,7 +661,7 @@ describe("EpochCoordinator", () => {
     expect(await sameKey(a.keyring.keyFor(1)!, d.keyring.keyFor(1)!)).toBe(true);
   });
 
-  it("a bystander lets a matching handover stand in for its own", async () => {
+  it("a bystander keeps its own handover when it sees a matching one, and drops it once the newcomer reads (audit J3)", async () => {
     const { hub, peers } = await room(3);
     const [a, b, c] = peers;
     leave(hub, c);
@@ -675,6 +675,26 @@ describe("EpochCoordinator", () => {
     hub.captured = null;
     await b.coord.receive(fromA.h, 1, a.id, fromA.body);
     expect(b.statuses).not.toContain("refused");
+    // b cannot open a's wrap, so it cannot tell whether it opens: its own
+    // handover still goes out when its turn comes.
+    hub.captured = [];
+    hub.now += 60_000;
+    await b.coord.tick();
+    expect(hub.captured.map((f) => f.from)).toEqual([b]);
+    hub.captured = null;
+    // A frame under the root key proves nothing, so e is still handed the
+    // keys; one from f under the room's key shows f holds them, so f's turn
+    // is dropped.
+    const e = await makePeer(hub);
+    arrive(hub, e);
+    b.coord.memberReads(e.id, 0);
+    hub.captured = [];
+    hub.now += 60_000;
+    await b.coord.tick();
+    expect(hub.captured.map((f) => f.from)).toEqual([b]);
+    const f = await makePeer(hub);
+    arrive(hub, f);
+    b.coord.memberReads(f.id, 1);
     hub.captured = [];
     hub.now += 60_000;
     await b.coord.tick();
@@ -787,11 +807,27 @@ describe("EpochCoordinator and re-roots (amendment K)", () => {
     const { hub, peers } = await room(3);
     const [a, b, c] = peers;
     leave(hub, c);
-    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw);
+    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw, [a.id, b.id]);
     hub.now += LEAVE_GRACE_MS * 2;
     await tickAll(hub);
     expect(hub.epoch).toBe(0);
     expect(a.statuses.at(-1)).toBe("ok");
+  });
+
+  it("keeps the departure of a member the re-root handed the new way in to, and steps at its deadline (audit J1)", async () => {
+    const { hub, peers } = await room(4);
+    const [a, b, c, d] = peers;
+    // C was handed the new root and left before it was applied here; D was
+    // not handed it.
+    leave(hub, c);
+    leave(hub, d);
+    for (const p of [a, b]) p.coord.reRooted(null, [a.id, b.id, c.id]);
+    hub.now += LEAVE_GRACE_MS - 1;
+    await tickAll(hub);
+    expect(hub.epoch).toBe(0);
+    hub.now += 1;
+    await tickAll(hub);
+    expect(hub.epoch).toBe(1);
   });
 
   it("does not count a removed peer's departure", async () => {
@@ -808,7 +844,7 @@ describe("EpochCoordinator and re-roots (amendment K)", () => {
   it("does not count the key a re-root cut out when its departure arrives later", async () => {
     const { hub, peers } = await room(3);
     const [a, b, c] = peers;
-    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw);
+    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw, [a.id, b.id]);
     leave(hub, c);
     hub.now += LEAVE_GRACE_MS * 2;
     await tickAll(hub);
@@ -818,7 +854,7 @@ describe("EpochCoordinator and re-roots (amendment K)", () => {
   it("counts the departure of a key a re-root cut out once that key has joined again (review M-1)", async () => {
     const { hub, peers } = await room(3);
     const [a, b, c] = peers;
-    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw);
+    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw, [a.id, b.id]);
     // Given the new link, c comes back: the server announces it.
     const view = hub.members().find((m) => m.peerId === c.id)!;
     for (const p of [a, b]) p.coord.memberJoined(view, true);
@@ -831,7 +867,7 @@ describe("EpochCoordinator and re-roots (amendment K)", () => {
   it("still does not count it when the key only reappears in a roster refresh", async () => {
     const { hub, peers } = await room(3);
     const [a, b, c] = peers;
-    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw);
+    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw, [a.id, b.id]);
     const view = hub.members().find((m) => m.peerId === c.id)!;
     for (const p of [a, b]) p.coord.memberJoined(view);
     leave(hub, c);

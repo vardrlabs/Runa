@@ -133,6 +133,46 @@ describe("where an unlisted room's key goes", () => {
   });
 });
 
+describe("a link inside the page", () => {
+  const ATTACK = "#k=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&s=AAAAAAAAAAAAAAAAAAAAAA";
+
+  // A fragment link in the document, clicked, is a navigation within the
+  // page: the browser makes a new history entry (with no state) and the route
+  // is read again. The key the tab already holds must survive it.
+  it("does not replace the key an open room holds, and keeps it for a refresh", async () => {
+    const page = await load();
+    page.openUnlistedRoom(ID, KEY);
+    page.applySecurityLevel(ID, KEY, "everyday");
+    location.hash = ATTACK;
+    // As in a browser, the navigation made a new entry, which has no state.
+    expect(history.state ?? null).toBeNull();
+    expect(page.takeRoomKey(ID)).toBe(KEY);
+    expect(location.href).not.toContain("#k=");
+    const afterRefresh = await load();
+    expect(afterRefresh.takeRoomKey(ID)).toBe(KEY);
+  });
+
+  it("does not replace a key that arrived in the address either", async () => {
+    history.replaceState(null, "", `/r/${ID}${KEY}`);
+    const page = await load();
+    expect(page.takeRoomKey(ID)).toBe(KEY);
+    page.applySecurityLevel(ID, KEY, "highest");
+    location.hash = ATTACK;
+    expect(page.takeRoomKey(ID)).toBe(KEY);
+    expect(location.href).not.toContain("#k=");
+    expect(history.state).toBeNull();
+  });
+
+  it("still lets a tab with no key for the room take one pasted into the address", async () => {
+    history.replaceState(null, "", `/r/${ID}`);
+    const page = await load();
+    expect(page.takeRoomKey(ID)).toBeUndefined();
+    location.hash = KEY;
+    expect(page.takeRoomKey(ID)).toBe(KEY);
+    expect(location.href).not.toContain("#k=");
+  });
+});
+
 describe("which level a member applies", () => {
   it("is the sealed config's, when it opens", () => {
     expect(securityLevelOf({ level: "everyday" })).toBe("everyday");

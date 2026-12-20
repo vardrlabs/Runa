@@ -230,7 +230,13 @@ export class ShredMachine {
       alg: this.identity.alg,
       sig: "",
     };
+    const frozen = this.frozen;
     vote.sig = await signObject(this.identity, { ...vote });
+    // Signing waits, and a cancel and a new request can be handled meanwhile.
+    // A ballot signed for a request that is no longer the open one is neither
+    // counted nor sent: it used to be counted in whichever request was open
+    // by then, which this member never saw.
+    if (this.frozen !== frozen || !this.isOpen()) return null;
     // The voter's own machine must count its own ballot immediately,
     // otherwise a two-peer unanimous request approves on one side while
     // stalling on the other.
@@ -350,9 +356,29 @@ export class ShredMachine {
       this.hooks.onVoteRejectedByGuard("voter-key-mismatch");
       return;
     }
+    const frozen = this.frozen;
     const ok = await verifyObject({ ...vote }, rosterEntry.pubkey);
     if (!ok) {
       this.hooks.onVoteRejectedByGuard("bad-signature");
+      return;
+    }
+    // The checks above were made against the request open when the frame
+    // arrived, and the signature check waits. A cancel and a new request
+    // handled meanwhile used to have this vote counted in the new request,
+    // which the voter never saw. It counts only if the same request is still
+    // open and the voter has not voted in it since.
+    // Both are what honest use produces when a vote crosses a cancel, so
+    // they report the same quiet codes as a vote that arrives late.
+    if (this.frozen !== frozen) {
+      this.hooks.onVoteRejectedByGuard("unknown-request");
+      return;
+    }
+    if (!this.isOpen()) {
+      this.hooks.onVoteRejectedByGuard(`state-${this.state}`);
+      return;
+    }
+    if (this.votes.has(voterKey)) {
+      this.hooks.onVoteRejectedByGuard("duplicate-vote");
       return;
     }
     this.unreachable.delete(voterKey);

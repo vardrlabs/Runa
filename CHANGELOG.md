@@ -22,20 +22,25 @@ as before. If you run a server, please pass this on to the people who use it.
 
 ### Added
 
-- **Highest-security rooms change their key when someone leaves.** Once a
-  person has been gone for a minute (ten minutes during a server restart, so
-  everyone can reconnect), the person who has been in the room longest draws a
-  new secret and hands it to each remaining member under a key agreed with that
-  member alone. What is written afterwards is under a key the person who left
-  never receives, so they can no longer read along quietly from ciphertext. They
-  can still come back with the link, visibly, like anyone else. Someone who joins
-  later is handed the secrets by a member who is present and reads the whole
-  history. Everyday rooms keep their promise that the link opens them later, so
-  they do not rotate on a departure. The design and its limits are in
-  `docs/THREAT_MODEL.md` and `docs/PROTOCOL.md` amendment J. A tab still
-  running an earlier version can't be handed the new key, so once a room's key
-  has changed the server turns it away. The older page doesn't say why; it keeps
-  trying to connect until it is reloaded.
+- **Highest-security rooms change their key when someone leaves.** Once a person
+  has been gone for a minute (ten minutes during a server restart, so everyone
+  can reconnect), the person who has been in the room longest draws a new secret
+  and hands it to each remaining member under a key agreed with that member
+  alone. What is written afterwards is under a key the person who left never
+  receives, so they can no longer read along quietly from ciphertext. That holds
+  for someone who leaves straight after a change of link they were part of, too,
+  even if they close the tab before everyone else has applied it. They can still
+  come back with the link, visibly, like anyone else. A key change, or a change
+  of link, still lands for everyone when the person who sent it closes their tab
+  straight afterwards. Someone who joins later is handed the secrets by a member
+  who is present and reads the whole history. The members hand them over in
+  turn, ten seconds apart, until one of them sees that the newcomer can read the
+  room, so one member can't keep a newcomer out by handing them something that
+  doesn't open. Everyday rooms keep their promise that the link opens them
+  later, so they do not rotate on a departure. The design and its limits are in
+  `docs/THREAT_MODEL.md` and `docs/PROTOCOL.md` amendment J. A tab still running
+  an earlier version can't be handed the new key; this server turns such tabs
+  away in any case, as the note at the top of this release says.
 - **People can be removed from a room, and a room's link can be changed.**
   Everyone else in the room has to agree, and any one of them can refuse; the
   server checks that everyone agreed too. The person being removed isn't asked.
@@ -219,6 +224,20 @@ as before. If you run a server, please pass this on to the people who use it.
   as busy. A vote that has expired, been refused or been approved now stays
   that way, a request that a tab refuses leaves its last vote as it was, and an
   answer clicked after the deadline casts nothing.
+- **An approval for one shred request could be counted in the next one.** A
+  tab checks an incoming vote against the request it has open, then checks the
+  vote's signature, and only then counts it. From 0.2.0-rc.2 through 0.5.5 it
+  counted the vote in whatever request was open once the signature check
+  finished. If the person asking cancelled and asked again while that check
+  was running, an approval someone gave the first request was counted in the
+  second, which they never saw. A tab's own answer had the same gap while it
+  was being signed. The window is the time one signature check takes, well
+  under a millisecond, and I could only make it happen by holding the check
+  open in a test. Each tab still needs everyone's approval before it wipes its
+  own copy, and the server still waits for every member before it drops the
+  room. A vote now counts only if the request it was checked against is still
+  the open one and still open, and an answer signed for a request that has
+  since closed is neither counted nor sent.
 - **Shred asks everyone in the room, and nobody can choose a lower bar.** From
   0.2.0-rc.2 through 0.5.4 the person asking could choose MAJORITY (more than
   half) or THRESHOLD (two-thirds) instead, and both counted each connection as
@@ -254,12 +273,160 @@ as before. If you run a server, please pass this on to the people who use it.
   type to know what to store, so it learns when someone wrote, to the nearest
   400 ms, and someone watching the connection both ways can tell the same from
   the server's acknowledgements. Any update larger than about 508 bytes, a big
-  paste or a merged backlog, still goes out larger, so its size shows. If you
-  leave the room, typing that hasn't gone out yet is dropped: up to 400 ms
-  waiting for its tick, plus anything still queued because the connection was
-  down or a key hadn't arrived. Tabs on 0.5.4 and earlier read the padded
+  paste or a merged backlog, still goes out larger, so its size shows. One
+  over about 1 MiB goes out in parts, one part at a tick, and a tick where the
+  send rate limit holds the next part back carries the cursor or cover. Before
+  I fixed that, a part could wait out the limit and leave between ticks, with
+  the ticks it waited through sending nothing. The member who takes the
+  room's snapshots also used to take one early after about 2,000 keystrokes,
+  and the timing of that snapshot gave the count away. With Steady on it now
+  counts the edits the room stored, which anyone watching sees go out anyway.
+  If you leave the room, typing that hasn't gone out yet is dropped: up to 400
+  ms waiting for its tick, plus anything still queued because the connection
+  was down or a key hadn't arrived. Tabs on 0.5.4 and earlier read the padded
   frames as usual. The threat model and the button's tooltip now say exactly
   this.
+- **A few tens of kilobytes of markdown could freeze everyone's tab.** Some
+  shapes of markdown take time that grows with the square of their length to
+  parse: long runs of `*_`, big tables, lazy block quotes, deep lists. The
+  preview drew the whole document on the page's own thread 150 ms after every
+  change, with no limit, so any member could paste text that froze every
+  other member's tab: 50 KB for about 7 seconds, 100 KB for about 40, and
+  again on every later edit by anyone and on every join. A frozen tab can't
+  answer a vote, so this also stopped people from removing the member doing
+  it. Nothing was read or changed. The preview now draws in a Web Worker, with
+  the same pipeline and the same sanitiser running inside it, so only
+  sanitised HTML comes back to the page. A render that takes longer than 1.5
+  seconds is stopped and the worker replaced; the preview keeps the last
+  version it could draw and says the document has become too complex to
+  preview, and the editor and the votes keep working. The time limit bounds
+  the work but not the HTML that comes back, and 40 KB of markdown can come to
+  100 MB of HTML in about a second, so past 16 million characters the preview
+  also keeps the last version and says the document is too large to preview.
+  A worker that doesn't load in time, on a slow network or a busy phone, is
+  tried again after 2, 8 and 30 seconds, and then the preview offers a button
+  to try again, rather than waiting for someone to edit. The preview used to
+  draw only once edits paused for 150 ms, so while anyone kept typing it
+  didn't draw at all; now, while edits keep arriving, it also asks for a
+  render at least once a second. A render already under way finishes first, so
+  on a document that takes close to the 1.5 second limit to draw, the preview
+  moves about every 1.5 seconds. The PDF export no longer prints what the
+  preview shows, which can be behind the editor: at the click it draws the
+  text in the editor through the same worker, with the same time limit, size
+  limit and sanitiser, and prints that render. When the text can't be drawn,
+  because it is too complex or too large or the worker failed, the export says
+  so and prints nothing, because a PDF of an older version would quietly leave
+  out every later edit; Markdown export still writes what is in the editor. In
+  two Chromium tabs on my machine the longest stall on the other member's tab
+  went from 7.3 seconds to under 100 ms for 50 KB. The pipeline has drawn on
+  the page's thread since 0.2.0.
+- **A link in the document could act on the room's tab.** The preview stopped
+  only links to other sites. A link to a fragment, such as
+  `[Open the appendix](#k=...)`, was a navigation within the page, and the page
+  read a key out of the address again: the writer's key replaced the one the tab
+  held, and the key an everyday room keeps for a refresh was dropped, so the
+  next refresh said the link was missing its key. A link to a path on this
+  server, such as another room's link, took the tab out of the room without
+  asking. Any member could write either, and it took one click by someone else.
+  Nothing was read or sent anywhere, and the open session carried on with the
+  right key. Now every link in the preview goes through one place: a fragment
+  link does nothing and never touches the address, a path on this server opens
+  in a new tab after a question that names it, and another site opens in a new
+  tab after the question the page has always asked. A Cmd- or Ctrl-click on a
+  link in the editor used to skip that question, and it goes through the same
+  place now, with its address exactly as written. The pages the PDF export lays out on screen, for the few seconds
+  before and after the print dialog, held a second copy of the links that
+  skipped all of this, and nothing in them can be clicked now. As a second line,
+  once a tab holds a room's key, a key that turns up in its address later is
+  cleared and ignored, and the key an everyday room saved is put back. The
+  fragment case affected 0.5.0 through 0.5.4; the path case every release since
+  0.2.0.
+- **A server could end a room early by saying it had been extended.** When
+  someone extends a room, the server tells every page how long is left, and
+  from 0.2.0-rc.2 through 0.5.5 the page took that figure as it came. One
+  extension message saying a second was left ended a day-long room a second
+  later on every open page, wiping each page's copy, with no warning, and the
+  status line even said the room had been extended. The page compares the
+  expiry a server reports on joining with the one sealed in the room's
+  encrypted config, and warns if the server claims less, but this message
+  never went through that check. An idle room's window was open to the same
+  trick, and so was the report on joining: an idle room's window was never
+  compared with the sealed one, and a server that left out the room's age
+  skipped the comparison for a timed room. Now an extension can only move
+  the expiry later. One that would end the room sooner than the page already
+  knows it ends, shrink an idle window or name another kind of expiry
+  changes nothing and shows the same warning, and so does a report on
+  joining that shrinks an idle window, leaves out the room's age, or, on a
+  reconnect, takes time off what the page already knew was left. A report on
+  reconnecting that left out the room's sealed config, or sent one that
+  wouldn't open, could also change the kind of expiry and end the room a
+  second later. The page now checks such a report against the sealed config
+  it already holds, keeps that config and the kind of expiry, and shows the
+  warning. On a page's very first join without a sealed config, the server's
+  figures are all there is, and the page takes them. Allowing for
+  network delay, the page accepts a figure up to 30 seconds short without
+  warning, but it never moves the expiry earlier for it. A server that runs
+  the room can still delete it whenever it likes, which the threat model
+  already said. What it can't do any more is pass off an early end as the
+  room's own expiry. Nothing in a room was exposed. The status line also
+  said "EXTENDED +1470m" for a half-hour extension of a day-long room, because
+  it was handed the room's whole lifetime, and it now shows what was added.
+- **One stray piece of a large update could stop a room from ever cleaning up
+  its history.** An update bigger than one message travels in parts, and each
+  page waits for all of them before it applies it. From 0.5.0 through 0.5.5 a
+  page gave up an update whose parts stopped arriving after two minutes, and
+  forgot where in the room's history those parts sat, so it never counted
+  them as read. Its count of what it had read then stopped there for good:
+  no snapshot covered anything after it, the server never trimmed the
+  history, and the history grew until the room refused every edit, which
+  takes hours to days. A tab closed halfway through sending a big paste was
+  enough, with nobody doing anything wrong, and it lasted as long as the
+  room did. The same code let one member hide another member's large paste
+  from everyone else: a page kept at most 32 unfinished updates and dropped
+  the oldest first, so 32 small unfinished pieces sent between the parts of
+  someone's paste made every page drop it, and do it again on every reload.
+  The person who pasted saw it on their own screen and nobody else did.
+
+  Now a page that gives up an update doesn't count it straight away. It asks
+  the server for the history again from the update's first part, because the
+  rest may well be there. Only an update that runs out a second time after
+  the server has answered, or that the answer brought nothing more of, is
+  counted as read. That loses nothing the page could have had: it has just
+  read what the history holds of the update, and nobody can read half of
+  one. An ask counts as answered only once the server has replayed the
+  history from the update's first part to past its last. A snapshot doesn't
+  count, because a page can't tell one sent in answer from one passed on as
+  it was taken. Time the page
+  spent offline, frozen in the background or asleep doesn't count toward
+  giving up, and it doesn't count anything while it is waiting for a key.
+  Once a page has counted an update, a part it has already counted is
+  ignored, and a part at a new place in the history asks for the history at
+  most once more, from that part on. A page asks again at most every 10
+  seconds and at most six times in any ten minutes, so nobody can keep pages
+  replaying the history by sending pieces. The page sending a large update now sends every part again whenever
+  it reconnects, and starts again from the first part when more than 100
+  seconds passed since its previous part went out, measured on whichever of
+  its clocks moved further, which covers a laptop that slept with the
+  connection up. A page now keeps at most four unfinished updates from any
+  one connection, dropping that connection's own oldest first, and when it
+  has to drop one to stay inside its memory limit it takes it from whoever
+  holds the most, so one connection's unfinished pieces can't push out
+  someone else's update. Someone holding many connections at once still
+  could. The memory limit now counts each unfinished update's list of parts
+  as well as the data. A page also no longer waits for every update to
+  finish before it takes a snapshot, since the snapshot already stops short
+  of an unfinished one. Nothing in a room was exposed.
+
+  A page also used to put an update together from any parts that carried
+  its id, whoever sent them. A member who had read the first part of someone
+  else's paste could send a part of their own under the same id, or a whole
+  fake message first, and every other page then pieced together garbage or
+  threw the real parts away. A page now puts an update together only from
+  parts sent by the same connection. A tab from 0.5.5 or earlier sent only
+  the parts it had left after a reconnect, which this version can't piece
+  together, but this server turns such tabs away (see the note at the top of
+  this release), so every tab in a room sends every part again when it
+  reconnects, and its pastes arrive.
 - **Requests to the API are held to a size and a deadline.** A request body
   can now be at most 80 KiB, which still fits the largest restart ticket, and
   once its headers are in, every `/api` request has ten seconds for its body to
@@ -542,16 +709,40 @@ as before. If you run a server, please pass this on to the people who use it.
   since 23 November, and that check has to be green to mean anything. The
   bump brings `form_urlencoded` 1.2.3 with it, which the server does use to
   read query strings.
-- **The passphrase strength check gave credit for repetition.** A shared
-  room's passphrase has to reach 50 bits by the check's estimate. It counted
-  every word of letters as 11 bits, so one short word typed five times passed,
-  and a phrase with any other character was scored as if each character were
-  new, so a repeated pattern passed too. Now a word counts once however often
-  it appears and only from three letters up, a pattern repeated end to end
-  counts once, and a character that appears again adds almost nothing.
-  Generate draws five different words, so what it makes always passes. The
-  check runs when a room is made and when a new passphrase is chosen for it,
-  so a passphrase a room already uses keeps working.
+- **The passphrase strength check gave credit for repetition and for
+  obvious patterns.** A shared room's passphrase has to reach 50 bits by the
+  check's estimate. From 0.2.0-rc.2 through 0.5.5 it counted every word of
+  letters as 11 bits, as if each had been drawn from the 2048-word list
+  Generate uses, so one short word typed five times passed, and so did
+  "aaa aaaa aaaaa aaaaaa aaaaaaa", "qwe rty uio asd fgh" and "one two three
+  four five". A phrase with any other character was scored as if every
+  character were new and random, so a repeated pattern passed, and so did
+  "P@ssw0rd!", "Summer2024!", "1qaz2wsx3edc", "the_cat_sat_on_the_mat",
+  "Butterfly2024!" and "John_F_Kennedy_1963". Now only a word from Generate's
+  list is worth 11 bits, and a word counts once however often it appears. Any
+  other word of letters counts as a dictionary word someone chose, 8 bits at
+  three letters and 10 from four to twelve, and a longer run of letters counts
+  as words typed without spaces, at 1.5 bits a letter. The check also knows a
+  set of patterns and gives each of them little: a piece repeated end to end,
+  runs like "abc" or "321", walks along the keyboard and two of them woven
+  together ("q1w2e3r4"), a word that only extends another one in the phrase,
+  number words, years, and a short list of common password words with
+  capitals, l33t spellings and digits or symbols around them. When a phrase's
+  pieces look like words, it also scores it with the words pulled apart at
+  marks, underscores, capitals and digits, and keeps the lower score. It reads
+  full-width letters as ordinary ones for the estimate, and keeps the lower of
+  that score and the score of what was typed. It's still an estimate
+  without a full dictionary. A famous phrase of ordinary words can pass, and
+  so can a phrase with pieces that don't look like words to it, such as a name
+  in mixed case or an abbreviation beside a single word, or a l33t spelling of
+  a word that isn't on either list. A random password of small letters and
+  digits alone is refused more often than one with capitals, about one in ten
+  at 16 characters. The threat model says exactly what the check counts and
+  what it can't see. Generate draws five different words from its list, so
+  what it makes always scores 55 and passes. The check runs when a room is
+  made, and in this release also when a new passphrase is chosen for a room
+  and when each member checks that new passphrase, so a passphrase a room
+  already uses keeps working.
 - **serde_json 1.0.157 and ed25519-dalek 3, clear of four advisories
   published in December 2026.** RUSTSEC-2026-0650 lets a crafted document
   overflow the stack when it is parsed into a `serde_json::Value`. The server

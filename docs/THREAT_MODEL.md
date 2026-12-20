@@ -50,12 +50,20 @@ What can be done, and what RÚNA does:
 - Zero third-party script origins. No CDN, no analytics, no hosted fonts.
 - Strict CSP with `script-src 'self' 'wasm-unsafe-eval'`: scripts only from
   this origin, WebAssembly allowed to compile because Argon2id needs it, `eval`
-  still forbidden, and Subresource Integrity on every asset.
+  still forbidden, and Subresource Integrity on every script and stylesheet
+  the HTML names. **Honest limit:** what the page's own script loads later,
+  the two worker scripts (Monaco's and the preview's) and the chunks it
+  imports on demand, comes from the same origin under the same CSP but
+  without an integrity check: browsers offer none for a worker, and this
+  build does not use import-map integrity for the chunks. A server that can
+  change those files can change the HTML too, so this adds nothing to what
+  the limit above already concedes.
 - Trusted Types enforced, with the policy allow-list naming only `default` and
   the nine policies monaco-editor creates. **Honest limit:** the `default`
   policy's `createHTML` is a pass-through compatibility shim for Monaco's own
   DOM writes. It is not a sanitiser. The control that protects document
-  content is `rehype-sanitize` in `web/src/render/pipeline.ts`. What the
+  content is `rehype-sanitize` in `web/src/render/pipeline.ts`, which runs
+  inside the preview's worker, so only sanitised HTML reaches the page. What the
   `default` policy does enforce is `createScriptURL`, which is restricted to
   same-origin URLs.
 - Reproducible builds, with the SHA-256 of the release bundle published in the
@@ -246,6 +254,11 @@ What that buys is narrow, so here it is exactly:
   away.
 - **It gives no backward secrecy.** A departed peer keeps everything they saw
   while they were there.
+- **A removal or link change does not excuse anyone from it.** A change of
+  link starts the key again, which cuts out everyone who had already left.
+  Someone who was handed the new link by that change and leaves straight
+  after it, even before everyone else has finished applying it, still counts
+  as a departure, and the key changes again a minute later.
 - **Everyday rooms do not rotate when someone leaves.** An everyday room
   promises that its link opens it later, and a rotated room cannot keep that
   promise: what was written after a rotation can be opened only through someone
@@ -278,7 +291,13 @@ What that buys is narrow, so here it is exactly:
 A peer who joins after a rotation still gets the whole history. A member who is
 present hands them the secrets drawn since the room began, and they derive each
 key from their own link or passphrase. Until that happens, the room shows them
-that it is waiting for a member.
+that it is waiting for a member. Every member hands them over in turn, ten
+seconds apart, until someone receives a frame the newcomer sealed under the
+room's current key, so one member cannot keep a newcomer out by sending them a
+handover that does not open: the newcomer shows that one as refused, and the
+next member's lets them in. A newcomer whose tab sends nothing at all, in a big
+room, is handed the secrets once by each member, which costs bandwidth and
+nothing else.
 
 Every rotation is signed, and it carries a confirmation value that each
 recipient recomputes from the key it derived. A peer who hands different
@@ -497,7 +516,7 @@ serves bad JavaScript.
 | That a room exists and when | Routing | Unlisted room IDs are 128-bit and unguessable; identical responses for "wrong password" and "no such room", whatever a socket sends first, and a guess at either costs the same against the per-address limit. Named rooms give this up by construction. |
 | Number of connected peers | Relay fan-out | Not hideable in a client-server relay |
 | Approximate document size | Ciphertext length | Padding to 256-byte buckets |
-| Edit cadence and typing rhythm | Frame timing, the frame type in the clear header, and frame size | Edits are coalesced on an 80 ms timer. The optional Steady mode sends exactly one frame of typing activity (an edit or a cursor) every 400 ms while it is on: every edit not yet sent, merged into one update, otherwise the latest cursor position, otherwise cover, each padded to at least 512 bytes of plaintext so all three are the same length on the wire. Edits queued while the connection was down or while the tab waited for a key handover go out merged into the next tick's update. A tab waiting for a key handover sends nothing at all, so the stream stops for the length of the wait, and that gap shows. Frames that are not typing still go out when they happen: liveness pings, snapshots, sync requests, and shred, removal and key frames. That hides keystroke timing within a tick, how many keystrokes a small edit took, and when the cursor moves, from a network observer watching what the browser sends. Browsers slow timers in a tab that is not in front, so the tick rate drops when someone switches away, and that shows. It does not hide which ticks carried an edit. The server must read the frame type to store edits and not presence, so it learns when someone wrote, to the nearest 400 ms, and a network observer who also sees the replies can tell the same from the server's acknowledgement of each stored edit and from the 8-byte log index on the copy relayed to the others. Any update larger than about 508 bytes, such as a big paste or a backlog merged after a reconnect or a key handover, goes out larger, padded to 256-byte buckets, so its size shows. Session length shows either way. When someone leaves the room, typing not yet sent is dropped: up to 400 ms held for the next tick, plus anything still queued because the connection was down or a key had not arrived. Steady costs about 1.4 KB a second of upload |
+| Edit cadence and typing rhythm | Frame timing, the frame type in the clear header, and frame size | Edits are coalesced on an 80 ms timer. The optional Steady mode sends exactly one frame of typing activity (an edit or a cursor) every 400 ms while it is on: every edit not yet sent, merged into one update, otherwise the latest cursor position, otherwise cover, each padded to at least 512 bytes of plaintext so all three are the same length on the wire. Edits queued while the connection was down or while the tab waited for a key handover go out merged into the next tick's update. A tab waiting for a key handover sends nothing at all, so the stream stops for the length of the wait, and that gap shows. Frames that are not typing still go out when they happen: liveness pings, snapshots, sync requests, and shred, removal and key frames. With Steady on, the elected member's snapshot comes due after ten minutes, or once the entries this tab added to the room log pass a count, and an observer sees each of those entries go out; it is never triggered by how many keystrokes they took. That hides keystroke timing within a tick, how many keystrokes a small edit took, and when the cursor moves, from a network observer watching what the browser sends. Browsers slow timers in a tab that is not in front, so the tick rate drops when someone switches away, and that shows. It does not hide which ticks carried an edit. The server must read the frame type to store edits and not presence, so it learns when someone wrote, to the nearest 400 ms, and a network observer who also sees the replies can tell the same from the server's acknowledgement of each stored edit and from the 8-byte log index on the copy relayed to the others. Any update larger than about 508 bytes, such as a big paste or a backlog merged after a reconnect or a key handover, goes out larger, padded to 256-byte buckets, so its size shows. One too large for a single frame (over about 1 MiB with the server's default limits) goes out in parts, at most one part a tick; a tick where the send rate limit holds the next part back carries the cursor or cover instead, so no part leaves between ticks and no tick goes empty. Session length shows either way. When someone leaves the room, typing not yet sent is dropped: up to 400 ms held for the next tick, plus anything still queued because the connection was down or a key had not arrived. Steady costs about 1.4 KB a second of upload |
 | Session duration | Connection lifetime | None |
 | Room TTL | The server enforces it, so it must know it | None. It is a scheduling parameter, not a secret |
 | A named room's name | It is the routing address | None, by construction. This is the entire trade; it is why named rooms are a separate class with a separate promise |
@@ -511,6 +530,43 @@ may not return pages promptly; a root-level attacker on the host reads process
 memory regardless; JavaScript strings are immutable and cannot be individually
 zeroized, which is why client wipe ends in realm destruction via hard
 navigation. `zeroize` narrows a window; it does not close a door.
+
+A hostile member can write a document that is expensive to draw. Parsing
+markdown takes time that grows with the square of the input for some shapes
+(long runs of emphasis markers, large tables, lazy block quotes, deep
+lists), and up to 0.5.4 the preview drew the whole document on the page's
+thread after every change, so 50 KB froze every member's tab for about 7
+seconds and 100 KB for about 40, on every later edit and every join. A
+frozen tab could not answer a vote either, including a vote to remove the
+member who wrote it. The preview now draws in a Web Worker
+(`web/src/render/worker.ts`) with a budget of 1.5 seconds; past that the
+worker is stopped and replaced, the last good render stays on screen with a
+note saying the document is too complex to preview, and the editor, the
+dialogs and the votes keep working. The budget limits the work, not the
+size of the answer: 40 KB of markdown that uses one long link address two
+thousand times came to 100 MB of HTML inside it, for every member to hold
+and lay out on every edit. So the worker sends back no HTML past 16 million
+characters (a little over twice the most an honest document produced inside
+the budget in my measurements: 7 million, from 1 MB of highlighted code),
+and the preview keeps the last good render with a note saying the document
+is too large to preview. What remains is that such a document cannot be
+previewed or exported to PDF in its current form, and each change to it
+costs a worker 1.5 seconds of CPU on every member's machine. The preview
+asks for a render once edits pause for 150 ms, and at least once a second
+while they don't; a render already under way finishes first, so on a
+document close to the budget the preview moves about every 1.5 seconds. A
+member who keeps typing can no longer hold everyone's preview behind for as
+long as they type. The PDF is not printed from the preview, which can be
+behind the editor: at the click the export takes the editor's text and has
+the preview's worker draw it, under the same budget, size cap and
+sanitiser, as a render tagged for the export alone
+(`PreviewRenderer.snapshot`), and prints that render and nothing else. If
+the text can't be drawn (too complex for the budget, too large, or the
+worker failed), the export prints nothing and says why: otherwise a member
+could freeze everyone's preview at a moment they choose and keep every
+later edit, by anyone, out of every PDF without a word. Markdown export
+writes the editor's text and is not affected. The worker holds a copy of
+the text; it is stopped in the wipe and dies with the page.
 
 The unlisted room key travels in the URL fragment. A fragment is never sent
 to the server, but browsers write the full URL into their history, and a
@@ -531,6 +587,23 @@ the key out of the address bar (`web/src/keyhandoff.ts`):
   in or synced with history, and goes with the tab; a browser's session
   restore may keep it on disk until then. A *highest-security* room keeps it
   in memory only, and a refresh forgets it.
+- A link written into the document cannot move the room's tab. Every link
+  in the preview goes through one handler (`web/src/ui/follow-link.ts`): a
+  fragment link does nothing and never reaches the address (the sanitiser
+  allows no `id`, so a footnote's link points at nothing either), a path on
+  this server opens in a new tab without an opener after a question that
+  names the path, and another site opens in a new tab without an opener or
+  a referrer after the question the page asks once. A Cmd- or Ctrl-click on
+  a link in the editor goes through the same handler, with its address
+  exactly as written. The pages the PDF
+  export lays out on screen hold a second copy of the links, outside that
+  handler, so they are inert: nothing in them can be clicked or focused.
+  Behind that, a key in the address is taken when the page opens, or later
+  only by a tab that holds no key for that room; a tab that holds one
+  clears any later key from the address, ignores it, and puts an everyday
+  room's saved key back on the new history entry. Up to 0.5.4 a fragment
+  link in the document could replace the tab's key this way, and a path
+  link could take the tab into another room.
 
 A shared room has no key in its address, but its address *is* its name, and
 the name in someone's history says which room they were in. Opened from
@@ -552,6 +625,75 @@ room whose clicked link was recorded there and is still alive. The README's
 "If your safety depends on it" says to paste links into Join, and to make
 rooms for people at risk with Highest security.
 
+A shared room's passphrase is what stands between someone holding the room's
+salt and verifier (A2, A6) and its keys, since they can guess offline at
+whatever rate they can afford. The page holds a new passphrase to an estimate
+of 50 bits, when a room is made and when a removal or a passphrase change
+chooses a new one, and every member's tab checks a new passphrase it receives
+in a removal commit against the same estimate (`web/src/crypto/passphrase.ts`).
+The estimate is a heuristic, not a measurement, and it errs low. It reads
+full-width and other compatibility forms as the ordinary characters (Unicode
+NFKC), for the estimate only, and keeps the lower of that score and the score
+of the passphrase as typed, since NFKC also expands some single characters
+into many; the key is derived from the passphrase exactly as typed. It splits the passphrase into words at spaces and hyphens. A word
+from the 2048-word list Generate draws from is worth 11 bits, so five
+different ones, which is what Generate makes, score 55 and always pass. A word
+repeated counts once. A word of letters in one case, or with only its first
+letter a capital, is taken to be a dictionary word: nothing under three
+letters, 8 bits at three letters, 10 from four to twelve. Longer than that, it
+is taken to be words typed without spaces: Generate's words where it is made
+of them, and otherwise 1.5 bits a letter, about what English text carries.
+Anything else is described as the cheapest run of pieces it can find, each
+priced by what it is: a random character from the classes the passphrase
+uses, a known word (the Generate list, a short list of about 115 common
+password words, number words) with its capitals and l33t spellings
+(P@ssw0rd), a run up or down the alphabet or the digits (abc, 321), a walk
+along a QWERTY keyboard (qwerty, 1qaz2wsx), two such walks woven together
+(q1w2e3r4), digits and years, or a piece repeated end to end. A word that only
+extends an earlier one (abc abcd abcde) is worth what its new characters add,
+and a word that is the start of an earlier one is worth almost nothing. The
+passphrase is then scored a second time with its words pulled apart: marks
+and underscores become spaces, words written together in capitals (TheCatSat)
+are split, and so are words of three letters or more from the digits next to
+them (Butterfly2024). That second score adds 5 bits for the way of joining,
+about one choice in thirty-two, plus a symbol's worth for every other mark,
+and the lower of the two scores counts. It is used only when the pieces look
+like a phrase: every piece a word or digits, with at least one word of three
+letters or more, apart from one stray piece, which is priced as random
+characters and may be a single character beside one word or up to three
+beside two. Here a word is a common word of one or two letters, or three
+letters or more in one case or with a capital first, with a vowel (a, e, i,
+o, u or y) and, beyond eight letters, one vowel in five. Without a dictionary
+that test cannot tell random letters from words, so a random password of
+capitals, small letters, digits and symbols almost always keeps its first
+score, but one of small letters and digits alone often comes apart into
+"words" and digits and scores lower: measured over 4,000 each, 89.8% of
+16-character and 95.7% of 20-character ones pass, against 99.8% and 100% for
+the same lengths with capitals added.
+
+What it still cannot see:
+
+- It has no full dictionary. A well-known phrase of ordinary words ("the
+  quick brown fox jumps over the lazy dog") is scored as if each word had been
+  chosen freely, and a phrase typed without spaces passes from about 34
+  letters whatever its words.
+- A phrase whose pieces do not all look like words is scored as random
+  characters: more than one stray piece, a stray piece longer than three
+  characters, a name in mixed case (McDonald, iPhone), an abbreviation beside
+  only one word (Chelsea_FC_2024), or digits between every word
+  (the1cat2sat3on4the5mat).
+- A l33t spelling of a word on neither list (L1v3rp00l) is scored as random
+  characters, and so are letters from another script that only look like
+  Latin ones (a Cyrillic a in Pаssw0rd), which NFKC does not fold.
+- Digits that are well known (3141592653) are scored as random digits.
+
+In the other direction, a random string of letters in one case needs at least
+34 letters to pass, because up to twelve it is taken for one word and beyond
+that for words typed together. It judges at most 64 words, 256 characters of
+one word and 4,096 of the whole. A passphrase it passes can still be weaker
+than it scores, and Generate is the way to get one that is as strong as it
+scores.
+
 Delivery acknowledgements come from the server and are not authenticated. A
 client stops resending an edit once the server says it stored it, so a hostile
 server can confirm an edit and then throw it away. That is the same power as
@@ -563,12 +705,29 @@ consistently. For a room with an absolute expiry, JOIN_ACK reports the time
 remaining and `elapsed_secs`, the room's age by the server's clock. The client
 adds the two and compares the sum with the duration sealed in the room's
 encrypted config, and warns, and keeps the sealed value, if the server claims
-less. A server that also inflates `elapsed_secs` makes the sum come out right
-while ending the room early, and no warning appears. A server that omits
-`elapsed_secs` skips that comparison, though the check that the kind of expiry
-matches still runs. Neither gains the server anything, since it can delete a
-room whenever it likes. What the check does is stop a server from shortening a
-room by changing one number, and make a bug that does so visible.
+less. A server that omits `elapsed_secs` gets the same warning, since its claim
+can't be checked. For an idle room the window it reports is compared with the
+sealed window, and one shorter is a contradiction. A server that also inflates
+`elapsed_secs` makes the sum come out right while ending the room early, and on
+a page's first join no warning appears. After that the page holds the server
+to what it already knows: neither a later JOIN_ACK nor a TTL_EXTEND can move
+the expiry earlier than the page's own reckoning of what is left, or shrink an
+idle window, and one that tries changes nothing and shows the warning. The page
+counts the time since with whichever of its two clocks has moved further,
+because the monotonic one stops while some machines sleep, and it lets a figure
+fall up to 30 seconds short for network delay without warning, though it never
+moves the expiry earlier for it. A later JOIN_ACK that leaves out the sealed
+config, or sends one that won't open, is checked against the config the page
+already holds, which it keeps, and can't change the kind of expiry; it shows the
+warning. On a page's first join the sealed config is all the page has to go on:
+if the server leaves it out, the page takes the server's clear expiry as it
+stands, with no warning, and if it sends one that won't open, the page warns
+and sets no local deadline of its own. Through 0.5.5 TTL_EXTEND skipped every
+one of these checks, so a single frame could end a room a second later on
+every page, and a reconnect without the sealed config could do the same.
+None of this gains the server anything, since it can delete a room whenever it
+likes. What the checks do is stop a server from shortening a room by changing
+one number, and make a bug that does so visible.
 
 The restart warning is server-authored and unauthenticated, like every other
 server event. A hostile server can announce a restart that never comes, or stop
@@ -682,3 +841,43 @@ the AEAD. A server that lied about them could have a snapshot cover entries the
 client never received, and those would be lost to later joiners. That is the
 same power as dropping the entries, which the server holding the log always
 had.
+
+A page gives up an update split into parts when none of its parts has arrived
+for two minutes of the page being awake and connected; time it spent offline,
+frozen or asleep does not count. The first time, it counts nothing and asks the
+server for the log again from the update's first part. Only an update that runs
+out again after the server answered, or that the answer brought nothing more
+of, has its entries counted as read, and never while the page is waiting for a
+key. An ask counts as answered for an update only once a replay that began at
+or below the update's first part has reached an entry the log already held at
+or past its last part, since the server drops a sync request while another
+replay is still running and a long replay can be partway through. An update
+given up whose parts a snapshot covers is forgotten, so the page stops asking
+for it. Only replayed document updates count:
+a replayed snapshot looks exactly like one relayed live, so no snapshot answers
+an ask, and one that covers an update's parts moves the page past them anyway.
+So a part whose siblings never come holds back the snapshots after it for a few
+minutes rather than for good. Through 0.5.5 such parts were never counted, and
+one of them, from a tab closed halfway through a large paste, stopped the
+room's history from being trimmed for the rest of its life. Counting them then
+loses nothing the page could have had: it has just read what the log holds of
+the update, and half an update can't be read. The page that sent it keeps it
+until every part is stored, sending every part again on each reconnect and
+after its parts stall for more than 100 seconds on either of its clocks. Once a
+page has counted an update, a part at an entry it counted is ignored, and a part
+at a new entry asks for the log at most once more in that update's life, from
+that entry on. A page asks for the log again at most every 10 seconds and six
+times in ten minutes of being awake, however many parts members send, so a
+burst of parts costs each page at most that many replays.
+A page holds at most four unfinished updates per connection and drops that
+connection's own oldest first, so one connection's unfinished parts can't push
+out another's update, which through 0.5.5 took 32 of them. A member who opens
+many connections at once can still crowd the page's overall bound. A page puts
+parts together per sender and message id, so a member can't slip a part of
+their own into someone else's update or end it with a fake; through 0.5.5 the
+id alone named it, and a member who had read the first part could do either.
+What a member in the room can still do is keep one unfinished update open for
+as long as they stay, by sending a part of it at least once every two minutes,
+which holds snapshots back at that point while they do it. That is no more than
+a member can do by writing until the room's history is full, and it ends when
+they leave.
