@@ -201,7 +201,9 @@ const HEARTBEAT_MS = 15_000;
 /// Each pending thing (the oldest unacknowledged frame, an unanswered PING)
 /// counts from no later than this long after it was sent, so a server that
 /// kept sending HELD and never took anything cannot keep a page waiting on
-/// it for good, whatever else it answers. Two minutes is the longest vote.
+/// it for good. HELD is not otherwise a sign of life: any other frame from
+/// the server resets an unanswered PING's deadline, HELD never does. Two
+/// minutes is the longest vote.
 const HELD_MAX_PAUSE_MS = 120_000;
 
 /// Split updates this client has finished assembling, by sender and id,
@@ -465,9 +467,10 @@ export class RunaSocket {
   private heartbeat = false;
   private pingSentAt: number | null = null;
   private lastPingAt = 0;
-  /// When the server last sent anything on this connection. Any frame shows
-  /// the connection is alive, so a PING is only given up on once nothing at
-  /// all has arrived for the timeout.
+  /// When the server last sent anything but HELD on this connection. Any
+  /// such frame shows the connection is alive, so a PING is only given up on
+  /// once nothing else has arrived for the timeout (HELD stretches it only
+  /// within HELD_MAX_PAUSE_MS).
   private lastFrameAt = 0;
   /// The latest HELD on this connection (see HELD_MAX_PAUSE_MS). An ack
   /// does not clear it: the next frame in flight may be held too, and its
@@ -904,7 +907,11 @@ export class RunaSocket {
     this.aliveNow();
     const parsed = parseFrame(bytes);
     if (!parsed) return;
-    this.lastFrameAt = performance.now();
+    // HELD is not a sign of life: it stretches the deadlines of what is in
+    // flight, each within its own bound (`deadlineFrom`), and counted here
+    // it would let a server that answers nothing but HELD keep a page with
+    // nothing in flight on its connection for good (final client review, M1).
+    if (parsed.header.frameType !== FT.HELD) this.lastFrameAt = performance.now();
     const { header } = parsed;
     if (header.version !== PROTOCOL_VERSION) {
       this.events.onError(4005);

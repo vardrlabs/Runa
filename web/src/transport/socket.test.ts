@@ -509,6 +509,27 @@ describe("a connection whose frame the room is holding", () => {
     await waitFor(() => FakeWebSocket.all.length === 2, 1000);
   });
 
+  // Final client review, M1. HELD alone is not a sign of life: with nothing
+  // in flight the PING is the only deadline, and HELD may stretch it only to
+  // its own two-minute bound. It used to count as any frame, so a server that
+  // answered nothing but HELD kept the page on that connection for good.
+  it("gives up on an unanswered PING with nothing in flight, however long the server says HELD", async () => {
+    await makeSocket({ ackTimeoutMs: 150, heldMaxPauseMs: 300, heartbeatMs: 40 });
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck({ heartbeat: true }));
+    const stop = keepDelivering(ws, held, 50);
+    await waitFor(() => ws.sent.some((f) => f[3] === FT.PING), 1000);
+    const pingAt = performance.now();
+    await waitFor(() => ws.onmessage === null, 2500);
+    const after = performance.now() - pingAt;
+    stop();
+    // HELD still counts for the PING within its bound: not before the 300 ms
+    // allowance, and not long after it plus the 150 ms timeout.
+    expect(after).toBeGreaterThanOrEqual(300);
+    expect(after).toBeLessThan(1200);
+  });
+
   // Flood review 2, R2 (the reviewer's case). A PONG used to restart the
   // two-minute allowance, so a server that answered every PING but never
   // stored the edit kept the page on that connection for good.

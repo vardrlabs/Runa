@@ -568,7 +568,11 @@ nowhere.
   unacknowledged frame from when it became the oldest (each part of a long
   paste waits its turn after the one before). So a server that kept sending
   HELD and never took anything cannot hold a page on that connection for
-  good, whatever else it answers. A client that predates HELD ignores it:
+  good with anything in flight, whatever else it answers. HELD is not
+  otherwise a sign of life: with nothing in flight, the PING's deadline is
+  reset by any other frame from the server but never by HELD, so a server
+  that answers nothing but HELD loses the page after the same two minutes.
+  A client that predates HELD ignores it:
   released clients up to and including 0.5.5 read an unknown frame type,
   find nothing to do with it and drop it, as they do any frame they cannot
   place. The server turns those clients away (4004, above).
