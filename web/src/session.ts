@@ -1,6 +1,8 @@
 import * as cbor2 from "cbor2";
 import * as Y from "yjs";
-import { RunaSocket, fromB64, type JoinAck, type WireRoster } from "./transport/socket";
+import { RELOAD_REQUIRED, RunaSocket, fromB64, type JoinAck, type WireRoster } from "./transport/socket";
+
+export { RELOAD_REQUIRED };
 import { FT } from "./transport/frame";
 import { RunaDoc, wrapWithLengthAndPad, mergeWrapped } from "./doc/ydoc";
 import { bindMonaco, type Binding } from "./doc/binding";
@@ -36,6 +38,38 @@ const DIVERGENCE_QUIET_MS = 5_000;
 const DIVERGENCE_REPAIR_SETTLE_MS = 15_000;
 
 export type DivergenceAction = "none" | "repair" | "warn" | "clear";
+
+/// What the page does with an ERROR code from the server. "unavailable"
+/// replaces the room with the "this room is gone" screen; "reload" keeps the
+/// editor and its text where they are, read-only, and asks for a reload.
+/// The same mapping as 0.5.6, so both versions answer 4016 alike.
+export function socketErrorAction(code: number): "unavailable" | "reload" | "history-full" | "watch" {
+  if (code === RELOAD_REQUIRED) return "reload";
+  if (code === 4001 || code === 4010 || code === 4011) return "unavailable";
+  if (code === 4004) return "history-full";
+  return "watch";
+}
+
+/// What the reload notice (4016) says, word for word as 0.5.6 says it. Every
+/// room is told to keep its link, since the reload has to find the room
+/// again; a Highest-security room is told why it matters most there, because
+/// its key lives only in this tab.
+export function reloadNoticeText(highest: boolean): string {
+  const base =
+    "RÚNA was updated while this tab was open, so this tab can no longer send your edits. " +
+    "Copy anything you need from it, and the room's link, then reload this tab.";
+  return highest
+    ? base + " This tab is the only place that holds this room's key, so without the link a reload cannot find the room again."
+    : base;
+}
+
+/// Whether the tab's own expiry clock stops when the reload notice arrives.
+/// An idle room's clock runs on activity the tab can no longer see, so left
+/// running it would wipe the tab while the room may be alive on the newer
+/// server. An absolute deadline is the same on every clock, so it stays.
+export function stopsOnReloadNotice(kind: "none" | "absolute" | "idle"): boolean {
+  return kind === "idle";
+}
 
 /// What to do about a disagreement, given what has already been tried.
 ///
@@ -612,10 +646,12 @@ export class Session {
           // The server turns this page away as too old for it (ERROR 4016).
           // Only a reload helps; nothing here is wiped and the key is kept,
           // so the person can copy what they typed and reload.
-          if (code === 4016) {
+          const action = socketErrorAction(code);
+          if (action === "reload") {
             if (reloadAsked) return;
             reloadAsked = true;
             socket.stopReconnecting();
+            sessionRef?.holdForReload();
             events.onReloadRequired();
             return;
           }
@@ -623,12 +659,12 @@ export class Session {
           // key is wrong. Discarding the code left the UI on "connecting"
           // while the socket retried forever.
           if (code === 4001 && sessionRef?.carryOver()) return;
-          if (code === 4001 || code === 4010 || code === 4011) {
+          if (action === "unavailable") {
             socket.stopReconnecting();
             events.onRoomUnavailable(code);
             return;
           }
-          if (code === 4004) {
+          if (action === "history-full") {
             // The room's history is full, so this edit was neither stored nor
             // relayed. Nobody else saw it. A colour change is not enough
             // warning for silent data loss.
@@ -1339,6 +1375,19 @@ export class Session {
     this.visibilityHandler = () => this.tickExpiry();
     document.addEventListener("visibilitychange", this.visibilityHandler);
     this.tickExpiry();
+  }
+
+  /// The server can no longer take this tab's edits (4016). An idle room's
+  /// clock stops, so the tab does not wipe itself on activity it can no
+  /// longer see; an absolute deadline keeps running.
+  holdForReload(): void {
+    if (!stopsOnReloadNotice(this.expiry.kind)) return;
+    if (this.expiryTimer) clearInterval(this.expiryTimer);
+    this.expiryTimer = null;
+    if (this.visibilityHandler) {
+      document.removeEventListener("visibilitychange", this.visibilityHandler);
+      this.visibilityHandler = null;
+    }
   }
 
   refreshActivity(): void {

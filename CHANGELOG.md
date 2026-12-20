@@ -11,14 +11,17 @@ upgrade.** Rooms carry over a restart, so a tab opened before 0.6.0 comes back
 to its room still running the old page, which this server turns away: that
 page doesn't understand how the new server tells it its edit is waiting its
 turn, and would give up on the connection and lose its place in a vote. A tab
-opened since 0.5.6 then says the server was updated and asks you to copy
-anything you typed in the last few minutes and reload. A tab from 0.5.5 or
+opened since 0.5.6 then says "RÚNA was updated while this tab was open, so
+this tab can no longer send your edits. Copy anything you need from it, and
+the room's link, then reload this tab." A tab from 0.5.5 or
 earlier can't say that, and shows "This room is full and your latest edits
 did not reach anyone. Copy your work out and start a new room." instead. That
 reason is wrong: the room isn't full and you don't need a new one. Either way,
 copy anything you typed since the upgrade, then reload the tab, and it joins
-as before. If you run a server, please pass this on to the people who use it.
-0.6.0 pages ask for the same reload notice, so later upgrades can use it.
+as before. In a Highest-security room keep the link before you reload: the
+tab is the only place that holds the room's key. If you run a server, please
+pass this on to the people who use it. 0.6.0 pages ask for the same reload
+notice and show it in the same words, so later upgrades can use it.
 
 ### Added
 

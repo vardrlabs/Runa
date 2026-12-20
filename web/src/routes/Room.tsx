@@ -42,7 +42,7 @@ self.MonacoEnvironment = {
     return new Worker(new URL("monaco-editor/esm/vs/editor/editor.worker.js", import.meta.url), { type: "module" });
   },
 };
-import { Session, keyStatusText, type LadderPhase } from "../session";
+import { Session, keyStatusText, reloadNoticeText, type LadderPhase } from "../session";
 import {
   deriveRoomKeys,
   parseFragment,
@@ -138,6 +138,8 @@ function JoinableRoom(props: RoomProps) {
   // A highest-security room keeps its key in this tab's memory only, so a
   // refresh forgets it. Said once, so nobody refreshes and is locked out.
   const [highestNotice, setHighestNotice] = useState(false);
+  // Whether this room is Highest-security, for the reload notice's words.
+  const [highestLevel, setHighestLevel] = useState(false);
   const [historyPressure, setHistoryPressure] = useState<string | null>(null);
   const [reloadRequired, setReloadRequired] = useState(false);
   const [keyStatus, setKeyStatus] = useState<{ text: string; alarming: boolean } | null>(null);
@@ -401,6 +403,7 @@ function JoinableRoom(props: RoomProps) {
             if (props.name) applyNamedSecurityLevel(props.name, level);
             else if (props.roomIdHex && fragmentRef.current) applySecurityLevel(props.roomIdHex, fragmentRef.current, level);
             else return;
+            setHighestLevel(level === "highest");
             if (level === "highest" && !highestNoticeShown) setHighestNotice(true);
           },
           onShredRejected: (reason) => {
@@ -434,7 +437,14 @@ function JoinableRoom(props: RoomProps) {
             announce("The server was updated, and this room carried over.");
           },
           onConnectionRefused: (message) => setConnRefused(message),
-          onReloadRequired: () => setReloadRequired(true),
+          onReloadRequired: () => {
+            // Keep the editor and its text exactly where they are, so the
+            // person can copy what they wrote. Nothing is wiped and the key is
+            // kept; only typing stops, since nothing typed can be sent.
+            editorRef.current?.updateOptions({ readOnly: true });
+            setConnRefused(null);
+            setReloadRequired(true);
+          },
           onEvictPrompt: (p) => {
             // The prompt is raised after VOTING, once the handles are worked
             // out, so the vote may already be over by the time it arrives:
@@ -905,8 +915,13 @@ function JoinableRoom(props: RoomProps) {
   if (phase.kind !== "live") {
     return (
       <main className="landing">
-        <p className="micro-label">{phase.kind === "connecting" ? "CONNECTING…" : ""}</p>
+        <p className="micro-label">{phase.kind === "connecting" && !reloadRequired ? "CONNECTING…" : ""}</p>
         {connRefused && <p className="hint">{connRefused}</p>}
+        {reloadRequired && (
+          <p className="hint error-text" role="alert">
+            {reloadNoticeText(highestLevel)}
+          </p>
+        )}
       </main>
     );
   }
@@ -992,10 +1007,7 @@ function JoinableRoom(props: RoomProps) {
       )}
       {reloadRequired && (
         <div className="banner" role="alert">
-          <span className="error-text">
-            The server was updated and no longer takes this page, so your edits aren't reaching anyone. Copy anything
-            you typed in the last few minutes, then reload the page.
-          </span>
+          <span className="error-text">{reloadNoticeText(highestLevel)}</span>
         </div>
       )}
       {historyPressure && (

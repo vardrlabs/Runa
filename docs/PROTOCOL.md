@@ -80,10 +80,15 @@ key has been checked, the server turns it away, with one of two codes:
 
 - 4016 RELOAD_REQUIRED, as an ERROR and then as the close code, when the JOIN
   says `reload_notice: true` (every page from 0.5.6 on). The page stops
-  reconnecting, keeps its text on screen, never wipes anything or forgets its
-  key, and asks its user to copy anything typed in the last few minutes and
-  reload. 0.6.0 pages send `reload_notice` too and handle 4016 the same way,
-  for later upgrades.
+  reconnecting, keeps the editor and its text on screen (read-only), keeps
+  the room's key, and asks the person to copy what they need and the room's
+  link, then reload the tab; a Highest-security room adds that the tab alone
+  holds the room's key. It does not navigate away and does not wipe on the
+  notice. An idle room's expiry clock stops, since the tab can no longer see
+  the room's activity; an absolute deadline still runs. A 4016 that answers
+  the first JOIN shows the same notice in place of "connecting". 0.6.0 pages
+  send `reload_notice` too and handle 4016 exactly as 0.5.6 pages do, with
+  the same words, for later upgrades.
 - 4004, as an ERROR and then as the close code, when it does not (0.5.5 and
   earlier). Those pages know no answer that asks for a reload, and an unknown
   code makes them retry in silence. With 4004 they say "This room is full and
