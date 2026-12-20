@@ -71,6 +71,18 @@ Error codes: 4001 AUTH_FAILED · 4002 RATE_LIMITED · 4003 ROOM_FULL ·
 4010 PURGED · 4011 EXPIRED · 4012 NAME_TAKEN · 4013 NAME_INVALID ·
 4014 EVICTED · 4015 IDLE.
 
+4004 also answers a JOIN that asks for `heartbeat` but carries no
+key-agreement key (amendment J), after its key has been checked: that is a
+page from before 0.6.0, still open across the upgrade. Such a page does not
+understand HELD (amendment G), so it would give up a connection that is only
+waiting its turn and come back as a newcomer to any running vote, and it
+cannot be handed a rotated key or vote on a removal. No answer makes that page
+tell its user to reload; with 4004 it says "This room is full and your latest
+edits did not reach anyone. Copy your work out and start a new room.", keeps
+its text on screen and keeps trying, which is the safest answer for its text.
+The reason it shows is wrong: reloading the page is all it needs. Every page
+from 0.6.0 sends a key-agreement key.
+
 4015 is a close code: the server closes a joined connection that has completed
 no message for three minutes (`socket_idle_limit`). Every limit on a
 connection counts whole messages, so without it a connection could hold an
@@ -226,18 +238,23 @@ carry it, its size times the addresses (or, within its own address, the
 connections) waiting, over the room's rate: under 31 connections sending
 4 KiB frames, 0.1 seconds for 64 KiB and 3 seconds for a whole 1 MiB frame
 from another address, 1.9 and 31 seconds from the flood's own address. The
-server keeps the worst of this, a whole frame from every connection in the
-room, under 100 seconds by capping the room's size if it has to (see
-`RUNA_MAX_PEERS`), so it stays within the two minutes a client allows a held
-frame. An IPv6 client counts by its /64, as for every per-address limit. A client
+server keeps the worst wait for one frame, a whole frame from every
+connection in the room, under 100 seconds by capping the room's size if it
+has to (see `RUNA_MAX_PEERS`), so it stays within the two minutes a client
+allows each held frame. That bound is per frame: a long run of large frames
+from one member, a big paste in parts, waits that long for each part in
+turn, and a client counts each part's two minutes from when it becomes the
+oldest waiting (amendment G). An IPv6 client counts by its /64, as for every per-address limit. A client
 over Tor arrives with an address per circuit, so an onion flooder gets a
 share per circuit, as every connection did before; nobody gets less than one
 connection's share. A frame whose connection has not asked for 500 ms (busy
 writing to a slow link, say) is passed over until it asks again, so one
 stalled connection cannot hold the room. Once the budget takes a frame that
-waited, the connection's own frame and byte limits are credited with what
-they refilled while it waited (up to 10 seconds of it, spent first and only
-for as long as the wait lasted), so frames the client went on sending at its
+waited, or once a write to a member whose link had stalled finally goes
+out (the server reads nothing from that member meanwhile either), the
+connection's own frame and byte limits are credited with what they refilled
+while it waited (up to 10 seconds of it, spent first and only for as long as
+the wait lasted), so frames the client went on sending at its
 usual pace, which reach the server together when the wait ends, are not taken
 for a burst and closed with 4002. A connection whose frame has waited for a
 second is told so (HELD, amendment G). Without the room budget, a member with
@@ -479,14 +496,16 @@ nowhere.
   queue. It goes only to a connection that asked for `heartbeat`. A client
   then counts its ack and PING deadlines from the latest HELD instead of from
   when it sent, so a connection that is only waiting its turn behind someone
-  else's flood is not given up for dead. Each pending thing, the oldest
-  unacknowledged frame or an unanswered PING, counts from no later than two
-  minutes (the longest vote) after it was sent, and nothing restarts that,
-  so a server that kept sending HELD and never took anything cannot hold a
-  page on that connection for good, whatever else it answers. A client that predates HELD
-  ignores it: released clients up to and including 0.5.5 read an unknown
-  frame type, find nothing to do with it and drop it, as they do any frame
-  they cannot place.
+  else's flood is not given up for dead. Each pending thing counts from no
+  later than two minutes (the longest vote) after a fixed moment, and nothing
+  restarts that: an unanswered PING from when it was sent, the oldest
+  unacknowledged frame from when it became the oldest (each part of a long
+  paste waits its turn after the one before). So a server that kept sending
+  HELD and never took anything cannot hold a page on that connection for
+  good, whatever else it answers. A client that predates HELD ignores it:
+  released clients up to and including 0.5.5 read an unknown frame type,
+  find nothing to do with it and drop it, as they do any frame they cannot
+  place. The server turns those clients away (4004, above).
 
 **H · Log indexes on relayed updates.** A snapshot tells the server which log
 index it covers, and the server discards everything below it. The client could

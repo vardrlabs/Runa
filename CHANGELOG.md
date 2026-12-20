@@ -6,6 +6,17 @@ section, so this file is not documentation of the release, it is part of it.
 
 ## Unreleased
 
+**Upgrading from 0.5.x: reload every RÚNA tab that was open before the
+upgrade.** Rooms carry over a restart, so a tab opened before 0.6.0 comes back
+to its room still running the old page, which this server turns away: that
+page doesn't understand how the new server tells it its edit is waiting its
+turn, and would give up on the connection and lose its place in a vote. The
+old page then says "This room is full and your latest edits did not reach
+anyone. Copy your work out and start a new room." The room isn't full and you
+don't need a new one: copy anything you typed since the upgrade, then reload
+the tab, and it joins as before. If you run a server, please pass this on to
+the people who use it.
+
 ### Added
 
 - **Highest-security rooms change their key when someone leaves.** Once a
@@ -116,8 +127,9 @@ section, so this file is not documentation of the release, it is part of it.
   give the connection up for dead meanwhile (for up to two minutes). Joining
   pays for the notices every member gets about the join and the leave, so
   connecting and disconnecting over and over can't flood anyone either. What
-  a page kept sending while its frame waited isn't taken for a burst once the
-  wait ends. Presence frames are now skipped for a member whose queue is busy
+  a page kept sending while its frame waited, or while its own link stalled,
+  isn't taken for a burst once the wait ends, and each part of a long paste
+  gets its own two minutes from when the part before it is stored. Presence frames are now skipped for a member whose queue is busy
   instead of getting them dropped: the page sends presence again every ten
   seconds. Presence and log replay may only fill half of a member's queue, so
   the edits, snapshots and removal frames behind them fit. A member whose

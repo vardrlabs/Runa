@@ -274,7 +274,7 @@ impl Config {
         // minutes (flood review 2, R3). Past `HELD_WAIT_BUDGET` the room is
         // made smaller rather than let a page give up on a member who is only
         // waiting their turn. The room's rate is at least half a frame a
-        // second, so this never goes below about 50 people.
+        // second, so this never goes below 49 people.
         let frame_secs = (c.max_frame_bytes + crate::runar::room::RELAY_OVERHEAD) as f64 / c.room_bytes_per_sec as f64;
         let fits = (HELD_WAIT_BUDGET.as_secs_f64() / frame_secs).floor() as usize;
         c.max_peers_per_room = c.max_peers_per_room.min(fits.max(2));

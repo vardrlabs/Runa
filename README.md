@@ -692,7 +692,7 @@ the shared half again.
 | `RUNA_MAX_TOTAL_LOG_MB` | `512` | **Ciphertext retained across all rooms.** The real memory ceiling |
 | `RUNA_MAX_ROOMS` | `512` | Live rooms. Creation returns `503 AT_CAPACITY` past this |
 | `RUNA_MAX_LOG` | `33554432` | Bytes of history in one room, before snapshot compaction |
-| `RUNA_MAX_PEERS` | `32` | Connections per room. Capped so that a whole frame from every connection, at `RUNA_ROOM_BYTE_RATE`, takes no more than 100 seconds: a frame waiting its turn then still gets through within the two minutes the page allows it (never below about 50) |
+| `RUNA_MAX_PEERS` | `32` | Connections per room. Capped so that a whole frame from every connection, at `RUNA_ROOM_BYTE_RATE`, takes no more than 100 seconds: a frame waiting its turn then still gets through within the two minutes the page allows it (never below 49) |
 | `RUNA_MAX_FRAME` | `1048576` | Bytes in one WebSocket message |
 | `RUNA_FRAME_RATE` | `100` | Frames one connection may send in a second, with a burst of twice that. A connection that goes past it is closed with 4002. Never below 25, which is what the page needs for cursor movement and typing |
 | `RUNA_BYTE_RATE` | `1048576` | Bytes one connection may send in a second, with a burst of twice that. Raised to at least half of `RUNA_MAX_FRAME`, so that one full frame always fits in the burst, and never below 4096 |
