@@ -223,7 +223,11 @@ impl AppState {
         let mut sends = Vec::new();
         let mut issued = 0;
         for room in self.rooms.all() {
-            if !matches!(room.current_state(), runar::room::RoomState::Active) {
+            // A Draining room has no members now that the state moves with
+            // the membership (`Room::admit`, `take_out`), but one with a
+            // member must not end here for want of a ticket (FR-3), so only
+            // a room on its way out is skipped.
+            if matches!(room.current_state(), runar::room::RoomState::Purging | runar::room::RoomState::Dead) {
                 continue;
             }
             // Issued first: issuing stops the room's epoch and way in from

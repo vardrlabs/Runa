@@ -1392,6 +1392,17 @@ impl Room {
         if self.replaced.load(Ordering::SeqCst) {
             return Err(JoinError::Replaced);
         }
+        // Read under the `peers` guard (`state` is a leaf, taken alone
+        // everywhere else). A purge marks the room before its PURGE takes
+        // `peers`, so a joiner is either in the list the PURGE reaches or
+        // sees the purge here and is refused like a wrong key: a room being
+        // purged is, from outside, one that is not there. Checked only
+        // before the key was, a purge in between let the joiner into a room
+        // nothing could see any more (final server review, FR-1).
+        match self.current_state() {
+            RoomState::Purging | RoomState::Dead => return Err(JoinError::Rekeyed),
+            RoomState::Active | RoomState::Draining => {}
+        }
         // The room's restart ticket has been issued (`ticket_access`, under
         // this same lock): its members are being sent away to the next
         // process, and anyone let in now would only lose their ticket.
@@ -1430,6 +1441,12 @@ impl Room {
         // and already spent a slot doing it; checking again spent a second one
         // for the same join, so a successful connection cost two of the five a
         // caller gets in a minute.
+        // Somebody came back before the grace window closed. Under the same
+        // guard as the insert, so a room is never Draining with a member in
+        // it (FR-3; `take_out` marks Draining under it too).
+        if self.current_state() == RoomState::Draining {
+            self.mark_state(RoomState::Active);
+        }
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let entry = RosterEntry {
             peer_id: generate_peer_id(seq),
@@ -1484,7 +1501,7 @@ impl Room {
 
     /// A departure counts only for a connection that has not acked a purge
     /// still on the ledger (see `Shred`). Lock order: `peers`, then
-    /// `last_peer_left`, `purge_acks` and `shred`, one at a time.
+    /// `last_peer_left`, `state`, `purge_acks` and `shred`, one at a time.
     fn take_out(&self, peers: &mut Vec<ConnectedPeer>, ids: &[[u8; 16]], why: Out) -> bool {
         if ids.is_empty() {
             return false;
@@ -1498,6 +1515,12 @@ impl Room {
         let now = clock();
         if peers.is_empty() {
             *self.last_peer_left.lock().unwrap() = now;
+            // The last member has gone: the room drains, under the same
+            // guard as the change to its members (FR-3). Only from Active:
+            // a room being purged or replaced keeps its state.
+            if self.current_state() == RoomState::Active {
+                self.mark_state(RoomState::Draining);
+            }
         }
         let unacked: Vec<bool> = if why == Out::Removed {
             vec![false; gone.len()]

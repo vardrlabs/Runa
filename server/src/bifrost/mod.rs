@@ -758,11 +758,6 @@ async fn run_connection(
     let join_evt = peer_join_event(room_id, peer_id, session_pubkey.as_deref(), entry.joined_at_seq, entry.kx.as_ref());
     room.broadcast_event(&join_evt, None).await;
 
-    if room.current_state() == RoomState::Draining {
-        // Somebody came back before the grace window closed.
-        room.mark_state(RoomState::Active);
-    }
-
     let mut limits = ConnLimits::new(&cfg);
     // A frame this connection sent that the room's budget cannot take yet.
     // While one is held this connection's socket is not read, so its own TCP
@@ -1027,9 +1022,6 @@ async fn run_connection(
     room.connection_ended(&dropped);
     let leave = peer_leave_event(room_id, peer_id, conn_ok.err());
     room.broadcast_event(&leave, Some(peer_id)).await;
-    if room.peer_count() == 0 && room.current_state() == RoomState::Active {
-        room.mark_state(RoomState::Draining);
-    }
     conn_ok
 }
 

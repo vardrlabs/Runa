@@ -101,6 +101,19 @@ under the fixed handover.
 
 ### Fixed
 
+- **A room's state now changes in the same step as its members.** Two races
+  in every release since 0.2.0-rc.2, both found in review, neither seen in
+  use. A person whose link had been checked just before a room was destroyed
+  could still be let in afterwards, into a room the server no longer listed:
+  they never received the notice that it was gone, and could go on writing
+  into it until they left. And someone leaving and someone joining at the
+  same instant could leave a room marked as emptying with a member in it,
+  and a restart then gave that room no ticket, so it ended. The server now
+  refuses a join into a room being destroyed, as it refuses a wrong key, and
+  marks a room emptying or busy again in the same step that changes who is
+  in it; a restart also hands over any room that still has members, whatever
+  it is marked.
+
 - **A local connection that said nothing no longer holds up Tor visitors.**
   The onion listener read each connection's PROXY line before it accepted the
   next one, so one connection from the box that sent nothing delayed every
