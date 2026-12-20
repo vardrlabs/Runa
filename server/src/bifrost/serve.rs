@@ -628,6 +628,26 @@ impl Drop for RequestHeld {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const UNSENT_LOW_WATER: i32 = 32 * 1024;
 
+/// A listening socket on `addr` whose receive buffer is held to `recv_buf`
+/// bytes. Every socket it accepts inherits that size, HTTP connections and the
+/// websockets they become alike, and a size set this way also turns off the
+/// kernel's receive-buffer autotuning (Linux doubles the value for its own
+/// bookkeeping, so a socket's receive queue stays under twice it). Without
+/// it, a websocket whose frame the room's budget holds is not read, and Linux
+/// grew its receive buffer up to `tcp_rmem` max (6 MiB) for the peer to fill,
+/// which the memory ceiling did not count (final server review, FR-2). Set
+/// before `listen`, so the window the handshake offers already fits it.
+pub fn bind_listener(addr: SocketAddr, recv_buf: usize) -> io::Result<tokio::net::TcpListener> {
+    let socket = if addr.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
+    // As `TcpListener::bind` does, so a restart can bind while the last
+    // process's connections sit in TIME_WAIT.
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.set_recv_buffer_size(u32::try_from(recv_buf).unwrap_or(u32::MAX))?;
+    socket.bind(addr)?;
+    socket.listen(1024)
+}
+
 /// Sets `TCP_NOTSENT_LOWAT` on an HTTP socket. Linux reports a TCP socket
 /// writable only once a third of its send buffer has drained, and on
 /// loopback, where both production listeners face their relay (Caddy, the

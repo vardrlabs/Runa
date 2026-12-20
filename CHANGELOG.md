@@ -543,8 +543,8 @@ under the fixed handover.
   flight. The memory ceiling in `deploy/runa.env`, `docs/DEPLOY.md` and the
   server's `worst_case_mib` now counts these connections, measured on Linux
   with the kernel's buffers included, at 416 KB a place. To make room for
-  them under `MemoryHigh=1700M`, the shipped values allow 184 websockets
-  (`RUNA_MAX_CONNECTIONS`) and 46 from one address, where they would
+  them under `MemoryHigh=1700M`, the shipped values allow 180 websockets
+  (`RUNA_MAX_CONNECTIONS`) and 45 from one address, where they would
   otherwise have allowed 200 and 50; the memory ceiling entry below has the
   whole sum. A box that kept an older `runa.env` needs those two lines
   changed by hand, and the deploy warns about it. The write limit and the
@@ -592,17 +592,33 @@ under the fixed handover.
   harness, 60 readers each kept 1.03 MiB after one relayed 1 MiB frame).
   The server prints its own worst case at boot as `worst_case_mib`. The old
   deploy values come to about 3.6 GB by it, so the shipped ones are now 400
-  MB of history and 184 connections (46 from one address) with a 2048 KB
+  MB of history and 180 connections (45 from one address) with a 2048 KB
   queue. With the records of ended rooms and the HTTP connections, both in
-  entries below, that is about 1655 MB with the onion service on, under
+  entries below, and the kernel's receive queues in the entry after this one,
+  that is about 1658 MB with the onion service on, under
   `MemoryHigh=1700M`; a test fails if `runa.env` and the unit's `MemoryHigh`
   drift apart. The Dockerfile's defaults said they suited a 256 MB container
-  and allowed about 2 GB; they now come to about 507 MB with 48 connections
+  and allowed about 2 GB; they now come to about 503 MB with 46 connections
   and 48 HTTP places, and a test holds them to the 512 MB container they say
   they suit. A server set up before
   this keeps its own `/etc/runa/runa.env` through a redeploy, so its values
   have to be changed by hand. All three have been in every release since
   0.2.0-rc.2.
+- **A held connection could fill the box's TCP memory.** While the room's
+  sending budget holds a member's message, the server stops reading that
+  connection, and Linux let the sender keep filling the connection's receive
+  buffer, which it grows on its own up to 6 MB. Nothing counted that memory:
+  in a test on Linux, 184 connections held this way kept about 300 MB in the
+  kernel and pushed the whole host's TCP memory to its hard limit, past which
+  every TCP connection on the box, Caddy's and tor's included, is refused
+  buffer space. Released versions had a smaller form of it, through a
+  connection whose writes had stalled. RÚNA now gives every connection a
+  fixed receive buffer, `RUNA_SOCKET_RCVBUF_KB` (64 KB by default), set on
+  both listening sockets, which the kernel does not grow; the same test then
+  held 18 MB, and moved as much traffic as before. The memory ceiling counts
+  the kernel's queue for each websocket, so the shipped values are now 180
+  websockets and 45 from one address (about 1658 MB with the onion service),
+  and the Dockerfile's 46 websockets (about 503 MB).
 - **One address could fill the history budget every room shares, and then no
   room could take an edit or compact its way out.** The server holds at most
   `RUNA_MAX_TOTAL_LOG_MB` of history across all rooms. Someone who made rooms

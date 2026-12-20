@@ -947,3 +947,28 @@ async fn many_ipv6_64s_in_one_48_count_as_one_holder_behind_a_proxy() {
     let (line, _b) = status_of_download(addr, "2001:db8:77:99::1").await;
     assert_eq!(line, "HTTP/1.1 429", "a ninth /64 of the same /48 is part of the biggest holder");
 }
+
+/// Final server review, FR-2. While the room's budget holds a frame, the
+/// server does not read that websocket, and Linux grew its receive buffer up
+/// to `tcp_rmem` max (6 MiB) for the peer to fill, which nothing counted.
+/// Both listeners are now made with a fixed receive buffer, which every
+/// socket they accept inherits; a fixed size also turns autotuning off.
+#[tokio::test]
+async fn accepted_sockets_inherit_the_listeners_bounded_receive_buffer() {
+    let want = 64 * 1024;
+    let listener = serve::bind_listener("127.0.0.1:0".parse().unwrap(), want).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(addr).await.unwrap();
+    let (accepted, _) = listener.accept().await.unwrap();
+    let sock = tokio::net::TcpSocket::from_std_stream(accepted.into_std().unwrap());
+    let got = sock.recv_buffer_size().unwrap() as usize;
+    // Linux, where RÚNA is deployed, reports twice what was set (the
+    // kernel's bookkeeping share) and keeps it there. macOS sizes an accepted
+    // socket's receive buffer itself whatever the listener had, so there this
+    // only checks that the listener can be made.
+    #[cfg(target_os = "linux")]
+    assert_eq!(got, 2 * want, "accepted socket's receive buffer is {got}, set {want}");
+    #[cfg(not(target_os = "linux"))]
+    let _ = got;
+    drop(client);
+}

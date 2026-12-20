@@ -21,7 +21,8 @@ SSH_USER=${RUNA_SSH_USER:-ubuntu}
 SSH_KEY=${RUNA_SSH_KEY:-$HOME/.ssh/id_ed25519}
 
 # Sizing. Container memory and the RUNA_* ceilings must move together:
-#   peak ~= 25 MB + 1.4 x LOG_MB + CONNECTIONS x (QUEUE_KB + 3 x 1 MiB frame) + ~32 MB
+#   peak ~= 25 MB + 1.4 x LOG_MB + CONNECTIONS x (QUEUE_KB + 3 x 1 MiB frame
+#           + 2 x 64 KB kernel receive queue) + ~32 MB
 #           + 160 B x max(64 x ROOMS, 65536) records of ended rooms (~10 MB)
 #           + 416 KB x RUNA_MAX_HTTP_CONNECTIONS HTTP places (48 in the container,
 #             set by the Dockerfile; this script passes no value of its own)
@@ -30,7 +31,7 @@ MEM=${RUNA_MEM:-2g}
 LOG_MB=${RUNA_LOG_MB:-400}
 MAX_ROOMS=${RUNA_ROOMS:-512}
 MAX_PEERS=${RUNA_PEERS:-32}
-MAX_CONNS=${RUNA_CONNS:-184}
+MAX_CONNS=${RUNA_CONNS:-180}
 QUEUE_KB=${RUNA_QUEUE_KB:-2048}
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

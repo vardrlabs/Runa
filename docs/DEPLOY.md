@@ -66,7 +66,7 @@ Re-run it to ship an update; it is idempotent. Other knobs:
 | `RUNA_MEM_MAX` / `RUNA_MEM_HIGH` | `2G` / `1700M` | cgroup caps |
 | `RUNA_LOG_MB` | `400` | retained ciphertext, all rooms |
 | `RUNA_ROOMS` / `RUNA_PEERS` | `512` / `32` | |
-| `RUNA_CONNS` / `RUNA_QUEUE_KB` | `184` / `2048` | the queue is never less than 2048 |
+| `RUNA_CONNS` / `RUNA_QUEUE_KB` | `180` / `2048` | the queue is never less than 2048 |
 | `RUNA_NEIGHBOUR_URL` | *(unset)* | a service to health-check afterwards |
 | `RUNA_SKIP_WEB_BUILD` | `0` | `1` ships the `web/dist` you already built instead of rebuilding it |
 | `RUNA_ONION` | `0` | `1` also serves RÚNA as a Tor onion service — see [Onion service](#onion-service) |
@@ -136,7 +136,8 @@ worst case is whatever you configure:
 ```
 peak ≈ 25 MB baseline
      + 1.4 × RUNA_MAX_TOTAL_LOG_MB      (entry records + allocator slack)
-     + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB + 3 × RUNA_MAX_FRAME)
+     + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB + 3 × RUNA_MAX_FRAME
+                               + 2 × RUNA_SOCKET_RCVBUF_KB)
      + ~32 MB rate-limiter tables, fully saturated
      + 160 B × max(64 × RUNA_MAX_ROOMS, 65,536)   (records of ended rooms)
      + 416 KB × RUNA_MAX_HTTP_CONNECTIONS × listeners   (HTTP connections)
@@ -164,6 +165,24 @@ one copy the server makes of it while handling it is the second. In a local
 test, 64 connections each keeping 1 MiB messages held back peaked at
 154 MB, about 2.4 MB each, under the 5 MB each the formula gives them.
 
+While a message is held, though, the peer can go on sending, and the kernel
+queues what it sends in the socket's receive buffer, which nothing in the
+process counts. Linux grows that buffer on its own up to `tcp_rmem` max,
+6 MB by default, and in a test on Linux 184 websockets held this way took
+about 300 MB of kernel memory and pushed the whole box's TCP memory to its
+hard limit, which starves every other TCP socket on the host. RÚNA now sets
+a fixed receive buffer on both listening sockets, `RUNA_SOCKET_RCVBUF_KB`
+(64 by default), which every connection inherits and which stops the kernel
+growing it; Linux keeps twice the value for its own bookkeeping, so each
+websocket counts `2 × RUNA_SOCKET_RCVBUF_KB` more. The same test then held
+18 MB. A larger setting buys nothing on loopback, where Caddy and tor
+connect from: in the same test 64 KB, 256 KB and 2 MB moved the same
+traffic (Linux also caps a setting at `net.core.rmem_max`, 208 KB by
+default, so 256 KB and 2 MB both became 416 KB). Raise it only if clients
+reach RÚNA directly over long distances, where a connection's throughput is
+about its window divided by the round trip; above 64 KB it also raises the
+HTTP term below by its excess over 128 KB a connection.
+
 `RUNA_MAX_CONFIG_BLOB` (4096 bytes by default) is the most encrypted room
 settings a room may keep for its life. The server holds it to 32768 at most:
 a room's restart ticket carries its settings inside two layers of base64, a
@@ -185,23 +204,24 @@ connections charged to their own cgroup: about 240 KB of the process for a
 download nobody reads (hyper's buffers, the file's 64 KiB read buffer, the
 task), counted as 256 KB; up to about 100 KB of kernel send and receive
 buffers when requests are pushed at a connection that is not reading,
-counted as 128 KB; and 32 KB for the idle connection a proxy may keep beside
-each place (18 KB measured). RÚNA holds the unsent part of each answer to
-32 KiB with `TCP_NOTSENT_LOWAT`; without it, 128 held downloads pinned
-313 MiB of socket memory. The websocket term still leaves out the kernel's
-buffers for websockets.
+counted as 128 KB, which is what the default 64 KB receive buffer allows;
+and 32 KB for the idle connection a proxy may keep beside each place (18 KB
+measured). RÚNA holds the unsent part of each answer to 32 KiB with
+`TCP_NOTSENT_LOWAT`; without it, 128 held downloads pinned 313 MiB of socket
+memory.
 
-The shipped values, 400 MB of history, 184 concurrent websockets and 128 HTTP
-places on each of two listeners, work out to about 1655 MB, which leaves
-about 45 MB under `MemoryHigh=1700M` and about 390 MB under the
+The shipped values, 400 MB of history, 180 concurrent websockets and 128 HTTP
+places on each of two listeners, work out to about 1658 MB, which leaves
+about 42 MB under `MemoryHigh=1700M` and about 390 MB under the
 `MemoryMax=2G` cap for what the formula does not model. To fit the HTTP term
-I lowered `RUNA_MAX_CONNECTIONS` from 200 to 184 (each websocket counts about
-5 MB, so that frees 80 MB) and `RUNA_MAX_CONNS_PER_IP` from 50 to 46 to keep it
-at a quarter. The history budget is unchanged. A box whose
-`/etc/runa/runa.env` predates this keeps 200 websockets and gets the default
-128 HTTP places, which comes to about 1736 MB, over `MemoryHigh`: the deploy
-prints a warning for it, and the fix is to set `RUNA_MAX_CONNECTIONS=184` and
-`RUNA_MAX_CONNS_PER_IP=46` there by hand.
+and the kernel's receive queues I lowered `RUNA_MAX_CONNECTIONS` from 200 to
+180 (each websocket counts about 5.2 MB, so that frees 103 MB) and
+`RUNA_MAX_CONNS_PER_IP` from 50 to 45 to keep it at a quarter. The history
+budget is unchanged. A box whose `/etc/runa/runa.env` predates this keeps 200
+websockets and gets the default 128 HTTP places, which comes to about
+1761 MB, over `MemoryHigh`: the deploy prints a warning for it, and the fix
+is to set `RUNA_MAX_CONNECTIONS=180` and `RUNA_MAX_CONNS_PER_IP=45` there by
+hand.
 The server prints its own figure for whatever it was given at boot, as
 `worst_case_mib` in its resource ceiling line; check it against `MemoryHigh`
 after any change. `MemoryHigh` makes the kernel reclaim and throttle before

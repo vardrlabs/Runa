@@ -50,6 +50,7 @@ async fn main() -> Result<()> {
         max_peers_per_room = cfg.max_peers_per_room,
         max_connections = cfg.max_connections,
         max_queue_kib_per_conn = cfg.max_queued_bytes_per_conn / 1024,
+        socket_rcvbuf_kib = cfg.socket_recv_buffer / 1024,
         max_http_connections_per_listener = cfg.max_http_connections,
         http_listeners = cfg.http_listeners(),
         worst_case_mib = cfg.worst_case_bytes() / (1024 * 1024),
@@ -93,7 +94,7 @@ async fn main() -> Result<()> {
             onion_addr.ip().is_loopback(),
             "RUNA_ONION_BIND must be a loopback address: only the local Tor daemon may connect"
         );
-        let listener = tokio::net::TcpListener::bind(onion_addr).await?;
+        let listener = serve::bind_listener(onion_addr, cfg.socket_recv_buffer)?;
         let onion_app = onion::router(app.clone());
         onion_task = Some(tokio::spawn(serve::serve(
             onion::TorListener::new(listener),
@@ -118,7 +119,7 @@ async fn main() -> Result<()> {
     }
 
     let addr: SocketAddr = cfg.bind_addr.parse()?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = serve::bind_listener(addr, cfg.socket_recv_buffer)?;
     if cfg.allow_insecure_ws {
         tracing::warn!("RUNA_ALLOW_INSECURE=1: plain ws:// connections will be accepted");
     }

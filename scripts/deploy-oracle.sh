@@ -26,8 +26,10 @@ SKIP_WEB_BUILD=${RUNA_SKIP_WEB_BUILD:-0}
 
 # Sizing. The cgroup cap and the RUNA_* ceilings must move together, or the
 # kernel kills the process and every live document dies with it:
-#   peak ~= 25 MB + 1.4 x LOG_MB + CONNECTIONS x (QUEUE_KB + 3 x 1 MiB frame) + ~32 MB
+#   peak ~= 25 MB + 1.4 x LOG_MB + CONNECTIONS x (QUEUE_KB + 3 x 1 MiB frame
+#           + 2 x 64 KB kernel receive queue) + ~32 MB
 #           + 160 B x max(64 x ROOMS, 65536) records of ended rooms (~10 MB)
+#           + 416 KB x 128 HTTP places x listeners (2 with RUNA_ONION=1)
 # The queue is never less than two frames (2048 KB), whatever QUEUE_KB says.
 # Defaults suit a host with ~4 GB to spare. Override for a bigger one.
 MEM_MAX=${RUNA_MEM_MAX:-2G}
@@ -35,7 +37,7 @@ MEM_HIGH=${RUNA_MEM_HIGH:-1700M}
 LOG_MB=${RUNA_LOG_MB:-400}
 MAX_ROOMS=${RUNA_ROOMS:-512}
 MAX_PEERS=${RUNA_PEERS:-32}
-MAX_CONNS=${RUNA_CONNS:-184}
+MAX_CONNS=${RUNA_CONNS:-180}
 QUEUE_KB=${RUNA_QUEUE_KB:-2048}
 
 # A neighbouring service to health-check at the end. Empty = skip. Set it
@@ -293,6 +295,7 @@ $SSH "MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
       /^RUNA_MAX_QUEUE_KB=/     { queue = v }
       /^RUNA_MAX_FRAME=/        { frame = v }
       /^RUNA_MAX_HTTP_CONNECTIONS=/ { http = v }
+      /^RUNA_SOCKET_RCVBUF_KB=/ { rcv = v }
       /^RUNA_ONION_BIND=/       { if (v != "") listeners = 2 }
       END {
         if (log_mb == "") log_mb = 512
@@ -302,13 +305,18 @@ $SSH "MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
         if (frame == "")  frame = 1048576
         if (http == "")   http = 128
         if (http < 8)     http = 8
+        if (rcv == "")    rcv = 64
+        if (rcv < 16)     rcv = 16
+        if (rcv > 4096)   rcv = 4096
         if (listeners == "") listeners = (onion == "1") ? 2 : 1
         fk = frame / 1024
         if (queue < 2 * fk) queue = 2 * fk
         tombs = 64 * rooms
         if (tombs < 65536) tombs = 65536
-        http_mb = listeners * http * 416 / 1024
-        worst = 57 + 1.4 * log_mb + conns * (queue + 3 * (fk + 8)) / 1024 + tombs * 160 / 1048576 + http_mb
+        kq = 2 * rcv
+        http_kb = 416 + (kq > 128 ? kq - 128 : 0)
+        http_mb = listeners * http * http_kb / 1024
+        worst = 57 + 1.4 * log_mb + conns * (queue + 3 * (fk + 8) + kq) / 1024 + tombs * 160 / 1048576 + http_mb
         n = substr(high, 1, length(high) - 1) + 0
         if (substr(high, length(high)) == "G") n *= 1024
         printf "  kept values allow about %d MiB at worst; MemoryHigh is %s\n", worst, high

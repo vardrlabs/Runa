@@ -134,6 +134,13 @@ pub struct Config {
     /// The page pings every 15 seconds; browsers slow a background tab's
     /// timers, and three minutes leaves room for that.
     pub socket_idle_limit: Duration,
+    /// The receive buffer every accepted socket gets, in bytes, set on both
+    /// listening sockets (`serve::bind_listener`). Fixed, so the kernel does
+    /// not grow it: a websocket whose frame the room's budget holds is not
+    /// read meanwhile, and with autotuning Linux let its peer fill up to
+    /// 6 MiB there, uncounted. Linux keeps twice this for its bookkeeping,
+    /// which is what `worst_case_bytes` counts.
+    pub socket_recv_buffer: usize,
     /// Hard ceiling on concurrent websocket connections, process-wide. The
     /// per-IP limit bounds one address, not the sum of all of them, and each
     /// live connection carries an outbound queue — so without this the memory
@@ -199,6 +206,7 @@ impl Default for Config {
             max_total_log_bytes: DEFAULT_TOTAL_LOG_BYTES,
             max_queued_bytes_per_conn: 4 * 1024 * 1024,
             socket_idle_limit: Duration::from_secs(180),
+            socket_recv_buffer: DEFAULT_SOCKET_RECV_BUFFER,
             max_connections: 1024,
             max_config_blob_bytes: 4096,
             allow_ceiling_optout: false,
@@ -248,6 +256,9 @@ impl Config {
             c.max_total_log_bytes = mb.saturating_mul(1024 * 1024).max(1024 * 1024);
         }
         c.max_config_blob_bytes = env("RUNA_MAX_CONFIG_BLOB", c.max_config_blob_bytes);
+        if let Some(kb) = std::env::var("RUNA_SOCKET_RCVBUF_KB").ok().and_then(|v| v.parse::<usize>().ok()) {
+            c.socket_recv_buffer = kb.saturating_mul(1024);
+        }
         if let Some(kb) = std::env::var("RUNA_MAX_QUEUE_KB").ok().and_then(|v| v.parse::<usize>().ok()) {
             c.max_queued_bytes_per_conn = kb.saturating_mul(1024);
         }
@@ -340,6 +351,9 @@ impl Config {
         // blob would give its room a ticket no process opens, and the room
         // would end at every restart (final server review, FR-4).
         c.max_config_blob_bytes = c.max_config_blob_bytes.min(MAX_CONFIG_BLOB_CEILING);
+        // Below 16 KiB a connection crawls; above 4 MiB the bound bounds
+        // little more than autotuning did.
+        c.socket_recv_buffer = c.socket_recv_buffer.clamp(16 * 1024, 4 * 1024 * 1024);
         // A frame can wait for a whole frame from every connection in the
         // room, at the room's rate, and the page allows a held frame two
         // minutes (flood review 2, R3). Past `HELD_WAIT_BUDGET` the room is
@@ -399,18 +413,36 @@ impl Config {
     /// budget, plus the 56-byte record and allocation of every entry. The
     /// registry also remembers every room it ended for fifteen minutes, up to
     /// `tombstone_cap` of them with the live rooms. Each listener may also
-    /// hold `max_http_connections` HTTP connections, at `HTTP_CONN_BYTES`
+    /// hold `max_http_connections` HTTP connections, at `http_conn_bytes`
     /// each, until they finish, become websockets or stop taking their
-    /// answer for `http_write_stall`.
+    /// answer for `http_write_stall`. Each websocket also has the kernel's
+    /// receive queue, up to twice `socket_recv_buffer`: the peer fills it
+    /// while a held frame keeps the socket unread (FR-2).
     pub fn worst_case_bytes(&self) -> u64 {
         const MIB: u64 = 1024 * 1024;
-        let per_conn = self.max_queued_bytes_per_conn as u64 + 3 * self.transport_message_cap() as u64;
+        let per_conn = self.max_queued_bytes_per_conn as u64
+            + 3 * self.transport_message_cap() as u64
+            + self.kernel_recv_queue();
         let tombstones = crate::runar::room::tombstone_cap(self.max_rooms) as u64 * crate::runar::room::TOMBSTONE_BYTES;
         (BASELINE_MIB + LIMITER_TABLES_MIB) * MIB
             + self.max_total_log_bytes / 10 * 14
             + self.max_connections as u64 * per_conn
             + tombstones
-            + self.http_listeners() * self.max_http_connections as u64 * HTTP_CONN_BYTES
+            + self.http_listeners() * self.max_http_connections as u64 * self.http_conn_bytes()
+    }
+
+    /// The most the kernel queues for one accepted socket that is not being
+    /// read: twice `socket_recv_buffer`, which Linux reserves for its own
+    /// bookkeeping beside the data.
+    pub fn kernel_recv_queue(&self) -> u64 {
+        2 * self.socket_recv_buffer as u64
+    }
+
+    /// What one HTTP place can make the service hold: `HTTP_CONN_BYTES`, or
+    /// more when the receive buffer allows its kernel queues more than the
+    /// 128 KiB counted there.
+    pub fn http_conn_bytes(&self) -> u64 {
+        HTTP_CONN_BYTES + self.kernel_recv_queue().saturating_sub(HTTP_KERNEL_BYTES)
     }
 
     /// The clearnet listener, and the onion listener if there is one.
@@ -427,8 +459,15 @@ impl Config {
 /// pushed at it that are never read: 101 KiB of kernel buffers in all. Taken
 /// together, 256 KiB of process and 128 KiB of kernel. Behind a proxy a
 /// listener may also keep one idle connection per place, which measured
-/// 18 KiB; 32 KiB is counted for it.
-pub const HTTP_CONN_BYTES: u64 = (256 + 128 + 32) * 1024;
+/// 18 KiB; 32 KiB is counted for it. The 128 KiB of kernel was measured with
+/// Linux's default 128 KiB receive buffer, which a 64 KiB `SO_RCVBUF` gives
+/// too (`DEFAULT_SOCKET_RECV_BUFFER`); a larger setting adds its excess
+/// (`Config::http_conn_bytes`).
+pub const HTTP_CONN_BYTES: u64 = (256 + HTTP_KERNEL_BYTES / 1024 + 32) * 1024;
+/// The kernel part of `HTTP_CONN_BYTES`.
+const HTTP_KERNEL_BYTES: u64 = 128 * 1024;
+/// See `Config::socket_recv_buffer`.
+pub const DEFAULT_SOCKET_RECV_BUFFER: usize = 64 * 1024;
 /// The largest `RUNA_MAX_CONFIG_BLOB` a restart ticket can carry, with room
 /// to spare. 32 KiB is 43,692 characters of base64; with every other field
 /// at its largest (a 64-character name, every number at its maximum) the
@@ -667,6 +706,33 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// FR-2: each websocket counts the kernel's receive queue, twice the
+    /// receive buffer, and a buffer above the default raises each HTTP
+    /// place by what its queue can hold past the 128 KiB counted there.
+    #[test]
+    fn the_receive_buffer_is_counted_and_kept_in_range() {
+        let mut usual = super::Config::default();
+        usual.settle();
+        assert_eq!(usual.socket_recv_buffer, 64 * 1024);
+        assert_eq!(usual.kernel_recv_queue(), 128 * 1024);
+        assert_eq!(usual.http_conn_bytes(), super::HTTP_CONN_BYTES);
+        let one = super::Config { max_connections: 1, ..usual.clone() };
+        let two = super::Config { max_connections: 2, ..usual.clone() };
+        assert_eq!(
+            two.worst_case_bytes() - one.worst_case_bytes(),
+            usual.max_queued_bytes_per_conn as u64 + 3 * usual.transport_message_cap() as u64 + 128 * 1024
+        );
+        let mut big = super::Config { socket_recv_buffer: 1024 * 1024, ..super::Config::default() };
+        big.settle();
+        assert_eq!(big.http_conn_bytes(), super::HTTP_CONN_BYTES + 2 * 1024 * 1024 - 128 * 1024);
+        let mut tiny = super::Config { socket_recv_buffer: 1, ..super::Config::default() };
+        tiny.settle();
+        assert_eq!(tiny.socket_recv_buffer, 16 * 1024);
+        let mut huge = super::Config { socket_recv_buffer: usize::MAX, ..super::Config::default() };
+        huge.settle();
+        assert_eq!(huge.socket_recv_buffer, 4 * 1024 * 1024);
     }
 
     #[test]
