@@ -82,6 +82,10 @@ struct JoinBody {
     heartbeat: bool,
     /// This session's ECDH P-256 key and the session's signature over it
     /// (amendment J). Kept only when both are well formed.
+    /// This page understands ERROR 4016 (reload required); pages from 0.5.6
+    /// on send it.
+    #[serde(default)]
+    reload_notice: bool,
     #[serde(default)]
     kx_pubkey: Option<String>,
     #[serde(default)]
@@ -597,20 +601,21 @@ async fn run_connection(
     // seconds for its turn makes it give the connection up and come back as
     // a newcomer to any running vote, which a member flooding the room could
     // use to change the link without it (flood review 2 round 2, N1). It
-    // also cannot be handed a rotated key or vote on a removal. No answer
-    // makes that page tell its user to reload; ERROR 4004 makes it say
-    // "your latest edits did not reach anyone. Copy your work out", keep its
-    // text on screen and keep trying, which is the safest for that text. Its
-    // key has been checked, so this says nothing to a guesser.
+    // also cannot be handed a rotated key or vote on a removal. A page from
+    // 0.5.6 on says it understands a reload notice and gets ERROR 4016: it
+    // stops trying, keeps its text on screen and asks its user to copy
+    // anything recent and reload. A 0.5.5 page or older knows no answer that
+    // asks for a reload; ERROR 4004 makes it say "your latest edits did not
+    // reach anyone. Copy your work out", keep its text on screen and keep
+    // trying, which is the safest for that text, though the reason it gives
+    // is wrong. Its key has been checked, so this says nothing to a guesser.
     if join.heartbeat && kx.is_none() {
-        let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::FrameTooLarge))).await;
+        let code = if join.reload_notice { WireCode::ReloadRequired } else { WireCode::FrameTooLarge };
+        let _ = sink.send(Message::Binary(error_frame(room_id, code))).await;
         let _ = sink
-            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                code: u16::from(WireCode::FrameTooLarge),
-                reason: "".into(),
-            })))
+            .send(Message::Close(Some(axum::extract::ws::CloseFrame { code: u16::from(code), reason: "".into() })))
             .await;
-        return Err(WireCode::FrameTooLarge);
+        return Err(code);
     }
 
     // A join puts a PEER_JOIN in every member's queue now and a PEER_LEAVE

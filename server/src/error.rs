@@ -24,6 +24,10 @@ pub enum WireCode {
     /// A joined connection completed no message for `socket_idle_limit`.
     /// Sent as a close code; the client reconnects.
     Idle = 4015,
+    /// This page is older than the server accepts, and only a reload helps.
+    /// Sent as an ERROR and then as the close code, only to a page that said
+    /// in its JOIN that it understands it (`reload_notice`, from 0.5.6 on).
+    ReloadRequired = 4016,
     /// The process is stopping to be replaced, and has handed each room a
     /// ticket to come back with (amendment I). The standard WebSocket code for
     /// it, so a client that knows nothing of tickets still reads a restart.

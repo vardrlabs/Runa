@@ -467,6 +467,28 @@ async fn a_page_from_before_0_6_is_told_its_edits_do_not_reach_anyone() {
     assert_eq!(ack["roster"].as_array().unwrap().len(), 2, "a client without heartbeats still joins");
 }
 
+/// A page from 0.5.6 on says it understands a reload notice (`reload_notice`
+/// in JOIN). Turned away for the same reason, it gets ERROR 4016 and close
+/// 4016, which makes it stop trying and ask its user to copy anything recent
+/// and reload, instead of 4004's wrong "room is full".
+#[tokio::test]
+async fn a_page_from_0_5_6_is_asked_to_reload() {
+    let s = spawn(cfg_with(30_000, 0)).await;
+    let k = create(&s).await;
+    let (mut a, _) = join_with(&s, &k, json!({"heartbeat": true})).await;
+    let _own = next_ft(&mut a, 0x07).await;
+
+    let mut old = join_raw(&s, &k, json!({"heartbeat": true, "acks": true, "reload_notice": true})).await;
+    let err = json_body(&next_ft(&mut old, 0x30).await);
+    assert_eq!(err["code"], 4016);
+    assert_eq!(close_code(&mut old).await, 4016);
+    assert!(frames_of(&mut a, 0x07, 300).await.is_empty(), "a PEER_JOIN went out for the refused page");
+
+    // A 0.6.0 page sends the notice flag too, with its key-agreement key, and joins.
+    let (_new, ack) = join_with(&s, &k, json!({"heartbeat": true, "reload_notice": true})).await;
+    assert_eq!(ack["roster"].as_array().unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn a_client_without_key_agreement_is_closed_when_a_step_is_accepted() {
     let s = spawn(cfg_with(30_000, 0)).await;
