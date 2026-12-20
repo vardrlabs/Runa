@@ -678,6 +678,8 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "hmac",
+ "hyper",
+ "hyper-util",
  "libc",
  "rlimit",
  "secrecy",

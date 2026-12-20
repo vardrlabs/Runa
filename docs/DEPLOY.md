@@ -90,12 +90,15 @@ that a hard error rather than a surprise in production.
 | 4 | `git archive` the commit; tar the bundle; `scp` both |
 | 5 | Build on the box with `--locked`, niced, stamping commit + digest into the binary |
 | 6 | Install binary, swap assets atomically, install unit, restart |
-| 7 | Append the Caddy vhost behind backup → validate → rollback-on-failure; if Caddy comes from its official apt repository, add that origin to unattended-upgrades (`/etc/apt/apt.conf.d/52runa-caddy`) |
+| 7 | Append the Caddy vhost if it is not there yet (built and validated beside the live Caddyfile, then renamed over it); an existing vhost is left alone, with a notice if it differs from the shipped copy; if Caddy comes from its official apt repository, add that origin to unattended-upgrades (`/etc/apt/apt.conf.d/52runa-caddy`) |
 | 8 | Verify: loopback bind, HTTPS 200, `/version` matches, no client IPs in logs, other sites still healthy |
 
-Step 7 never edits another site's configuration. It backs the file up,
-appends, validates, and restores the backup if validation fails — a broken
-Caddyfile would take TLS down for every site on the box.
+Step 7 never edits another site's configuration, and never edits a RÚNA
+vhost that is already there. On the first deploy it builds the new Caddyfile
+beside the live one, validates it, and only then renames it into place, so a
+failure leaves the live file as it was, because a broken Caddyfile would take
+TLS down for every site on the box. It keeps a backup in case the reload
+goes wrong.
 
 ## Sizing
 
@@ -125,6 +128,100 @@ Two variables must stay unset in production:
 - `RUNA_ALLOW_INSECURE` — permits plain `ws://`.
 - `RUNA_ALLOW_CEILING_OPTOUT` — lets any anonymous caller create a room that
   never expires, which is a permanent memory reservation.
+
+## HTTP limits
+
+RÚNA holds every HTTP connection to these limits itself, on the clearnet
+listener and the onion listener alike. They are fixed in the binary, not set
+in `runa.env`:
+
+| Limit | Value | What happens past it |
+|---|---|---|
+| Time to send a request's headers | 10 s | the connection is closed |
+| Time a kept-alive connection may sit idle between requests | 10 s | the connection is closed |
+| Size of a request's headers | 16 KiB | `431`, and the connection is closed |
+| Size of a request body | 80 KiB | `413` |
+| Time for an `/api` request's body to arrive and its answer to go out, once its headers are in | 10 s | `408` |
+| Time open HTTP connections get to finish when the service stops | 10 s | the process exits anyway |
+
+A websocket leaves these limits once it is upgraded; the per-connection frame
+and byte limits take over from there.
+
+The stop limit comes after the restart countdown and the handover. The
+handover gives the members still connected their room's tickets one at a
+time, with up to 2 s for each member whose connection is backed up, then
+waits up to 3 s for those connections to close. So the longest stop is
+`RUNA_SHUTDOWN_GRACE_SECS`, plus up to 2 s for each backed-up member, plus
+3 s, plus the 10 s drain, and that has to stay below `TimeoutStopSec` in
+`runa.service` (90 s as shipped). With the shipped 60 s grace, that leaves
+room for about eight members whose connections are backed up.
+
+Through 0.5.5 none of the first three existed: a connection that sent part of
+its headers and stopped was held forever, with up to about 400 KB of buffer
+behind it, and 1,000 of them held 425 MB in a local test. With the limits,
+1,000 such connections held about 27 MB and were all closed 10 s later. The
+number of HTTP connections is still not capped, though, so the memory they
+can hold for those 10 s grows with how fast one source can open them.
+
+On the clearnet side Caddy sits in front and meets every connection first,
+so it has limits of its own. `deploy/Caddyfile.runa` carries two, and both
+stay inside the RÚNA vhost:
+
+- `request_body /api/* { max_size 96KB }`, a body cap a little above
+  RÚNA's, so Caddy refuses a larger body without passing it on. Only `/api`
+  takes a body, and the websocket path stays outside the cap whatever
+  protocol carries the socket;
+- `transport http { keepalive 5s }` on the `reverse_proxy`. RÚNA closes a
+  kept-alive connection after 10 idle seconds, and Caddy keeps idle upstream
+  connections for 2 minutes unless told otherwise. A POST that Caddy sends on
+  a connection RÚNA is closing is not retried, and the visitor gets a 502, so
+  Caddy has to let go first.
+
+`deploy-oracle.sh` appends the vhost only on the first deploy. It never
+edits a vhost that is already there. When the one on the box differs from
+the shipped copy, it prints a notice and carries on. So on a box that already
+runs RÚNA, or if you look after Caddy yourself, add these lines by hand
+inside the RÚNA site block you already have, keeping its `log` and `tls`
+lines as they are:
+
+```caddy
+	request_body /api/* {
+		max_size 96KB
+	}
+	reverse_proxy 127.0.0.1:3000 {
+		transport http {
+			keepalive 5s
+		}
+	}
+```
+
+The `reverse_proxy` lines replace the plain `reverse_proxy 127.0.0.1:3000`
+line. Then check the file with
+`sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile` and
+load it with `sudo systemctl reload caddy`. A reload closes every open
+websocket on the box, RÚNA's included, so do it while the rooms are quiet.
+
+Caddy's read timeouts are global options (`servers { timeouts { ... } }`)
+and apply to every site on the box, so the deploy does not set them. Caddy
+documents defaults of 1 minute for `read_header` and 5 minutes for `idle`.
+If every site on the box can live with it, something like this is a
+reasonable backstop:
+
+```caddy
+{
+	servers {
+		timeouts {
+			read_header 10s
+			idle 2m
+		}
+	}
+}
+```
+
+Check the option names against the documentation for the Caddy version on
+the box (`caddy version`) before using them. The onion listener has no
+proxy in front of it, which is why RÚNA's own limits are the ones that
+count there.
 
 ## Onion service
 

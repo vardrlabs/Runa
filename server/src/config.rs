@@ -35,6 +35,11 @@ pub struct Config {
     /// Bodies are a few kilobytes; without a deadline a client could hold
     /// a part-sent body, and the memory reserved for it, as long as it liked.
     pub http_request_timeout: Duration,
+    /// How long a connection may take to send a request's headers, and how
+    /// long a kept-alive connection may sit idle before its next request.
+    /// Without it a client could hold a half-sent request head, and the
+    /// buffer behind it, for as long as it liked.
+    pub http_header_timeout: Duration,
     pub auth_attempts_per_room_per_min: u32,
     pub auth_attempts_per_ip_per_min: u32,
     /// Concurrent websocket connections one address may hold. Offices, schools
@@ -100,6 +105,7 @@ impl Default for Config {
             default_idle_ceiling: Duration::from_secs(12 * 3600),
             auth_floor: Duration::from_millis(250),
             http_request_timeout: Duration::from_secs(10),
+            http_header_timeout: Duration::from_secs(10),
             auth_attempts_per_room_per_min: 5,
             auth_attempts_per_ip_per_min: 30,
             max_conns_per_ip: 64,
