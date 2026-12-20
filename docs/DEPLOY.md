@@ -66,7 +66,7 @@ Re-run it to ship an update; it is idempotent. Other knobs:
 | `RUNA_MEM_MAX` / `RUNA_MEM_HIGH` | `2G` / `1700M` | cgroup caps |
 | `RUNA_LOG_MB` | `400` | retained ciphertext, all rooms |
 | `RUNA_ROOMS` / `RUNA_PEERS` | `512` / `32` | |
-| `RUNA_CONNS` / `RUNA_QUEUE_KB` | `180` / `2048` | the queue is never less than 2048 |
+| `RUNA_CONNS` / `RUNA_QUEUE_KB` | `168` / `2048` | the queue is never less than 2048 |
 | `RUNA_NEIGHBOUR_URL` | *(unset)* | a service to health-check afterwards |
 | `RUNA_SKIP_WEB_BUILD` | `0` | `1` ships the `web/dist` you already built instead of rebuilding it |
 | `RUNA_ONION` | `0` | `1` also serves RÚNA as a Tor onion service — see [Onion service](#onion-service) |
@@ -89,7 +89,7 @@ that a hard error rather than a surprise in production.
 | 3 | Bundle digest, computed the way `release.yml` computes it |
 | 4 | `git archive` the commit; tar the bundle; `scp` both |
 | 5 | Build on the box with `--locked`, niced, stamping commit + digest into the binary |
-| 6 | Install binary, swap assets atomically, install unit, restart |
+| 6 | Install binary, swap assets atomically, install unit, cap the kernel's TCP buffer autotuning at 1 MB box-wide (`/etc/sysctl.d/60-runa-tcp.conf`, see Sizing), restart |
 | 7 | Append the Caddy vhost if it is not there yet (built and validated beside the live Caddyfile, then renamed over it); an existing vhost is left alone, with a notice if it differs from the shipped copy; if Caddy comes from its official apt repository, add that origin to unattended-upgrades (`/etc/apt/apt.conf.d/52runa-caddy`) |
 | 8 | Verify: loopback bind, HTTPS 200, `/version` matches, no client IPs in logs, other sites still healthy |
 
@@ -137,10 +137,10 @@ worst case is whatever you configure:
 peak ≈ 25 MB baseline
      + 1.4 × RUNA_MAX_TOTAL_LOG_MB      (entry records + allocator slack)
      + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB + 3 × RUNA_MAX_FRAME
-                               + 2 × RUNA_SOCKET_RCVBUF_KB)
+                               + 2 × RUNA_SOCKET_RCVBUF_KB + 2 × RUNA_SOCKET_SNDBUF_KB)
      + ~32 MB rate-limiter tables, fully saturated
      + 160 B × max(64 × RUNA_MAX_ROOMS, 65,536)   (records of ended rooms)
-     + 416 KB × RUNA_MAX_HTTP_CONNECTIONS × listeners   (HTTP connections)
+     + 544 KB × RUNA_MAX_HTTP_CONNECTIONS × listeners   (HTTP connections)
 ```
 
 Two things in the connection term are easy to miss. The queue is never less
@@ -178,10 +178,40 @@ websocket counts `2 × RUNA_SOCKET_RCVBUF_KB` more. The same test then held
 18 MB. A larger setting buys nothing on loopback, where Caddy and tor
 connect from: in the same test 64 KB, 256 KB and 2 MB moved the same
 traffic (Linux also caps a setting at `net.core.rmem_max`, 208 KB by
-default, so 256 KB and 2 MB both became 416 KB). Raise it only if clients
-reach RÚNA directly over long distances, where a connection's throughput is
-about its window divided by the round trip; above 64 KB it also raises the
-HTTP term below by its excess over 128 KB a connection.
+default, so 256 KB and 2 MB both became 416 KB).
+
+The fixed buffer does cap a connection's uploads at about the buffer divided
+by the round trip: in a test with added delay, 64 KB gave 4.1 MB/s at 20 ms,
+1.6 MB/s at 50 ms and 0.82 MB/s at 100 ms. That is plenty where the proxy is
+on the same host (Caddy, tor, Docker behind a local proxy) or in the same
+region, and too little where it is not, or where clients connect directly
+with `RUNA_ALLOW_INSECURE`: a connection may send 1 MiB a second, and a page
+sending a whole document after a restore can fall behind its 10 s
+acknowledgement wait. There, set `RUNA_SOCKET_RCVBUF_KB` to at least
+2 MiB/s times the round trip, about 200 at 100 ms, and raise
+`net.core.rmem_max` to match, since Linux caps a larger request at it.
+
+The same holds on the way out. A reader that is slow to take what RÚNA
+sends, or a proxy whose own buffers are full because its client is slow,
+leaves RÚNA's writes queued in the kernel, and with the send buffer left to
+autotune, 128 such websockets held 53 to 80 MB there in a test on Linux.
+RÚNA sets a fixed send buffer too, `RUNA_SOCKET_SNDBUF_KB` (64 by default),
+and the same test then held 16 MB, exactly 128 times 128 KB, while moving as
+much traffic as before; each websocket counts `2 × RUNA_SOCKET_SNDBUF_KB`.
+Above 64 KB each, the two buffers also raise the HTTP term below by their
+excess.
+
+The proxy's own sockets are not RÚNA's to size, so the oracle deploy caps
+the kernel's autotuning for every socket on the box, in
+`/etc/sysctl.d/60-runa-tcp.conf`: `net.ipv4.tcp_rmem` and `tcp_wmem` at most
+1 MB, and `net.core.rmem_max` and `wmem_max` 1 MB, against Ubuntu's 6 MB,
+4 MB and 208 KB. That keeps Caddy's and tor's connections to slow clients
+from taking the box's TCP memory to its limit, which stops every TCP socket
+on the host. It leaves loopback untouched (13.6 GB/s in the test above) and
+an autotuned connection at 7 MB/s at a 100 ms round trip and 2.2 MB/s at
+300 ms, against 30 and 3.8 without the cap, well above what a visitor's
+page needs. The default 208 KB of `rmem_max` would otherwise also cap a
+larger `RUNA_SOCKET_RCVBUF_KB`; 1 MB lets it reach 512.
 
 `RUNA_MAX_CONFIG_BLOB` (4096 bytes by default) is the most encrypted room
 settings a room may keep for its life. The server holds it to 32768 at most:
@@ -199,28 +229,28 @@ The HTTP term is for connections that have not become websockets: page
 loads, `/api` requests, and a client that asked for something and is slow to
 take it, or never takes it. Each listener holds at most
 `RUNA_MAX_HTTP_CONNECTIONS` of them, so `listeners` is 2 with the onion
-service on and 1 without. The 416 KB was measured on Linux with 128 held
-connections charged to their own cgroup: about 240 KB of the process for a
-download nobody reads (hyper's buffers, the file's 64 KiB read buffer, the
-task), counted as 256 KB; up to about 100 KB of kernel send and receive
-buffers when requests are pushed at a connection that is not reading,
-counted as 128 KB, which is what the default 64 KB receive buffer allows;
-and 32 KB for the idle connection a proxy may keep beside each place (18 KB
+service on and 1 without. The 544 KB comes from a measurement on Linux with
+128 held connections charged to their own cgroup: about 240 KB of the
+process for a download nobody reads (hyper's buffers, the file's 64 KiB
+read buffer, the task), counted as 256 KB; up to about 100 KB of kernel send
+and receive buffers when requests are pushed at a connection that is not
+reading, counted at what the two fixed 64 KB buffers allow, 256 KB; and
+32 KB for the idle connection a proxy may keep beside each place (18 KB
 measured). RÚNA holds the unsent part of each answer to 32 KiB with
 `TCP_NOTSENT_LOWAT`; without it, 128 held downloads pinned 313 MiB of socket
 memory.
 
-The shipped values, 400 MB of history, 180 concurrent websockets and 128 HTTP
-places on each of two listeners, work out to about 1658 MB, which leaves
-about 42 MB under `MemoryHigh=1700M` and about 390 MB under the
+The shipped values, 400 MB of history, 168 concurrent websockets and 128 HTTP
+places on each of two listeners, work out to about 1649 MB, which leaves
+about 51 MB under `MemoryHigh=1700M` and about 400 MB under the
 `MemoryMax=2G` cap for what the formula does not model. To fit the HTTP term
-and the kernel's receive queues I lowered `RUNA_MAX_CONNECTIONS` from 200 to
-180 (each websocket counts about 5.2 MB, so that frees 103 MB) and
-`RUNA_MAX_CONNS_PER_IP` from 50 to 45 to keep it at a quarter. The history
+and the kernel's socket buffers I lowered `RUNA_MAX_CONNECTIONS` from 200 to
+168 (each websocket counts about 5.3 MB, so that frees 169 MB) and
+`RUNA_MAX_CONNS_PER_IP` from 50 to 42 to keep it at a quarter. The history
 budget is unchanged. A box whose `/etc/runa/runa.env` predates this keeps 200
 websockets and gets the default 128 HTTP places, which comes to about
-1761 MB, over `MemoryHigh`: the deploy prints a warning for it, and the fix
-is to set `RUNA_MAX_CONNECTIONS=180` and `RUNA_MAX_CONNS_PER_IP=45` there by
+1818 MB, over `MemoryHigh`: the deploy prints a warning for it, and the fix
+is to set `RUNA_MAX_CONNECTIONS=168` and `RUNA_MAX_CONNS_PER_IP=42` there by
 hand.
 The server prints its own figure for whatever it was given at boot, as
 `worst_case_mib` in its resource ceiling line; check it against `MemoryHigh`

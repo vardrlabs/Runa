@@ -663,7 +663,7 @@ at startup:
 resource ceiling: retained ciphertext will not exceed max_total_log_mib across
 all rooms, and clients cannot make the process hold more than worst_case_mib
 max_rooms=512 max_log_mib_per_room=32 max_total_log_mib=512 ...
-max_connections=1024 max_queue_kib_per_conn=4096 worst_case_mib=8155
+max_connections=1024 max_queue_kib_per_conn=4096 worst_case_mib=8299
 ```
 
 That last figure is the closed form below, worked out for the values the
@@ -705,7 +705,8 @@ the shared half again.
 | `RUNA_HTTP_WRITE_STALL_SECS` | `30` | How long a write to an HTTP connection may wait with nothing going out before the connection is dropped. It counts time without progress, not the length of a download: with the 32 KiB low-water mark RÚNA sets on each socket, readers of the editor bundle at 10 KB/s and up finish. Between 5 and 600 |
 | `RUNA_SHUTDOWN_GRACE_SECS` | `60` | On SIGTERM, how long every open room is shown a countdown before the process stops. `0` stops at once |
 | `RUNA_RESTART_KEY` | unset | 64 hex characters. Lets open rooms carry over a restart: the stopping process hands each member a ticket signed with it, and the next process, holding the same key, takes the room back from their copies. Unset, a restart ends every room. A secret; both deploy scripts generate it once into a root-only file and never rotate it |
-| `RUNA_SOCKET_RCVBUF_KB` | `64` | The receive buffer every connection gets, set on both listening sockets and fixed so the kernel does not grow it. While the room holds a connection's message back the server does not read it, and the kernel queues up to twice this for it. 16 to 4096; Linux also caps it at `net.core.rmem_max`. Raise it only for clients that reach RÚNA directly over long distances |
+| `RUNA_SOCKET_RCVBUF_KB` | `64` | The receive buffer every connection gets, set on both listening sockets and fixed so the kernel does not grow it. While the room holds a connection's message back the server does not read it, and the kernel queues up to twice this for it. 16 to 4096; Linux also caps it at `net.core.rmem_max` (208 KB by default, 1 MB after the oracle deploy). It also caps uploads at about this divided by the round trip, so where the proxy is not on the same host or in the same region, or clients connect directly, set it to at least 2 MiB/s times the round trip (about 200 at 100 ms) |
+| `RUNA_SOCKET_SNDBUF_KB` | `64` | The send buffer every connection gets, set and fixed the same way. A reader that is slow to take what it is sent leaves up to twice this in the kernel. 16 to 4096, capped by `net.core.wmem_max`; the same round-trip rule applies to downloads from a distant proxy |
 | `RUNA_MAX_QUEUE_KB` | `4096` | Bytes one connection may have queued but not yet written to its socket, counting 64 bytes per frame on top of its length. Floored at twice `RUNA_MAX_FRAME`, so raising the frame cap raises this too, and a setting under 2048 at the default frame is really 2048. Presence and log replay may use half of it; the other half is kept for edits and the frames a member must not miss |
 | `RUNA_ROOMS_PER_HR` | `20` | Unlisted rooms one address may create per hour |
 | `RUNA_NAMED_PER_HR` | `5` | Named rooms one address may create per hour |
@@ -723,7 +724,7 @@ RUNA_TRUSTED_PROXY=1 RUNA_BIND=127.0.0.1:3000 RUNA_DIST=web/dist \
   ./runa-server
 ```
 
-That works out to roughly `25 + 179 + 494 + 32 + 10 + 52 ≈ 792 MB` worst
+That works out to roughly `25 + 179 + 506 + 32 + 10 + 68 ≈ 820 MB` worst
 case, the last two terms being the records of ended rooms (never fewer than
 65,536 of them) and 128 HTTP connections on the one listener. The
 connection term dominates once `RUNA_MAX_FRAME` is 1 MiB, because each
@@ -738,10 +739,10 @@ The worst case has a closed form, which is the point of the last two:
 peak ≈ 25 MB baseline
      + 1.4 × RUNA_MAX_TOTAL_LOG_MB      (entry overhead and allocator slack)
      + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB + 3 × RUNA_MAX_FRAME
-                               + 2 × RUNA_SOCKET_RCVBUF_KB)
+                               + 2 × RUNA_SOCKET_RCVBUF_KB + 2 × RUNA_SOCKET_SNDBUF_KB)
      + ~32 MB rate-limiter tables, fully saturated
      + 160 B × max(64 × RUNA_MAX_ROOMS, 65,536)   (records of ended rooms)
-     + 416 KB × RUNA_MAX_HTTP_CONNECTIONS × listeners   (2 with RUNA_ONION_BIND)
+     + 544 KB × RUNA_MAX_HTTP_CONNECTIONS × listeners   (2 with RUNA_ONION_BIND)
 ```
 
 The 1.4 factor is because the budget counts frame bytes; each log entry also

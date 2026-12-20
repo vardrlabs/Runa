@@ -637,13 +637,16 @@ const UNSENT_LOW_WATER: i32 = 32 * 1024;
 /// grew its receive buffer up to `tcp_rmem` max (6 MiB) for the peer to fill,
 /// which the memory ceiling did not count (final server review, FR-2). Set
 /// before `listen`, so the window the handshake offers already fits it.
-pub fn bind_listener(addr: SocketAddr, recv_buf: usize) -> io::Result<tokio::net::TcpListener> {
+pub fn bind_listener(addr: SocketAddr, recv_buf: usize, send_buf: usize) -> io::Result<tokio::net::TcpListener> {
     let socket = if addr.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
     // As `TcpListener::bind` does, so a restart can bind while the last
     // process's connections sit in TIME_WAIT.
     #[cfg(unix)]
     socket.set_reuseaddr(true)?;
     socket.set_recv_buffer_size(u32::try_from(recv_buf).unwrap_or(u32::MAX))?;
+    // The same for what is written: a fixed send buffer bounds what the
+    // kernel holds for a reader that is slow to take it (R2-2).
+    socket.set_send_buffer_size(u32::try_from(send_buf).unwrap_or(u32::MAX))?;
     socket.bind(addr)?;
     socket.listen(1024)
 }
