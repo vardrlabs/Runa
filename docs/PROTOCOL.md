@@ -40,7 +40,7 @@ Encrypted body = `counter` (8 B BE) `||` AES-256-GCM output `||` tag (16 B).
 
 | Value | Name | Dir | Body |
 |---|---|---|---|
-| 0x01 | JOIN | C→S | JSON `{auth_key_b64? (32 B), session_pubkey_b64 (32 B), client_version, acks?, indexed?, heartbeat?}` — amendments E, G, H |
+| 0x01 | JOIN | C→S | JSON `{auth_key_b64? (32 B), session_pubkey_b64 (32 B), client_version, acks?, indexed?, heartbeat?, reload_notice?}`. Amendments E, G, H; `reload_notice` below |
 | 0x02 | JOIN_ACK | S→C | JSON `{peer_id, epoch, log_len, base_index, has_snapshot, ttl, elapsed_secs, ceiling_optout, kdf:{alg,m,t,p,salt_b64}, config_blob?, roster:[{peer_id,pubkey_b64,joined_at_seq}], acks?, limits?:{max_frame_bytes,frames_per_sec,bytes_per_sec}, indexed?, heartbeat?, log_id}` — amendments E, G, H, I |
 | 0x03 | DOC_UPDATE | both | encrypted Yjs update, or one part of a split one — amendment E |
 | 0x04 | DOC_SYNC_REQ | C→S | JSON `{from_index}` (index form; state vectors leak clocks and are not used) |
@@ -64,7 +64,23 @@ Encrypted body = `counter` (8 B BE) `||` AES-256-GCM output `||` tag (16 B).
 Error codes: 4001 AUTH_FAILED · 4002 RATE_LIMITED · 4003 ROOM_FULL ·
 4004 FRAME_TOO_LARGE · 4005 PROTOCOL_ERROR · 4006 EPOCH_STALE ·
 4007 TOO_MANY_CONNECTIONS · 4008 SERVER_FULL ·
-4010 PURGED · 4011 EXPIRED · 4012 NAME_TAKEN · 4013 NAME_INVALID.
+4010 PURGED · 4011 EXPIRED · 4012 NAME_TAKEN · 4013 NAME_INVALID ·
+4016 RELOAD_REQUIRED.
+
+**4016 RELOAD_REQUIRED and `reload_notice`.** From 0.5.6 every page sends
+`"reload_notice": true` in its JOIN, saying it understands 4016. Servers ignore
+JOIN fields they do not know, so older servers are unaffected. A server sends
+4016, as an ERROR frame, a close code or both, when the page was loaded before
+the server was updated and can no longer take its edits. A page that receives
+it stops reconnecting, keeps the editor and its text on screen (read-only),
+keeps the room's key, and asks the person to copy what they need and the
+room's link, then reload the tab. It does not navigate away and does not wipe
+on the notice. An idle room's expiry clock stops, since the tab can no longer
+see the room's activity; an absolute deadline still runs, and when it passes
+the tab clears as it always has. A 4016 that answers the first JOIN shows the
+same notice in place of "connecting". A server that sees
+no `reload_notice` knows the page predates 4016 and must not rely on it. The
+0.5.6 server never sends 4016.
 
 1012 (the standard *Service Restart* close code) ends every connection that
 was handed a restart ticket (amendment I).

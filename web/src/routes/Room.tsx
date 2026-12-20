@@ -12,7 +12,7 @@ self.MonacoEnvironment = {
     return new Worker(new URL("monaco-editor/esm/vs/editor/editor.worker.js", import.meta.url), { type: "module" });
   },
 };
-import { Session, type LadderPhase } from "../session";
+import { Session, reloadNoticeText, type LadderPhase } from "../session";
 import {
   deriveRoomKeys,
   parseFragment,
@@ -86,6 +86,8 @@ function JoinableRoom(props: RoomProps) {
   // refresh forgets it. Said once, so nobody refreshes and is locked out.
   const [highestNotice, setHighestNotice] = useState(false);
   const [historyPressure, setHistoryPressure] = useState<string | null>(null);
+  const [reloadRequired, setReloadRequired] = useState(false);
+  const [highestLevel, setHighestLevel] = useState(false);
   const [tally, setTally] = useState<{ approved: number; total: number; waitingOn?: string } | null>(null);
   const [diverged, setDiverged] = useState(false);
   // A restart the server has announced, as a deadline on this page's clock.
@@ -271,6 +273,7 @@ function JoinableRoom(props: RoomProps) {
             if (props.name) applyNamedSecurityLevel(props.name, level);
             else if (props.roomIdHex && props.fragment) applySecurityLevel(props.roomIdHex, props.fragment, level);
             else return;
+            setHighestLevel(level === "highest");
             if (level === "highest" && !highestNoticeShown) setHighestNotice(true);
           },
           onShredRejected: (reason) => {
@@ -289,6 +292,14 @@ function JoinableRoom(props: RoomProps) {
           onDivergence: (d) => setDiverged(d),
           onPurge: () => setPhase({ kind: "purged" }),
           onRoomUnavailable: () => setPhase({ kind: "unavailable" }),
+          onReloadRequired: () => {
+            // Keep the editor and its text exactly where they are, so the
+            // person can copy what they wrote. Nothing is wiped and the key is
+            // kept; only typing stops, since nothing typed can be sent.
+            editorRef.current?.updateOptions({ readOnly: true });
+            setConnRefused(null);
+            setReloadRequired(true);
+          },
           onServerRestart: (inSecs, handover) => {
             restartAnnouncedRef.current = true;
             setRestartHandover(handover);
@@ -607,8 +618,13 @@ function JoinableRoom(props: RoomProps) {
   if (phase.kind !== "live") {
     return (
       <main className="landing">
-        <p className="micro-label">{phase.kind === "connecting" ? "CONNECTING…" : ""}</p>
+        <p className="micro-label">{phase.kind === "connecting" && !reloadRequired ? "CONNECTING…" : ""}</p>
         {connRefused && <p className="hint">{connRefused}</p>}
+        {reloadRequired && (
+          <p className="hint error-text" role="alert">
+            {reloadNoticeText(highestLevel)}
+          </p>
+        )}
       </main>
     );
   }
@@ -673,6 +689,11 @@ function JoinableRoom(props: RoomProps) {
       {connRefused && (
         <div className="banner" role="status">
           <span>{connRefused}</span>
+        </div>
+      )}
+      {reloadRequired && (
+        <div className="banner" role="alert">
+          <span className="error-text">{reloadNoticeText(highestLevel)}</span>
         </div>
       )}
       {historyPressure && (

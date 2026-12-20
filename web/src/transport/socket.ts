@@ -14,6 +14,11 @@ import {
   type FrameHeader,
 } from "./frame";
 
+/// ERROR and close code: the server was updated while this page was open
+/// and can no longer take its edits. The page stops reconnecting and asks
+/// for a reload (PROTOCOL.md).
+export const RELOAD_REQUIRED = 4016;
+
 export interface RosterEntry {
   peerId: Uint8Array;
   pubkey?: Uint8Array;
@@ -258,6 +263,7 @@ export class RunaSocket {
   private backoffMs = 250;
   private maxBackoffMs: number;
   private closedByUs = false;
+  private reloadNoticeSent = false;
   private epoch = 0;
   private peerId: Uint8Array = new Uint8Array(16);
   private joined = false;
@@ -329,10 +335,23 @@ export class RunaSocket {
       if (this.ws === ws) this.connectionLost();
       const code = (ev as CloseEvent | undefined)?.code;
       if (code === 4007 || code === 4008) this.events.onRefused?.(code);
+      if (code === RELOAD_REQUIRED) this.reloadRequired();
       this.events.onDisconnected();
       if (!this.closedByUs) this.scheduleReconnect();
     };
     ws.onerror = () => {};
+  }
+
+  /// The server can no longer take this page's edits: it was updated while
+  /// the tab was open. Reconnecting would only be turned away again, so stop,
+  /// and say so once, whether it came as an ERROR frame, a close code or both.
+  private reloadRequired(): void {
+    this.closedByUs = true;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    if (this.reloadNoticeSent) return;
+    this.reloadNoticeSent = true;
+    this.events.onError(RELOAD_REQUIRED);
   }
 
   private scheduleReconnect(): void {
@@ -504,6 +523,10 @@ export class RunaSocket {
       acks: true,
       indexed: true,
       heartbeat: true,
+      // This page understands 4016 (reload required). A later server can then
+      // tell a tab left open across an upgrade to reload, rather than turning
+      // it away with a code an older page would misread.
+      reload_notice: true,
     };
     keyCopy.fill(0);
     const frame = buildJsonFrame(FT.JOIN, this.opts.roomId, this.epoch, body);
@@ -621,6 +644,10 @@ export class RunaSocket {
       // 4001 covers "wrong key" and "no such room" — both are terminal. Left
       // to reconnect, a purged room turned every open tab into a client that
       // hammered the server every 15 seconds indefinitely.
+      if (code === RELOAD_REQUIRED) {
+        this.reloadRequired();
+        return;
+      }
       if (code === 4001 || code === 4010 || code === 4011) {
         this.closedByUs = true;
         if (this.reconnectTimer) clearTimeout(this.reconnectTimer);

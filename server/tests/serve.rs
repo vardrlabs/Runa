@@ -947,3 +947,29 @@ async fn many_ipv6_64s_in_one_48_count_as_one_holder_behind_a_proxy() {
     let (line, _b) = status_of_download(addr, "2001:db8:77:99::1").await;
     assert_eq!(line, "HTTP/1.1 429", "a ninth /64 of the same /48 is part of the biggest holder");
 }
+
+/// 0.5.6 pages say in their JOIN that they understand 4016 (reload
+/// required). The server ignores fields it does not know, so the join goes
+/// through as before.
+#[tokio::test]
+async fn a_join_that_says_it_understands_reload_notices_is_accepted() {
+    let addr = spawn(AppState::new(cfg())).await;
+    let k = create(addr).await;
+    let url = format!("ws://{addr}/socket/{}", k.hex);
+    let (mut ws, _) = tokio_tungstenite::connect_async(url.into_client_request().unwrap()).await.unwrap();
+    let mut f: Vec<u8> = vec![0x52, 0x55, 0x01, 0x01];
+    f.extend_from_slice(&hex::decode(&k.hex).unwrap());
+    f.extend_from_slice(&[0u8; 4]);
+    f.extend_from_slice(&[1, 2, 3, 4]);
+    f.extend_from_slice(&[0u8; 4]);
+    let body = json!({
+        "auth_key": B64.encode(k.auth),
+        "pubkey": B64.encode([7u8; 32]),
+        "client_version": "runa/1.0",
+        "acks": true,
+        "reload_notice": true,
+    });
+    f.extend_from_slice(body.to_string().as_bytes());
+    ws.send(Message::Binary(f.into())).await.unwrap();
+    assert!(next_ft(&mut ws, 0x02).await.is_some(), "joined");
+}
