@@ -260,6 +260,40 @@ mod tests {
 
     const KEY: RestartKey = RestartKey([1u8; 32]);
 
+    /// Final server review, FR-4. A ticket carries the room's config blob
+    /// base64 inside JSON inside base64, and `open` refuses anything over
+    /// `MAX_TICKET_LEN`, so a room with a large blob got a ticket no process
+    /// would open and ended at every restart. The largest blob the server
+    /// accepts must fit with every other field at its largest.
+    #[test]
+    fn the_largest_config_blob_the_server_takes_still_fits_a_ticket() {
+        let mut cfg = crate::config::Config { max_config_blob_bytes: usize::MAX, ..crate::config::Config::default() };
+        cfg.settle();
+        let largest = cfg.max_config_blob_bytes;
+        assert!(largest >= 4096, "the default blob no longer fits: {largest}");
+        let r = Room::new(
+            [0xff; 16],
+            RoomClass::Named("x".repeat(crate::runar::names::MAX_NAME_LEN)),
+            u64::MAX,
+            Ttl { kind: TtlKind::IdlePeers, secs: u64::MAX },
+            true,
+            Some([0xff; 32]),
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            [0xff; 16],
+            Some(bytes::Bytes::from(vec![0xff; largest])),
+            1 << 20,
+            5,
+            8,
+        );
+        r.ttl_extension_secs.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+        r.restore_epochs(u32::MAX, u32::MAX);
+        let view = r.access_view();
+        let t = issue_with(&KEY, &r, &view, &[0xff; 32], u64::MAX, u32::MAX).expect("issued");
+        assert!(t.len() <= MAX_TICKET_LEN, "a ticket of {} bytes with a {largest}-byte blob", t.len());
+    }
+
     #[test]
     fn a_ticket_carries_the_rooms_epochs() {
         let r = room(RoomClass::Unlisted);

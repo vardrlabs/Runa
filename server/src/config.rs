@@ -308,7 +308,7 @@ impl Config {
 
     /// Bring the limits into a range the server and the page can both live
     /// with, whatever the environment asked for.
-    fn settle(&mut self) {
+    pub(crate) fn settle(&mut self) {
         let c = self;
         // A zero rate would brick the endpoint it guards rather than throttle
         // it, and the frame limiter multiplies by two, so keep both in range.
@@ -335,6 +335,11 @@ impl Config {
         // writer keeping to its own limit would be held back by the room.
         c.room_bytes_per_sec =
             c.room_bytes_per_sec.clamp(c.bytes_per_conn_per_sec, u64::from(u32::MAX) / 2);
+        // A restart ticket carries the room's config blob, base64 inside JSON
+        // inside base64, and is refused over `MAX_TICKET_LEN`, so a larger
+        // blob would give its room a ticket no process opens, and the room
+        // would end at every restart (final server review, FR-4).
+        c.max_config_blob_bytes = c.max_config_blob_bytes.min(MAX_CONFIG_BLOB_CEILING);
         // A frame can wait for a whole frame from every connection in the
         // room, at the room's rate, and the page allows a held frame two
         // minutes (flood review 2, R3). Past `HELD_WAIT_BUDGET` the room is
@@ -424,6 +429,14 @@ impl Config {
 /// listener may also keep one idle connection per place, which measured
 /// 18 KiB; 32 KiB is counted for it.
 pub const HTTP_CONN_BYTES: u64 = (256 + 128 + 32) * 1024;
+/// The largest `RUNA_MAX_CONFIG_BLOB` a restart ticket can carry, with room
+/// to spare. 32 KiB is 43,692 characters of base64; with every other field
+/// at its largest (a 64-character name, every number at its maximum) the
+/// ticket's JSON is about 44.2 KB and the whole ticket 59,010 bytes, about
+/// 6.5 KB under `MAX_TICKET_LEN` (64 KiB). A ticket test checks it. Above
+/// about 36 KiB a ticket no longer fits.
+pub const MAX_CONFIG_BLOB_CEILING: usize = 32 * 1024;
+
 /// See `Config::transport_message_cap`.
 const TRANSPORT_SLACK: usize = 8 * 1024;
 /// The longest one frame may have to wait for the room's budget: a whole

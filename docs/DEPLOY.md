@@ -164,6 +164,12 @@ one copy the server makes of it while handling it is the second. In a local
 test, 64 connections each keeping 1 MiB messages held back peaked at
 154 MB, about 2.4 MB each, under the 5 MB each the formula gives them.
 
+`RUNA_MAX_CONFIG_BLOB` (4096 bytes by default) is the most encrypted room
+settings a room may keep for its life. The server holds it to 32768 at most:
+a room's restart ticket carries its settings inside two layers of base64, a
+ticket over 64 KiB is refused, and above about 36 KiB a room's ticket would
+never open, so the room would end at every restart.
+
 The term before the HTTP one is the record the server keeps of every room it ends, for
 fifteen minutes, so a restart ticket cannot bring the room back. Live rooms
 and records together are capped at 64 for each room `RUNA_MAX_ROOMS` allows,

@@ -101,6 +101,13 @@ under the fixed handover.
 
 ### Fixed
 
+- **A large `RUNA_MAX_CONFIG_BLOB` no longer ends rooms at every restart.**
+  The setting had no ceiling, and a room's restart ticket carries its
+  encrypted settings, so above about 36 KiB a room could get a ticket no
+  process would open and ended at each restart. The server now holds the
+  setting to 32 KiB at most, which a ticket always fits. The default, 4 KiB,
+  is unchanged. Every release with restart tickets, from 0.5.0, had this.
+
 - **A room's state now changes in the same step as its members.** Two races
   in every release since 0.2.0-rc.2, both found in review, neither seen in
   use. A person whose link had been checked just before a room was destroyed
