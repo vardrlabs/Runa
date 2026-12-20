@@ -6,22 +6,43 @@ section, so this file is not documentation of the release, it is part of it.
 
 ## Unreleased
 
-**Upgrading from 0.5.x: reload every RÚNA tab that was open before the
-upgrade.** Rooms carry over a restart, so a tab opened before 0.6.0 comes back
-to its room still running the old page, which this server turns away: that
-page doesn't understand how the new server tells it its edit is waiting its
-turn, and would give up on the connection and lose its place in a vote. A tab
-opened since 0.5.6 then says "RÚNA was updated while this tab was open, so
-this tab can no longer send your edits. Copy anything you need from it, and
-the room's link, then reload this tab." A tab from 0.5.5 or
-earlier can't say that, and shows "This room is full and your latest edits
-did not reach anyone. Copy your work out and start a new room." instead. That
-reason is wrong: the room isn't full and you don't need a new one. Either way,
-copy anything you typed since the upgrade, then reload the tab, and it joins
-as before. In a Highest-security room keep the link before you reload: the
-tab is the only place that holds the room's key. If you run a server, please
-pass this on to the people who use it. 0.6.0 pages ask for the same reload
-notice and show it in the same words, so later upgrades can use it.
+**Upgrading from 0.5.x: copy your documents out before the upgrade, because
+rooms that are open may not carry over this one time.** A room that is open
+at a restart normally comes back on the new process empty, and the tabs of
+the people in it fill it again from their own copies. At this upgrade that
+can't happen. 0.6.0 turns away every tab that was opened before it, because
+such a page doesn't understand how the new server tells it its edit is
+waiting its turn, and would give up on the connection and lose its place in
+a vote. Those tabs hold the only copy of each open document, so a room that
+carries over comes back empty. And the restart that installs 0.6.0 is still
+run by the 0.5.6 server, which has the restart flaws this release fixes: a
+tab that reconnects at the wrong moment loses its restart ticket and is told
+the room is gone, which takes the text off its screen. So at this one
+upgrade a room may not come back at all.
+
+Before the upgrade, copy the whole document out of every tab you care about,
+and the room's link with it: select everything in the editor and copy it,
+not only what you typed recently. If a tab is still open afterwards, do the
+same as soon as it shows its notice. A tab opened since 0.5.6 says "RÚNA was
+updated while this tab was open, so this tab can no longer send your edits.
+Copy anything you need from it, and the room's link, then reload this tab."
+A tab from 0.5.5 or earlier says "This room is full and your latest edits
+did not reach anyone. Copy your work out and start a new room." instead;
+the room isn't full, but copying everything out is still the right thing to
+do. Then reload the tab, and have one person paste the document back into
+the room. Every paste is kept, so if several people paste it, it appears
+several times. If the reloaded tab says the room is gone, make a new room and
+paste it there. Do this before the room's idle time runs out: a tab from
+0.5.5 or earlier keeps counting the room's idle time while it is turned away,
+and when the time is up it clears itself, and the last copy with it. In a
+Highest-security room keep the link before you reload, because the tab is
+the only place that holds the room's key.
+
+If you run a server, deploy 0.6.0 at a quiet hour and tell the people who
+use it beforehand to copy their documents out; `docs/DEPLOY.md` says the
+same. 0.6.0 pages ask for the same reload notice and show it in the same
+words, so later upgrades can use it, and a restart from 0.6.0 onwards runs
+under the fixed handover.
 
 ### Added
 
@@ -88,7 +109,7 @@ notice and show it in the same words, so later upgrades can use it.
   the listener takes connections from loopback only. This shipped first in
   0.5.6.
 - **The deploy never actually let unattended-upgrades patch Caddy.** 0.5.4
-  checked where Caddy comes from with `apt-cache policy caddy | grep -q`, and
+  through 0.5.6 checked where Caddy comes from with `apt-cache policy caddy | grep -q`, and
   the deploy runs under `pipefail`. `grep -q` stops at the first match,
   `apt-cache` then dies of SIGPIPE on its long output, and the check read as
   false, so `/etc/apt/apt.conf.d/52runa-caddy` was never written. The check
@@ -122,7 +143,7 @@ notice and show it in the same words, so later upgrades can use it.
   The server drops a member whose outgoing queue is full, because a member
   who misses an edit or a removal would silently fall out of step. Each
   connection had its own sending limit, though, and a room takes 32 of them,
-  so from 0.2.0-rc.2 through 0.5.4 one person with extra tabs or scripted
+  so from 0.2.0-rc.2 through 0.5.6 one person with extra tabs or scripted
   connections could send many bursts into a room at once, fill a slower
   member's queue and get them dropped. With that member out, everyone the
   server counted as present was the flooder: their connections could approve
@@ -211,7 +232,7 @@ notice and show it in the same words, so later upgrades can use it.
   the vote; the others' pages wipe and the server's copy stays.
 - **One member could pass off another member's old shred approval as a new
   one.** A shred vote signs the id of the request it answers, and the person
-  asking chooses that id. From 0.2.0-rc.2 through 0.5.4 nothing refused a
+  asking chooses that id. From 0.2.0-rc.2 through 0.5.6 nothing refused a
   request that reused an old id, and nothing checked that a vote came from the
   connection of the person who signed it. So a member who had seen someone
   approve one request could later, with the same people in the room, send a new
@@ -226,7 +247,7 @@ notice and show it in the same words, so later upgrades can use it.
   made or taken and refuses one that comes back. Nobody's key or text was
   exposed.
 - **A shred vote that had run out of time could come back.** Each tab checks
-  who is still present every ten seconds, and from 0.2.0-rc.2 through 0.5.4
+  who is still present every ten seconds, and from 0.2.0-rc.2 through 0.5.6
   that check put an expired vote back to waiting, with no deadline left. If
   everyone but one person had approved, that person could send the last
   approval at any later time, and every tab would wipe. Until the page was
@@ -236,7 +257,7 @@ notice and show it in the same words, so later upgrades can use it.
   answer clicked after the deadline casts nothing.
 - **An approval for one shred request could be counted in the next one.** A
   tab checks an incoming vote against the request it has open, then checks the
-  vote's signature, and only then counts it. From 0.2.0-rc.2 through 0.5.5 it
+  vote's signature, and only then counts it. From 0.2.0-rc.2 through 0.5.6 it
   counted the vote in whatever request was open once the signature check
   finished. If the person asking cancelled and asked again while that check
   was running, an approval someone gave the first request was counted in the
@@ -249,7 +270,7 @@ notice and show it in the same words, so later upgrades can use it.
   the open one and still open, and an answer signed for a request that has
   since closed is neither counted nor sent.
 - **Shred asks everyone in the room, and nobody can choose a lower bar.** From
-  0.2.0-rc.2 through 0.5.4 the person asking could choose MAJORITY (more than
+  0.2.0-rc.2 through 0.5.6 the person asking could choose MAJORITY (more than
   half) or THRESHOLD (two-thirds) instead, and both counted each connection as
   one voter. Someone who opened more tabs than the rest of the room together,
   under their own key or a fresh one on each, could pass a shred they had asked
@@ -263,7 +284,7 @@ notice and show it in the same words, so later upgrades can use it.
   for more than two minutes and never asks for more itself; the page asks for
   one minute.
 - **Steady mode didn't hide typing rhythm, though the threat model said it
-  closed that channel.** From 0.2.0 through 0.5.4, turning Steady on only
+  closed that channel.** From 0.2.0 through 0.5.6, turning Steady on only
   added a padded cover frame every 400 ms. Edits still went out on the 80 ms
   timer as you typed, and every cursor move sent a presence frame of its own,
   128 bytes on the wire against the cover's 316, so anyone watching the
@@ -293,7 +314,7 @@ notice and show it in the same words, so later upgrades can use it.
   counts the edits the room stored, which anyone watching sees go out anyway.
   If you leave the room, typing that hasn't gone out yet is dropped: up to 400
   ms waiting for its tick, plus anything still queued because the connection
-  was down or a key hadn't arrived. Tabs on 0.5.4 and earlier read the padded
+  was down or a key hadn't arrived. Tabs on 0.5.6 and earlier read the padded
   frames as usual. The threat model and the button's tooltip now say exactly
   this.
 - **A few tens of kilobytes of markdown could freeze everyone's tab.** Some
@@ -349,11 +370,11 @@ notice and show it in the same words, so later upgrades can use it.
   skipped all of this, and nothing in them can be clicked now. As a second line,
   once a tab holds a room's key, a key that turns up in its address later is
   cleared and ignored, and the key an everyday room saved is put back. The
-  fragment case affected 0.5.0 through 0.5.4; the path case every release since
+  fragment case affected 0.5.0 through 0.5.6; the path case every release since
   0.2.0.
 - **A server could end a room early by saying it had been extended.** When
   someone extends a room, the server tells every page how long is left, and
-  from 0.2.0-rc.2 through 0.5.5 the page took that figure as it came. One
+  from 0.2.0-rc.2 through 0.5.6 the page took that figure as it came. One
   extension message saying a second was left ended a day-long room a second
   later on every open page, wiping each page's copy, with no warning, and the
   status line even said the room had been extended. The page compares the
@@ -383,7 +404,7 @@ notice and show it in the same words, so later upgrades can use it.
   it was handed the room's whole lifetime, and it now shows what was added.
 - **One stray piece of a large update could stop a room from ever cleaning up
   its history.** An update bigger than one message travels in parts, and each
-  page waits for all of them before it applies it. From 0.5.0 through 0.5.5 a
+  page waits for all of them before it applies it. From 0.5.0 through 0.5.6 a
   page gave up an update whose parts stopped arriving after two minutes, and
   forgot where in the room's history those parts sat, so it never counted
   them as read. Its count of what it had read then stopped there for good:
@@ -432,7 +453,7 @@ notice and show it in the same words, so later upgrades can use it.
   else's paste could send a part of their own under the same id, or a whole
   fake message first, and every other page then pieced together garbage or
   threw the real parts away. A page now puts an update together only from
-  parts sent by the same connection. A tab from 0.5.5 or earlier sent only
+  parts sent by the same connection. A tab from 0.5.6 or earlier sent only
   the parts it had left after a reconnect, which this version can't piece
   together, but this server turns such tabs away (see the note at the top of
   this release), so every tab in a room sends every part again when it
@@ -594,7 +615,7 @@ notice and show it in the same words, so later upgrades can use it.
 - **The limits on how fast one connection may send never limited.** Each
   connection is meant to be held to 100 frames and 1 MiB a second, with a burst
   of twice that, and closed with 4002 when it goes past. From 0.2.0 through
-  0.5.4 that never happened. The limiter keeps a table of buckets and, when the
+  0.5.6 that never happened. The limiter keeps a table of buckets and, when the
   table is full, keeps the most-throttled half. A connection's own table holds
   one bucket, and half of one is none, so every frame after the first threw the
   bucket away and started a full one. On the 0.5.4 build I sent one connection
@@ -771,7 +792,7 @@ notice and show it in the same words, so later upgrades can use it.
   read query strings. This shipped first in 0.5.5.
 - **The passphrase strength check gave credit for repetition and for
   obvious patterns.** A shared room's passphrase has to reach 50 bits by the
-  check's estimate. From 0.2.0-rc.2 through 0.5.5 it counted every word of
+  check's estimate. From 0.2.0-rc.2 through 0.5.6 it counted every word of
   letters as 11 bits, as if each had been drawn from the 2048-word list
   Generate uses, so one short word typed five times passed, and so did
   "aaa aaaa aaaaa aaaaaa aaaaaaa", "qwe rty uio asd fgh" and "one two three

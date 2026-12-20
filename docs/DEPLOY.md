@@ -100,6 +100,33 @@ failure leaves the live file as it was, because a broken Caddyfile would take
 TLS down for every site on the box. It keeps a backup in case the reload
 goes wrong.
 
+## Upgrading from 0.5.x to 0.6.0
+
+Rooms that are open when you install 0.6.0 may not carry over, this one
+time, and their documents survive only in the tabs that were open in them.
+Two things cause it:
+
+- 0.6.0 turns away every page from before it (PROTOCOL.md, 4016 and 4004),
+  and a room brought back by a restart ticket comes back empty, to be filled
+  again from its members' own copies. Those copies are in the pages it turns
+  away, so a room that carries over comes back empty.
+- The restart that installs 0.6.0 is run by the 0.5.6 process that is
+  stopping, which still has the handover flaws 0.6.0 fixes: a page that
+  reconnects in the stopping process's last seconds can join it, drop its
+  ticket, and then be told by the new process that the room is gone, which
+  takes the text off its screen.
+
+So deploy at a quiet hour, and tell the people who use the server
+beforehand to copy each open document out (the whole document, and the
+room's link), then after the upgrade reload, and have one person paste it
+back into the room, or into a new room if the old one is gone. One person:
+every paste is kept, so two pastes show the text twice. Tabs from 0.5.5 or
+earlier keep counting an idle room's time while they are turned away and
+clear themselves when it runs out, so this should not wait. The changelog's
+upgrade note says the same for the people using the rooms. From 0.6.0 on, a
+restart runs under the fixed handover and rooms carry over as described in
+"After it is live" below.
+
 ## Sizing
 
 `deploy/runa.env` carries the limits; `deploy/runa.service` carries
@@ -192,8 +219,8 @@ and all of one room's connections together may send `RUNA_ROOM_BYTE_RATE`
 (also 1 MiB by default, never less than one connection's rate). The room's
 burst is at most half of a member's queue, because the server drops a member
 whose queue is full and keeps the other half of it for edits. The shipped
-`RUNA_MAX_QUEUE_KB=1024` is raised by the server to two 1 MiB frames, so
-there the room's burst is one frame. Raising
+`RUNA_MAX_QUEUE_KB=2048` is two 1 MiB frames, the least the server allows,
+so there the room's burst is one frame. Raising
 `RUNA_ROOM_BYTE_RATE` lets busy rooms move faster, but every member then has
 to keep up with that rate to stay in the room. The room's budget never
 closes a connection: a frame over it waits its turn, and so does a join, which
@@ -301,7 +328,7 @@ be written, then waits up to 3 s for the connections to close. So the
 longest stop is `RUNA_SHUTDOWN_GRACE_SECS`, plus 2 s, plus 3 s, plus the 10 s
 drain, however many members there are, and that has to stay below
 `TimeoutStopSec` in `runa.service` (90 s as shipped). With the shipped 60 s
-grace that is 75 s. Through 0.5.5 the tickets went out one member at a time,
+grace that is 75 s. Through 0.5.6 the tickets went out one member at a time,
 with up to 2 s for each member whose connection was backed up, behind
 whatever was already queued for them.
 
@@ -309,9 +336,8 @@ Through 0.5.5 none of the first three existed: a connection that sent part of
 its headers and stopped was held forever, with up to about 400 KB of buffer
 behind it, and 1,000 of them held 425 MB in a local test. With the limits,
 1,000 such connections held about 27 MB and were all closed 10 s later.
-Through 0.5.5 the last three did not exist either, and neither did they in
-the first version with the others: a client that sent a request and never
-read the answer held the connection, and for a static file a second
+Through 0.5.5 the last three did not exist either: a client that sent a
+request and never read the answer held the connection, and for a static file a second
 descriptor, until the process exited, and enough of them used up the
 descriptor table both listeners share, so nobody could connect. The memory a
 partly sent body holds for its 10 s is now bounded by the connection caps.
@@ -453,7 +479,8 @@ curl -s https://runa.example.com/version
   Unlisted rooms and restores are not held.
 - **The first deploy that brings the handover restarts the old binary**, which
   has never heard of tickets, so that one restart still ends open rooms. Every
-  restart after it carries them over.
+  restart after it carries them over, except the one that installs 0.6.0
+  over 0.5.x (see "Upgrading from 0.5.x to 0.6.0").
 - **Check it is on** with `sudo journalctl -u runa | grep 'restart key'`: the
   process says at startup whether it will hand rooms over.
 - **Reboots destroy rooms.** Kernel updates included. Schedule them, and tell

@@ -171,7 +171,7 @@ is readable only with the link the person already holds, but it outlives the
 promise that the room is gone.
 
 Those rules ask who is present, so they hold only if one member cannot push
-another out of the room. From 0.2.0-rc.2 through 0.5.4 one could. The server
+another out of the room. From 0.2.0-rc.2 through 0.5.6 one could. The server
 drops a member whose outgoing queue is full, each connection had its own
 sending limit, and a room takes 32 connections, so a member with extra tabs
 or scripted connections could send that many bursts at once, fill a slower
@@ -204,7 +204,12 @@ waiting, so a member busy sending something large stays in the room and in
 its votes. A page from before 0.6.0 does not understand those notices, so the
 server turns it away until it is reloaded (PROTOCOL.md, 4016 and 4004): otherwise a
 member flooding the room could make such a page give up during a link change
-and change the link without it.
+and change the link without it. The price falls at the upgrade to 0.6.0: a
+room carried over by that restart comes back empty, because the pages that
+would fill it again are the ones turned away, and that restart still runs
+under 0.5.6's handover, so a room may not come back at all. Its document is
+then only on the refused tabs' screens until someone copies it out
+(DEPLOY.md, "Upgrading from 0.5.x to 0.6.0").
 Presence frames are skipped for a member whose queue is busy rather than
 getting them dropped, and presence and log replay may fill only half of a
 queue, so the edits and removal frames behind them fit.
@@ -534,7 +539,7 @@ navigation. `zeroize` narrows a window; it does not close a door.
 A hostile member can write a document that is expensive to draw. Parsing
 markdown takes time that grows with the square of the input for some shapes
 (long runs of emphasis markers, large tables, lazy block quotes, deep
-lists), and up to 0.5.4 the preview drew the whole document on the page's
+lists), and up to 0.5.6 the preview drew the whole document on the page's
 thread after every change, so 50 KB froze every member's tab for about 7
 seconds and 100 KB for about 40, on every later edit and every join. A
 frozen tab could not answer a vote either, including a vote to remove the
@@ -601,7 +606,7 @@ the key out of the address bar (`web/src/keyhandoff.ts`):
   Behind that, a key in the address is taken when the page opens, or later
   only by a tab that holds no key for that room; a tab that holds one
   clears any later key from the address, ignores it, and puts an everyday
-  room's saved key back on the new history entry. Up to 0.5.4 a fragment
+  room's saved key back on the new history entry. Up to 0.5.6 a fragment
   link in the document could replace the tab's key this way, and a path
   link could take the tab into another room.
 
@@ -722,7 +727,7 @@ already holds, which it keeps, and can't change the kind of expiry; it shows the
 warning. On a page's first join the sealed config is all the page has to go on:
 if the server leaves it out, the page takes the server's clear expiry as it
 stands, with no warning, and if it sends one that won't open, the page warns
-and sets no local deadline of its own. Through 0.5.5 TTL_EXTEND skipped every
+and sets no local deadline of its own. Through 0.5.6 TTL_EXTEND skipped every
 one of these checks, so a single frame could end a room a second later on
 every page, and a reconnect without the sealed config could do the same.
 None of this gains the server anything, since it can delete a room whenever it
@@ -857,7 +862,7 @@ for it. Only replayed document updates count:
 a replayed snapshot looks exactly like one relayed live, so no snapshot answers
 an ask, and one that covers an update's parts moves the page past them anyway.
 So a part whose siblings never come holds back the snapshots after it for a few
-minutes rather than for good. Through 0.5.5 such parts were never counted, and
+minutes rather than for good. Through 0.5.6 such parts were never counted, and
 one of them, from a tab closed halfway through a large paste, stopped the
 room's history from being trimmed for the rest of its life. Counting them then
 loses nothing the page could have had: it has just read what the log holds of
@@ -871,10 +876,10 @@ times in ten minutes of being awake, however many parts members send, so a
 burst of parts costs each page at most that many replays.
 A page holds at most four unfinished updates per connection and drops that
 connection's own oldest first, so one connection's unfinished parts can't push
-out another's update, which through 0.5.5 took 32 of them. A member who opens
+out another's update, which through 0.5.6 took 32 of them. A member who opens
 many connections at once can still crowd the page's overall bound. A page puts
 parts together per sender and message id, so a member can't slip a part of
-their own into someone else's update or end it with a fake; through 0.5.5 the
+their own into someone else's update or end it with a fake; through 0.5.6 the
 id alone named it, and a member who had read the first part could do either.
 What a member in the room can still do is keep one unfinished update open for
 as long as they stay, by sending a part of it at least once every two minutes,

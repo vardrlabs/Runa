@@ -86,7 +86,9 @@ key has been checked, the server turns it away, with one of two codes:
   holds the room's key. It does not navigate away and does not wipe on the
   notice. An idle room's expiry clock stops, since the tab can no longer see
   the room's activity; an absolute deadline still runs. A 4016 that answers
-  the first JOIN shows the same notice in place of "connecting". 0.6.0 pages
+  the first JOIN shows the same notice in place of "connecting"; before the
+  room has said its level, a 0.6.0 page uses the Highest wording for an
+  unlisted room, since its key is then in the tab's memory only. 0.6.0 pages
   send `reload_notice` too and handle 4016 exactly as 0.5.6 pages do, with
   the same words, for later upgrades.
 - 4004, as an ERROR and then as the close code, when it does not (0.5.5 and
@@ -94,10 +96,21 @@ key has been checked, the server turns it away, with one of two codes:
   code makes them retry in silence. With 4004 they say "This room is full and
   your latest edits did not reach anyone. Copy your work out and start a new
   room.", keep their text on screen and keep trying, which is the safest answer
-  for their text. The reason it shows is wrong: reloading the page is all it
-  needs.
+  for their text. The reason it shows is wrong: the room is not full. Their
+  idle expiry clock keeps running while they are turned away, so an idle
+  room's tab clears itself when the room's idle time is up.
 
 Every page from 0.6.0 sends a key-agreement key, so neither reaches it.
+
+At the upgrade to 0.6.0 itself this costs open rooms their contents. A room
+brought back by a restart ticket starts empty and is filled from its members'
+pages (amendment I), and here those pages are the ones turned away, so the
+room comes back empty and the only copy of the document is on the refused
+tabs' screens. The restart that installs 0.6.0 also runs under 0.5.6's
+handover, without the fixes in amendment I below, so a room may not come
+back at all. The upgrade note in the changelog and DEPLOY.md ("Upgrading from
+0.5.x to 0.6.0") say to copy each document out before the upgrade or from
+the refused tab, reload, and have one person paste it back.
 
 4015 is a close code: the server closes a joined connection that has completed
 no message for three minutes (`socket_idle_limit`). Every limit on a
@@ -432,7 +445,7 @@ when it moves the expiry later: one that would end the room sooner than the
 client already knows it ends (counting the time since by whichever of its
 clocks moved further, with 30 seconds' allowance that never shortens
 anything), shrink an idle window, or name another kind of expiry is ignored
-and raises the TTL-mismatch warning. Through 0.5.5 it was taken as sent, so one
+and raises the TTL-mismatch warning. Through 0.5.6 it was taken as sent, so one
 frame with `remaining_secs: 1` ended a room a second later. A reconnect's
 JOIN_ACK is held to the same rule, and one that leaves out the config blob or
 sends one that will not open is checked against the sealed config the client
@@ -501,8 +514,8 @@ window were lost, and nothing noticed.
   part they already hold. A message is its
   sender's: receivers put parts together per (sender peer id, message id),
   so a part under another sender's id starts a message of its own and can
-  neither complete nor replace someone else's. Through 0.5.5 the id alone
-  named a message. A 0.5.5 or earlier sender that reconnects mid-message
+  neither complete nor replace someone else's. Through 0.5.6 the id alone
+  named a message. A 0.5.6 or earlier sender that reconnects mid-message
   sends only its unacknowledged parts, from a new peer id, which a receiver
   keying by sender cannot complete; a 0.6.0 server turns such clients away
   at JOIN (see 4016 and the version refusal above), so they never share a
@@ -573,9 +586,9 @@ nowhere.
   reset by any other frame from the server but never by HELD, so a server
   that answers nothing but HELD loses the page after the same two minutes.
   A client that predates HELD ignores it:
-  released clients up to and including 0.5.5 read an unknown frame type,
+  released clients up to and including 0.5.6 read an unknown frame type,
   find nothing to do with it and drop it, as they do any frame they cannot
-  place. The server turns those clients away (4004, above).
+  place. The server turns those clients away (4016 or 4004, above).
 
 **H · Log indexes on relayed updates.** A snapshot tells the server which log
 index it covers, and the server discards everything below it. The client could
@@ -596,7 +609,7 @@ refused.
   nothing will ever read it. A part of a split update counts when the whole
   update has been applied, or when the update has lapsed twice (amendment
   E), so an incomplete one holds back every snapshot after its first part
-  only while it may still complete. Through 0.5.5 a part given up was never
+  only while it may still complete. Through 0.5.6 a part given up was never
   counted, and held the watermark for the room's life. The snapshot index is
   the length of the unbroken run from zero, and sync requests resume from
   it. An entry under an epoch the client holds no key for yet is not

@@ -371,7 +371,9 @@ $SSH "MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
   if [ "${LIVE:-0}" -gt 0 ]; then
     echo "$LIVE connection(s) open: each open room gets a restart countdown, the"
     echo "restart waits it out (RUNA_SHUTDOWN_GRACE_SECS, 60 s by default), and the"
-    echo "rooms carry over to the new process"
+    echo "rooms carry over to the new process. Not when this installs 0.6.0 over"
+    echo "0.5.x: those rooms come back empty or not at all, and their documents are"
+    echo "only in the open tabs (docs/DEPLOY.md, Upgrading from 0.5.x to 0.6.0)"
   else
     echo "no open connections; restarting straight away"
   fi
