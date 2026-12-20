@@ -21,3 +21,13 @@ interesting in themselves.
 `evict_commit` has a seed for the same reason: its input has to get through a
 length-prefixed config and a vote count before the votes are read. The seed is
 a well-formed two-vote commit with a short tail.
+
+The five targets added for 0.6.0 (`replay_step`, `room_budget`,
+`purge_cohort`, `check_commit`, `restart_ticket`) read their input as a
+sequence of small operations, and each has seeds that walk through the case it
+exists for: a compaction in the middle of a replay, two addresses sharing a
+room's budget, a purge acked by everyone, one put off by a departure and one
+whose room a newer restart ticket replaced while it waited, a removal commit
+and one that keeps the room's way in, and a ticket restored, replaced and
+purged. They are there so a run starts inside those paths instead of finding
+them by chance.
