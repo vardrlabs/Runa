@@ -10,12 +10,15 @@ section, so this file is not documentation of the release, it is part of it.
 upgrade.** Rooms carry over a restart, so a tab opened before 0.6.0 comes back
 to its room still running the old page, which this server turns away: that
 page doesn't understand how the new server tells it its edit is waiting its
-turn, and would give up on the connection and lose its place in a vote. The
-old page then says "This room is full and your latest edits did not reach
-anyone. Copy your work out and start a new room." The room isn't full and you
-don't need a new one: copy anything you typed since the upgrade, then reload
-the tab, and it joins as before. If you run a server, please pass this on to
-the people who use it.
+turn, and would give up on the connection and lose its place in a vote. A tab
+opened since 0.5.6 then says the server was updated and asks you to copy
+anything you typed in the last few minutes and reload. A tab from 0.5.5 or
+earlier can't say that, and shows "This room is full and your latest edits
+did not reach anyone. Copy your work out and start a new room." instead. That
+reason is wrong: the room isn't full and you don't need a new one. Either way,
+copy anything you typed since the upgrade, then reload the tab, and it joins
+as before. If you run a server, please pass this on to the people who use it.
+0.6.0 pages ask for the same reload notice, so later upgrades can use it.
 
 ### Added
 

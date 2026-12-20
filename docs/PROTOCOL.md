@@ -41,7 +41,7 @@ Encrypted body = `counter` (8 B BE) `||` AES-256-GCM output `||` tag (16 B).
 
 | Value | Name | Dir | Body |
 |---|---|---|---|
-| 0x01 | JOIN | C→S | JSON `{auth_key_b64? (32 B), session_pubkey_b64 (32 B), client_version, acks?, indexed?, heartbeat?, kx_pubkey?, kx_sig?}`; amendments E, G, H, J |
+| 0x01 | JOIN | C→S | JSON `{auth_key_b64? (32 B), session_pubkey_b64 (32 B), client_version, acks?, indexed?, heartbeat?, kx_pubkey?, kx_sig?, reload_notice?}`; amendments E, G, H, J; `reload_notice` (from 0.5.6) says the page understands 4016 |
 | 0x02 | JOIN_ACK | S→C | JSON `{peer_id, epoch, log_len, base_index, has_snapshot, ttl, elapsed_secs, ceiling_optout, kdf:{alg,m,t,p,salt_b64}, config_blob?, roster:[{peer_id,pubkey_b64,joined_at_seq,kx_pubkey?,kx_sig?}], acks?, limits?:{max_frame_bytes,frames_per_sec,bytes_per_sec}, indexed?, heartbeat?, log_id, root_epoch}`; amendments E, G, H, I, J |
 | 0x03 | DOC_UPDATE | both | encrypted Yjs update, or one part of a split one; amendment E |
 | 0x04 | DOC_SYNC_REQ | C→S | JSON `{from_index}` (index form; state vectors leak clocks and are not used) |
@@ -69,19 +69,30 @@ Error codes: 4001 AUTH_FAILED · 4002 RATE_LIMITED · 4003 ROOM_FULL ·
 4004 FRAME_TOO_LARGE · 4005 PROTOCOL_ERROR · 4006 EPOCH_STALE ·
 4007 TOO_MANY_CONNECTIONS · 4008 SERVER_FULL ·
 4010 PURGED · 4011 EXPIRED · 4012 NAME_TAKEN · 4013 NAME_INVALID ·
-4014 EVICTED · 4015 IDLE.
+4014 EVICTED · 4015 IDLE · 4016 RELOAD_REQUIRED.
 
-4004 also answers a JOIN that asks for `heartbeat` but carries no
-key-agreement key (amendment J), after its key has been checked: that is a
-page from before 0.6.0, still open across the upgrade. Such a page does not
-understand HELD (amendment G), so it would give up a connection that is only
-waiting its turn and come back as a newcomer to any running vote, and it
-cannot be handed a rotated key or vote on a removal. No answer makes that page
-tell its user to reload; with 4004 it says "This room is full and your latest
-edits did not reach anyone. Copy your work out and start a new room.", keeps
-its text on screen and keeps trying, which is the safest answer for its text.
-The reason it shows is wrong: reloading the page is all it needs. Every page
-from 0.6.0 sends a key-agreement key.
+A JOIN that asks for `heartbeat` but carries no key-agreement key (amendment
+J) comes from a page from before 0.6.0, still open across the upgrade. Such a
+page does not understand HELD (amendment G), so it would give up a connection
+that is only waiting its turn and come back as a newcomer to any running
+vote, and it cannot be handed a rotated key or vote on a removal. After its
+key has been checked, the server turns it away, with one of two codes:
+
+- 4016 RELOAD_REQUIRED, as an ERROR and then as the close code, when the JOIN
+  says `reload_notice: true` (every page from 0.5.6 on). The page stops
+  reconnecting, keeps its text on screen, never wipes anything or forgets its
+  key, and asks its user to copy anything typed in the last few minutes and
+  reload. 0.6.0 pages send `reload_notice` too and handle 4016 the same way,
+  for later upgrades.
+- 4004, as an ERROR and then as the close code, when it does not (0.5.5 and
+  earlier). Those pages know no answer that asks for a reload, and an unknown
+  code makes them retry in silence. With 4004 they say "This room is full and
+  your latest edits did not reach anyone. Copy your work out and start a new
+  room.", keep their text on screen and keep trying, which is the safest answer
+  for their text. The reason it shows is wrong: reloading the page is all it
+  needs.
+
+Every page from 0.6.0 sends a key-agreement key, so neither reaches it.
 
 4015 is a close code: the server closes a joined connection that has completed
 no message for three minutes (`socket_idle_limit`). Every limit on a
