@@ -42,7 +42,7 @@ self.MonacoEnvironment = {
     return new Worker(new URL("monaco-editor/esm/vs/editor/editor.worker.js", import.meta.url), { type: "module" });
   },
 };
-import { Session, keyStatusText, reloadNoticeText, type LadderPhase } from "../session";
+import { Session, keyStatusText, reloadNoticeIsHighest, reloadNoticeText, type LadderPhase } from "../session";
 import {
   deriveRoomKeys,
   parseFragment,
@@ -138,8 +138,10 @@ function JoinableRoom(props: RoomProps) {
   // A highest-security room keeps its key in this tab's memory only, so a
   // refresh forgets it. Said once, so nobody refreshes and is locked out.
   const [highestNotice, setHighestNotice] = useState(false);
-  // Whether this room is Highest-security, for the reload notice's words.
-  const [highestLevel, setHighestLevel] = useState(false);
+  // The level the room has said, for the reload notice's words; null until
+  // its sealed config has been read (see reloadNoticeIsHighest).
+  const [noticeLevel, setNoticeLevel] = useState<SecurityLevel | null>(null);
+  const highestLevel = reloadNoticeIsHighest(noticeLevel, Boolean(props.name));
   const [historyPressure, setHistoryPressure] = useState<string | null>(null);
   const [reloadRequired, setReloadRequired] = useState(false);
   const [keyStatus, setKeyStatus] = useState<{ text: string; alarming: boolean } | null>(null);
@@ -403,7 +405,7 @@ function JoinableRoom(props: RoomProps) {
             if (props.name) applyNamedSecurityLevel(props.name, level);
             else if (props.roomIdHex && fragmentRef.current) applySecurityLevel(props.roomIdHex, fragmentRef.current, level);
             else return;
-            setHighestLevel(level === "highest");
+            setNoticeLevel(level);
             if (level === "highest" && !highestNoticeShown) setHighestNotice(true);
           },
           onShredRejected: (reason) => {

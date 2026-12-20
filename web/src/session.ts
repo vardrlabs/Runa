@@ -63,6 +63,18 @@ export function reloadNoticeText(highest: boolean): string {
     : base;
 }
 
+/// Whether the reload notice should use its Highest-security wording. Once
+/// the room has said its level, that decides. Before it has (a 4016 that
+/// answers the very first JOIN), an unlisted room's key is in this tab's
+/// memory only, exactly as in a Highest room, since `keyhandoff` keeps a
+/// key in the tab's saved state only once the room says it may; so a reload
+/// would lose it, and the Highest wording is the true one. A shared room's
+/// key comes from its passphrase, so it gets the everyday wording.
+export function reloadNoticeIsHighest(level: SecurityLevel | null, shared: boolean): boolean {
+  if (level !== null) return level === "highest";
+  return !shared;
+}
+
 /// Whether the tab's own expiry clock stops when the reload notice arrives.
 /// An idle room's clock runs on activity the tab can no longer see, so left
 /// running it would wipe the tab while the room may be alive on the newer

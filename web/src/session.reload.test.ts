@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { RELOAD_REQUIRED, reloadNoticeText, socketErrorAction, stopsOnReloadNotice } from "./session";
+import { RELOAD_REQUIRED, reloadNoticeIsHighest, reloadNoticeText, socketErrorAction, stopsOnReloadNotice } from "./session";
 
 describe("what the page does with an error code from the server", () => {
   it("asks for a reload on 4016 and keeps the room on screen, unlike a room that is gone", () => {
@@ -45,5 +45,24 @@ describe("the tab's own expiry clock once the notice arrives", () => {
   it("keeps an absolute deadline, which is the same on every clock", () => {
     expect(stopsOnReloadNotice("absolute")).toBe(false);
     expect(stopsOnReloadNotice("none")).toBe(false);
+  });
+});
+
+describe("which wording a notice on the very first JOIN uses", () => {
+  // Final client review, M7: the level is only known once the room's sealed
+  // config has been read, after a JOIN_ACK, so a 4016 answering the first
+  // JOIN used the everyday wording even in a Highest room.
+  it("follows the level once the room has said it", () => {
+    expect(reloadNoticeIsHighest("highest", false)).toBe(true);
+    expect(reloadNoticeIsHighest("everyday", false)).toBe(false);
+    expect(reloadNoticeIsHighest("highest", true)).toBe(true);
+  });
+
+  it("before that, says an unlisted room's key is only in this tab, which it is", () => {
+    expect(reloadNoticeIsHighest(null, false)).toBe(true);
+  });
+
+  it("before that, uses the everyday wording for a shared room, whose key is its passphrase", () => {
+    expect(reloadNoticeIsHighest(null, true)).toBe(false);
   });
 });
