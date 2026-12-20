@@ -89,18 +89,39 @@ function foldChar(lower: string): string {
   return FOLD[lower] ?? lower;
 }
 
-/// Every known word, folded, with what it is worth before case and l33t.
+/// Every known word, folded, with what it is worth before case and l33t. A
+/// Generate-list word is worth its list word's 11 bits however it is joined,
+/// even when it is also a common password word or a number word ("google",
+/// "twelve"): Generate draws it as one of 2048, and pricing it as one of
+/// thirty wherever it stood made some camel-case Generate phrases score 48.
+/// Number words are cheap in a row instead (`NUMBER_KEYS`, in `tokenBits`).
 const KNOWN = new Map<string, number>();
+function fold(w: string): string {
+  return Array.from(w, foldChar).join("");
+}
 function addKnown(words: readonly string[], bits: number): void {
   for (const w of words) {
-    const key = Array.from(w, foldChar).join("");
+    const key = fold(w);
     KNOWN.set(key, Math.min(KNOWN.get(key) ?? Infinity, bits));
   }
 }
+const LIST_KEYS = new Set(WORDS.map(fold));
 addKnown(WORDS, LIST_WORD_BITS);
-addKnown(COMMON_WORDS, Math.log2(new Set(COMMON_WORDS).size));
-addKnown(NUMBER_WORDS, Math.log2(NUMBER_WORDS.length));
+addKnown(
+  COMMON_WORDS.filter((w) => !LIST_KEYS.has(fold(w))),
+  Math.log2(new Set(COMMON_WORDS).size),
+);
+const NUMBER_BITS = Math.log2(NUMBER_WORDS.length);
+addKnown(
+  NUMBER_WORDS.filter((w) => !LIST_KEYS.has(fold(w))),
+  NUMBER_BITS,
+);
 const KNOWN_MAX = Math.max(...[...KNOWN.keys()].map((k) => k.length));
+/// Number words, folded, for runs of them: "onetwothree". Three or more in a
+/// row are worth one of about thirty each, list words included; fewer are
+/// worth what their own list says.
+const NUMBER_KEYS = new Set(NUMBER_WORDS.map(fold));
+const NUMBER_MAX = Math.max(...[...NUMBER_KEYS].map((k) => k.length));
 
 /// Key positions on a US QWERTY keyboard, unshifted and shifted: row, and
 /// column with each row's offset, so neighbours on the next row are within
@@ -236,6 +257,40 @@ function tokenBits(raw: string[], charBits: number, memo: Map<string, number>): 
       let subs = 0;
       for (let k = i; k < j; k++) if (!/^[a-z]$/.test(lower[k])) subs += 1;
       relax(j, here + word + caseBits(chars.slice(i, j)) + subs);
+    }
+    // Number words in a row, three or more, at a number word's worth each:
+    // "onetwothree", "OneTwoThree", "TwelveSixteenNineteen". A list word that
+    // is a number word is cheap only here. Number words off the list are
+    // already cheap one at a time, so a run only changes the price of the
+    // three that are on it ("twelve", "sixteen", "nineteen"), and two of
+    // those side by side, as Generate can draw them, keep their 11 bits each.
+    if (/^[a-z]$/.test(folded[i])) {
+      const words = new Map<number, number>([[i, 0]]);
+      let reach = i;
+      for (let p = i; p <= reach && p < n; p++) {
+        const count = words.get(p);
+        if (count === undefined) continue;
+        for (let q = p + 3; q <= Math.min(n, p + NUMBER_MAX); q++) {
+          if (!NUMBER_KEYS.has(folded.slice(p, q).join(""))) continue;
+          if (count + 1 < (words.get(q) ?? Infinity)) words.set(q, count + 1);
+          reach = Math.max(reach, q);
+        }
+      }
+      for (const [end, count] of words) {
+        if (count < 3) continue;
+        let caps = 0;
+        let subs = 0;
+        for (let k = i; k < end; k++) if (!/^[a-z]$/.test(lower[k])) subs += 1;
+        // Each word's capitals on their own, as camel case writes them.
+        let from = i;
+        for (let k = i + 1; k <= end; k++) {
+          if (k === end || (chars[k] !== lower[k] && k > from)) {
+            caps += caseBits(chars.slice(from, k));
+            from = k;
+          }
+        }
+        relax(end, here + count * NUMBER_BITS + caps + subs);
+      }
     }
     // A run up or down the alphabet or the digits: abc, cba, 123, 987.
     for (const [re, size] of [[/^[a-z]$/, 26], [/^[0-9]$/, 10]] as const) {

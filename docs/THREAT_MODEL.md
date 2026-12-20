@@ -652,7 +652,9 @@ Anything else is described as the cheapest run of pieces it can find, each
 priced by what it is: a random character from the classes the passphrase
 uses, a known word (the Generate list, a short list of about 115 common
 password words, number words) with its capitals and l33t spellings
-(P@ssw0rd), a run up or down the alphabet or the digits (abc, 321), a walk
+(P@ssw0rd), where a word on the Generate list is always worth its 11 bits
+even if it is also on another list, three or more number words in a row
+(onetwothree) at about 5 bits each, a run up or down the alphabet or the digits (abc, 321), a walk
 along a QWERTY keyboard (qwerty, 1qaz2wsx), two such walks woven together
 (q1w2e3r4), digits and years, or a piece repeated end to end. A word that only
 extends an earlier one (abc abcd abcde) is worth what its new characters add,

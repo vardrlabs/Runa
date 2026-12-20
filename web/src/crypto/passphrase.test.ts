@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { estimatePassphrase, phraseEnterable } from "./passphrase";
-import { generateDicewarePassphrase } from "./fingerprint";
+import { WORDS, generateDicewarePassphrase } from "./fingerprint";
 import { deriveFromPassphrase } from "./kdf";
 
 describe("passphrase strength floor (spec §3.9.2)", () => {
@@ -245,18 +245,40 @@ describe("review of the rewritten check", () => {
       const g = generateDicewarePassphrase(5);
       expect(estimatePassphrase(g).bits).toBe(55);
     }
+    // Five different list words, drawn as Generate draws them but from a
+    // seeded generator, so this checks the same 20,000 phrases on every run.
+    // It used to draw them at random and fail about one run in twelve: a few
+    // phrases in a hundred thousand, written in camel case, scored 48 because
+    // a list word that is also a number word ("Twelve", "Sixteen") was
+    // priced as a number word wherever it stood.
+    const rnd = seeded(0x5eed);
     let underscore = Infinity;
     let camel = Infinity;
-    for (let i = 0; i < 2000; i++) {
-      const words = generateDicewarePassphrase(5).split(" ");
-      underscore = Math.min(underscore, estimatePassphrase(words.join("_")).bits);
-      camel = Math.min(camel, estimatePassphrase(words.map((w) => w[0].toUpperCase() + w.slice(1)).join("")).bits);
+    for (let i = 0; i < 20000; i++) {
+      const words = new Set<string>();
+      while (words.size < 5) words.add(WORDS[Math.floor(rnd() * WORDS.length)]);
+      const w = [...words];
+      underscore = Math.min(underscore, estimatePassphrase(w.join("_")).bits);
+      camel = Math.min(camel, estimatePassphrase(w.map((x) => x[0].toUpperCase() + x.slice(1)).join("")).bits);
     }
     expect(underscore).toBeGreaterThanOrEqual(50);
-    // A few in ten thousand land just under 50 written in camel case, where a
-    // list word is also a number or common password word ("Sixteen",
-    // "Google").
-    expect(camel).toBeGreaterThanOrEqual(49);
+    expect(camel).toBeGreaterThanOrEqual(50);
+  });
+
+  it("keeps a Generate word that is also a number word at a list word's worth when it stands alone", () => {
+    // The phrases that scored 48 in camel case (final server review).
+    for (const p of [
+      "NineteenSlapstickDecodeTwelveVisibly",
+      "UnmixedNineteenContriteFreehandSixteen",
+      "CollectorSixteenOnyxDefiantTwelve",
+      "PrudishlyTwelveNineteenDeedCitrus",
+    ]) {
+      expect(estimatePassphrase(p).bits, p).toBeGreaterThanOrEqual(50);
+    }
+    // Number words in a row are still worth little, joined or not.
+    for (const p of ["OneTwoThreeFourFive", "onetwothreefourfive", "one_two_three_four_five", "TwelveSixteenNineteenTwentyThirty"]) {
+      expect(estimatePassphrase(p).ok, p).toBe(false);
+    }
   });
 
   it("scores letters typed without spaces as words, not as one word however long", () => {

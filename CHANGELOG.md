@@ -840,7 +840,11 @@ under the fixed handover.
   digits alone is refused more often than one with capitals, about one in ten
   at 16 characters. The threat model says exactly what the check counts and
   what it can't see. Generate draws five different words from its list, so
-  what it makes always scores 55 and passes. The check runs when a room is
+  what it makes always scores 55 and passes, and the same words joined by
+  underscores or capitals score at least 50: a Generate word that is also a
+  number word or a common password word ("Twelve", "Google") is worth a list
+  word wherever it stands, and number words are cheap only three or more in
+  a row. The check runs when a room is
   made, and in this release also when a new passphrase is chosen for a room
   and when each member checks that new passphrase, so a passphrase a room
   already uses keeps working.
