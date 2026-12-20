@@ -118,8 +118,9 @@ under the fixed handover.
   and a restart then gave that room no ticket, so it ended. The server now
   refuses a join into a room being destroyed, as it refuses a wrong key, and
   marks a room emptying or busy again in the same step that changes who is
-  in it; a restart also hands over any room that still has members, whatever
-  it is marked.
+  in it, without ever overwriting the mark of a room being destroyed; a
+  restart also hands over any room that still has members, whatever it is
+  marked.
 
 - **A local connection that said nothing no longer holds up Tor visitors.**
   The onion listener read each connection's PROXY line before it accepted the

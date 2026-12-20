@@ -29,11 +29,11 @@ pub async fn purge_room(registry: &RoomRegistry, room: &std::sync::Arc<Room>, re
         return false;
     }
     let room_id = &room.id;
-    let state = room.current_state();
-    if state == RoomState::Purging || state == RoomState::Dead {
+    // One compare-and-set, so a join or a leave cannot overwrite the mark
+    // (R2-1) and two purges of one room never both broadcast.
+    if !room.transition(&[RoomState::Active, RoomState::Draining], RoomState::Purging) {
         return false;
     }
-    room.mark_state(RoomState::Purging);
 
     // Server-authored frames carry epoch 0 so clients exempt them from staleness.
     let header = Header::new(FT_PURGE, *room_id, 0, [0; 4], 0);

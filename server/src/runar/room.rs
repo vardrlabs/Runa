@@ -1443,9 +1443,17 @@ impl Room {
         // caller gets in a minute.
         // Somebody came back before the grace window closed. Under the same
         // guard as the insert, so a room is never Draining with a member in
-        // it (FR-3; `take_out` marks Draining under it too).
-        if self.current_state() == RoomState::Draining {
-            self.mark_state(RoomState::Active);
+        // it (FR-3; `take_out` marks Draining under it too), and in one hold
+        // of `state` with the check that the room is not being purged: a
+        // purge that marked it since the check above refuses this join here
+        // instead of being overwritten (R2-1).
+        {
+            let mut state = self.state.lock().unwrap();
+            match *state {
+                RoomState::Purging | RoomState::Dead => return Err(JoinError::Rekeyed),
+                RoomState::Draining => *state = RoomState::Active,
+                RoomState::Active => {}
+            }
         }
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let entry = RosterEntry {
@@ -1518,9 +1526,7 @@ impl Room {
             // The last member has gone: the room drains, under the same
             // guard as the change to its members (FR-3). Only from Active:
             // a room being purged or replaced keeps its state.
-            if self.current_state() == RoomState::Active {
-                self.mark_state(RoomState::Draining);
-            }
+            self.transition(&[RoomState::Active], RoomState::Draining);
         }
         let unacked: Vec<bool> = if why == Out::Removed {
             vec![false; gone.len()]
@@ -2148,6 +2154,22 @@ impl Room {
 
     pub fn mark_state(&self, s: RoomState) {
         *self.state.lock().unwrap() = s;
+    }
+
+    /// Move the room to `to` only if it is in one of `from` now, read and
+    /// written under one hold of the `state` lock; says whether it moved.
+    /// Every change that depends on the state it replaces goes through here:
+    /// read and written in two takes, a purge's mark landing between them was
+    /// overwritten, and a later JOIN got into the purged room (final server
+    /// review round 2, R2-1). `state` stays a leaf lock.
+    pub fn transition(&self, from: &[RoomState], to: RoomState) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if from.contains(&state) {
+            *state = to;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn current_state(&self) -> RoomState {
