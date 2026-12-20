@@ -234,11 +234,12 @@ struct ConnLimits {
     held: HoldCredit,
 }
 
-/// What the time a connection's reader spent held by the room's budget
-/// earns it (flood review F3). While a frame is held nothing behind it in
-/// the socket is read, so a page that kept typing at its usual pace arrives
-/// as one burst once the hold ends, and the frame limit used to close it
-/// with 4002 for a rate it never sent at. Each hold credits the limits with
+/// What the time a connection's socket went unread earns it: held by the
+/// room's budget (flood review F3), or stuck writing to a member whose
+/// downlink has stalled (second review round 2, N3). Either way nothing
+/// behind it in the socket is read, so a page that kept typing at its usual
+/// pace arrives as one burst once the wait ends, and the frame limit used to
+/// close it with 4002 for a rate it never sent at. Each hold credits the limits with
 /// what they would have refilled while it lasted, up to `HOLD_CREDIT_MAX`
 /// of it, to be spent before the limits are, and only for as long as the
 /// hold lasted (a second at least): it pays for the backlog the hold built,
@@ -282,7 +283,7 @@ impl ConnLimits {
         self.frames.check(&()) && self.bytes.check_n(&(), len.max(1) as u32)
     }
 
-    /// The reader was held for `held`, ending `now`.
+    /// The socket went unread for `held`, ending `now`.
     fn credit_hold(&mut self, held: Duration, now: std::time::Instant) {
         let held = held.min(HOLD_CREDIT_MAX);
         let max = HOLD_CREDIT_MAX.as_secs_f64();
@@ -332,6 +333,18 @@ struct Held {
     retry: tokio::time::Instant,
     /// When to tell the connection it is held (HELD).
     notice: tokio::time::Instant,
+}
+
+/// `write`, with the time it took credited to the connection's limits when
+/// it was long enough to matter: the socket is not read meanwhile.
+async fn credited<F: std::future::Future<Output = Wrote>>(limits: &mut ConnLimits, write: F) -> Wrote {
+    let started = std::time::Instant::now();
+    let wrote = write.await;
+    let took = started.elapsed();
+    if took >= Duration::from_millis(10) {
+        limits.credit_hold(took, std::time::Instant::now());
+    }
+    wrote
 }
 
 /// What became of a write to the socket.
@@ -859,7 +872,7 @@ async fn run_connection(
                         let closing = final_error.get();
                         let last = if bytes.len() >= HEADER_LEN && bytes[3] == FT_ERROR { closing } else { None };
                         let n = bytes.len();
-                        let wrote = write_frame(&mut sink, bytes, write_limit, &dropped, &ticket_slot, closing.is_some()).await;
+                        let wrote = credited(&mut limits, write_frame(&mut sink, bytes, write_limit, &dropped, &ticket_slot, closing.is_some())).await;
                         // Quota returns once the frame is off our hands.
                         queue_meter.release(n);
                         match wrote {
@@ -916,7 +929,7 @@ async fn run_connection(
         // nobody's budget and can never fill a queue.
         if caps.heartbeat && now >= h.notice {
             let body = serde_json::json!({ "held_ms": (now - h.since).as_millis() as u64 });
-            match write_frame(&mut sink, json_frame(room_id, FT_HELD, &body), write_limit, &dropped, &ticket_slot, false).await {
+            match credited(&mut limits, write_frame(&mut sink, json_frame(room_id, FT_HELD, &body), write_limit, &dropped, &ticket_slot, false)).await {
                 Wrote::Ok => {}
                 // The restart ticket goes next, and the held frame with the
                 // rest of what this connection sent is dropped.
@@ -968,7 +981,7 @@ async fn run_connection(
         // reader to its own socket, which is the backpressure it should have.
         let mut direct_write_failed = false;
         for frame in direct.drain(..) {
-            match write_frame(&mut sink, frame, write_limit, &dropped, &ticket_slot, final_error.get().is_some()).await {
+            match credited(&mut limits, write_frame(&mut sink, frame, write_limit, &dropped, &ticket_slot, final_error.get().is_some())).await {
                 Wrote::Ok => {}
                 // The restart ticket goes first; what this connection asked
                 // for no longer matters.

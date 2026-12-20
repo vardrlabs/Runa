@@ -970,6 +970,40 @@ async fn frames_queued_behind_a_hold_do_not_trip_the_frame_limit() {
     assert_eq!(acks.len(), 2, "V's frames were never taken");
 }
 
+/// Second review round 2, N3. While a member's downlink stalls (a tunnel, a
+/// cell handover) the server's writer waits on it and reads nothing from that
+/// member, while its page keeps sending at an ordinary pace. When the link
+/// came back, everything it sent arrived at once and the frame limit closed
+/// it with 4002. The limits are now credited for time spent stuck writing,
+/// as they are for time spent waiting on the room's budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_whose_link_stalls_is_not_closed_for_what_it_sent_meanwhile() {
+    let (server, _) = spawn(config()).await;
+    let k = create_room(&server).await;
+    let (v, _) = join_on(connect_narrow(&server, &k.room).await, &k, &[1; 32], json!({})).await;
+    let (mut v_tx, v_rx) = v.split();
+    // Another member's presence, 1 MiB at a time: lossy, but it keeps V's
+    // writer busy once V stops reading.
+    let mut ps = puppets(&server, &k, 1, Arc::new(AtomicUsize::new(0))).await;
+    let room = k.room.clone();
+    let floods = flood(&mut ps, move || sized(&room, FT_AWARENESS, MIB - 64, 0x41), usize::MAX);
+
+    // V's page sends 24 small frames a second for 20 s and reads nothing.
+    for _ in 0..480 {
+        v_tx.send(sized(&k.room, FT_AWARENESS, 100, 0x56)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1000 / 24)).await;
+    }
+    // The link comes back.
+    let ws = v_tx.reunite(v_rx).unwrap();
+    let (_v_tx, v_seen) = watch(ws);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for h in floods {
+        h.abort();
+    }
+    eprintln!("V closed: {:?}", v_seen.close().map(|c| c.1));
+    assert!(v_seen.close().is_none(), "V was closed once its link came back: {:?}", v_seen.close().map(|c| c.1));
+}
+
 /// Review r5 I1. A member the room drops for a full queue used to keep its
 /// socket while everything queued for it drained, and on a slow link that
 /// took longer than the 30 seconds a departure is waited for. Its socket is
