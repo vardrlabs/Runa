@@ -201,6 +201,19 @@ much traffic as before; each websocket counts `2 × RUNA_SOCKET_SNDBUF_KB`.
 Above 64 KB each, the two buffers also raise the HTTP term below by their
 excess.
 
+The fixed send buffer caps downloads and relays to a distant peer the same
+way the receive buffer caps uploads, so `RUNA_SOCKET_SNDBUF_KB` follows the
+same rule: at least 2 MiB/s times the round trip to the proxy, about 200 at
+100 ms, with `net.core.wmem_max` allowing it (the 1 MB drop-in below allows
+up to 512). With the default 64 KB and a proxy that is not on the same host
+or in the same region, or clients connecting directly, a 3.3 MB bundle took
+3.1 s at 100 ms and 5.8 s at 200 ms, against 0.7 s and 1.3 s autotuned, and a
+websocket at 200 ms is fed only about 0.57 MB/s, under the 1 MiB/s a room may
+send. A member on such a path in a busy room falls behind until the queue
+overflows and the server drops them. On loopback it makes no difference.
+Both buffers raise the memory formula by twice the excess per websocket, so
+recheck the total after changing either.
+
 The proxy's own sockets are not RÚNA's to size, so the oracle deploy caps
 the kernel's autotuning for every socket on the box, in
 `/etc/sysctl.d/60-runa-tcp.conf`: `net.ipv4.tcp_rmem` and `tcp_wmem` at most
@@ -212,6 +225,25 @@ an autotuned connection at 7 MB/s at a 100 ms round trip and 2.2 MB/s at
 300 ms, against 30 and 3.8 without the cap, well above what a visitor's
 page needs. The default 208 KB of `rmem_max` would otherwise also cap a
 larger `RUNA_SOCKET_RCVBUF_KB`; 1 MB lets it reach 512.
+
+The cap applies to every service on the box, not only RÚNA, Caddy and tor. A
+file in `/etc/sysctl.d` that sorts after `60-` and sets the same keys would
+override it at boot, so after a reboot check with `sysctl net.ipv4.tcp_rmem
+net.ipv4.tcp_wmem net.core.rmem_max net.core.wmem_max` that each ends in
+1048576. Before its first write the deploy saves the box's own values to
+`/etc/runa/sysctl-tcp.before` (root, mode 0600). To undo the cap, delete the
+drop-in and put the saved values back; deleting the file and running
+`sysctl --system` is not enough, because Ubuntu's kernel computes these
+defaults at boot and no file names them, so the cap stays until a reboot:
+
+```
+sudo rm /etc/sysctl.d/60-runa-tcp.conf
+sudo sysctl -q -p /etc/runa/sysctl-tcp.before
+```
+
+(Rebooting after the `rm` also works.) Stock Ubuntu's values are `tcp_rmem
+4096 131072 6291456`, `tcp_wmem 4096 16384 4194304`, `rmem_max 212992` and
+`wmem_max 212992`; the box's own may differ, which is why the file is saved.
 
 `RUNA_MAX_CONFIG_BLOB` (4096 bytes by default) is the most encrypted room
 settings a room may keep for its life. The server holds it to 32768 at most:

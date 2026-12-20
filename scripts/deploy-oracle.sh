@@ -384,6 +384,18 @@ $SSH "MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
   # loopback as fast as before and a 100 ms round trip at about 7 MB/s
   # (docs/DEPLOY.md, Sizing). rmem_max and wmem_max cap what a program may
   # ask for explicitly; 1 MB also lets RUNA_SOCKET_*BUF_KB go up to 512.
+  # Save the box's own values once, before the first write, so the cap can be
+  # undone (deleting the drop-in alone leaves it in force until a reboot).
+  if [ ! -e /etc/runa/sysctl-tcp.before ]; then
+    sudo install -d -m 0755 /etc/runa
+    {
+      echo "# Values before the RUNA deploy first capped them; docs/DEPLOY.md, Sizing, has the undo."
+      for k in net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.core.rmem_max net.core.wmem_max; do
+        echo "$k = $(sysctl -n "$k" | tr '\t' ' ')"
+      done
+    } | sudo install -m 0600 /dev/stdin /etc/runa/sysctl-tcp.before
+    echo "saved the box's TCP buffer sysctls to /etc/runa/sysctl-tcp.before"
+  fi
   printf '%s\n' \
     '# Written by the RUNA deploy (deploy-oracle.sh); see docs/DEPLOY.md, Sizing.' \
     'net.ipv4.tcp_rmem = 4096 131072 1048576' \
