@@ -34,6 +34,38 @@ pub fn rate_limit_key(trusted_proxy: bool, headers: &HeaderMap, peer: SocketAddr
     pseudonym(&client_identity(trusted_proxy, headers, peer))
 }
 
+/// The groups a client's HTTP places are counted in, as pseudonyms, the
+/// first being `rate_limit_key`. An IPv6 client is its /64, its /56 and its
+/// /48: a single host given a routed /48 (tunnel brokers hand them out for
+/// nothing) has 65,536 /64s, so a full listener has to see them as one
+/// holder. An IPv4 address, a Tor circuit and anything that is not an address
+/// are one group each.
+pub fn client_groups(trusted_proxy: bool, headers: &HeaderMap, peer: SocketAddr) -> Vec<String> {
+    let first = rate_limit_key(trusted_proxy, headers, peer);
+    let ip = match client_ip(trusted_proxy, headers, peer) {
+        Some(std::net::IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_none() && !is_tor_circuit(&v6) => v6,
+        _ => return vec![first],
+    };
+    let s = ip.segments();
+    vec![
+        first,
+        pseudonym(&format!("{:x}:{:x}:{:x}:{:x}::/56", s[0], s[1], s[2], s[3] & 0xff00)),
+        pseudonym(&format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])),
+    ]
+}
+
+/// The address a client is limited as, when it is one.
+fn client_ip(trusted_proxy: bool, headers: &HeaderMap, peer: SocketAddr) -> Option<std::net::IpAddr> {
+    if trusted_proxy {
+        if let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(last) = forwarded.rsplit(',').map(str::trim).find(|s| !s.is_empty()) {
+                return last.parse().ok();
+            }
+        }
+    }
+    Some(peer.ip())
+}
+
 /// The address (or IPv6 /64) a client is limited as. Never stored: only its
 /// pseudonym is.
 fn client_identity(trusted_proxy: bool, headers: &HeaderMap, peer: SocketAddr) -> String {
@@ -219,5 +251,28 @@ mod tests {
         );
         let ordinary: SocketAddr = "[2001:db8:1:2::9]:443".parse().unwrap();
         assert_eq!(client_identity(false, &HeaderMap::new(), ordinary), "2001:db8:1:2::/64");
+    }
+
+    #[test]
+    fn an_ipv6_client_is_counted_in_its_64_56_and_48() {
+        let p = |a: &str| -> SocketAddr { format!("[{a}]:443").parse().unwrap() };
+        let empty = HeaderMap::new();
+        let a = client_groups(false, &empty, p("2001:db8:77:1::5"));
+        let b = client_groups(false, &empty, p("2001:db8:77:2::9"));
+        let c = client_groups(false, &empty, p("2001:db8:77:1ff::1"));
+        assert_eq!(a.len(), 3);
+        assert_eq!(a[0], rate_limit_key(false, &empty, p("2001:db8:77:1::5")), "the first group is the usual key");
+        assert_ne!(a[0], b[0], "two /64s");
+        assert_eq!(a[1], b[1], "one /56");
+        assert_ne!(a[1], c[1], "another /56");
+        assert_eq!(a[2], c[2], "one /48");
+        assert_ne!(a[2], client_groups(false, &empty, p("2001:db8:78:1::5"))[2], "another /48");
+        // Behind a trusted proxy the forwarded address is grouped the same way.
+        let fwd = client_groups(true, &headers_with("2001:db8:77:3::1"), peer());
+        assert_eq!(fwd[2], a[2]);
+        // IPv4, mapped IPv4 and Tor circuits are one group each.
+        assert_eq!(client_groups(false, &empty, "192.0.2.7:1".parse().unwrap()).len(), 1);
+        assert_eq!(client_groups(false, &empty, p("::ffff:192.0.2.7")).len(), 1);
+        assert_eq!(client_groups(false, &empty, p("fc00:dead:beef:4dad::1a2b")).len(), 1);
     }
 }

@@ -243,7 +243,9 @@ requests in flight: from the moment a request's headers are read until RÚNA
 has handed over the last of its answer. A download holds its place for as
 long as the visitor takes to read it, which is why the listener is sized for
 about a hundred people fetching the bundle at once, and one address may
-hold 64, enough for a school or an office opening a room together.
+hold 64, enough for a school or an office opening a room together (though
+on a full listener under attack it is the biggest holder that gives way
+first, see below).
 `RUNA_MAX_HTTP_CONNS_PER_IP` defaults to half of `RUNA_MAX_HTTP_CONNECTIONS`
 when that is below 128.
 
@@ -252,13 +254,25 @@ newcomer whose client holds at least two fewer places than the client holding
 the most takes that client's oldest place; a newcomer whose client would
 become (or already is) the biggest holder is turned away. It does not matter
 what the holders do with their places, whether they read slowly, send a byte
-now and then or ask for `/version` every few seconds: a client holding less
-than the others always gets in. The limit that remains: a client with as many
-addresses or Tor circuits as the listener has places, each holding one, can
-still fill it, and on the onion listener that is 128 circuits, each paying
-Tor's proof of work while the service is under load. Behind Caddy the
-clearnet listener only sees requests in flight, so there an attacker needs
-that many forwarded addresses with an answer stalled behind each.
+now and then or ask for `/version` every few seconds: what decides is how
+many places each client holds. An IPv6 client is counted in its /64, its /56
+and its /48 at once, and holds as many places as the largest of the three, so
+the 65,536 /64s of one /48 hold as one client. IPv4 addresses are counted
+one by one, and each Tor circuit is its own client.
+
+Two consequences are worth knowing. First, the biggest holder is the one
+that gives way, and under attack that can be an honest one: an office or a
+school behind one address, or a Tor Browser loading the page over several
+connections of one circuit, loses its oldest connections first, which are
+often its downloads in progress (behind Caddy those visitors see a 502 and
+reload). Second, once every holder has just one place, nobody new gets in,
+since letting a newcomer in would only make it the biggest holder. So a
+client with as many IPv4 addresses, separate IPv6 /48s or Tor circuits as the
+listener has places, each holding one, can still fill it, and on the onion
+listener that is 128 circuits, each paying Tor's proof of work while the
+service is under load. Behind Caddy the clearnet listener only sees requests
+in flight, so there an attacker needs that many forwarded addresses with an
+answer stalled behind each.
 
 A websocket leaves these limits once it is upgraded; the per-connection frame
 and byte limits, the websocket caps and the websocket layer's own write limit

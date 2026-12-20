@@ -113,10 +113,15 @@ section, so this file is not documentation of the release, it is part of it.
   hundred people loading the app together, and one client at most 64 of them
   (`RUNA_MAX_HTTP_CONNS_PER_IP`), enough for a classroom behind one address.
   When a listener is full it is shared out fairly: a newcomer whose client
-  holds fewer connections than the biggest holder takes that holder's oldest
-  one, whatever the holders are doing with theirs, and a newcomer that would
-  become the biggest holder is turned away. Someone with as many addresses
-  or Tor circuits as the listener has places can still fill it. Each listener
+  holds at least two fewer connections than the biggest holder takes that
+  holder's oldest one, whatever the holders are doing with theirs, and a
+  newcomer that would become the biggest holder is turned away. An IPv6
+  client is counted in its /64, /56 and /48 together, so one /48 can't pose
+  as thousands of clients. The biggest holder gives way first, and under
+  attack that can be an office behind one address or a Tor Browser loading
+  the page, whose oldest downloads are then cut. Someone with as many IPv4
+  addresses, IPv6 /48s or Tor circuits as the listener has places can still
+  fill it. Each listener
   has its own places, so a flood on one leaves the other serving, and both
   stay far below the descriptor limit. On the onion listener a client is a
   Tor circuit, and the deploy now has tor tear down a circuit that opens more

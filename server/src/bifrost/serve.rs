@@ -33,7 +33,10 @@
 //!   fairly: a newcomer whose client holds at least two places fewer than
 //!   the biggest holder takes that holder's oldest place, and one that would
 //!   be the biggest holder itself is turned away. What the holders do with
-//!   their places (read slowly, trickle bytes, poll) makes no difference;
+//!   their places (read slowly, trickle bytes, poll) makes no difference. An
+//!   IPv6 client holds as many places as the largest of its /64, /56 and /48
+//!   groups, so one routed /48 is one holder; Tor circuits and IPv4 addresses
+//!   are one each;
 //! - when the server stops, connections still in flight get `DRAIN_LIMIT`
 //!   to finish before the process exits anyway.
 //!
@@ -138,6 +141,10 @@ pub trait Accept: Send + 'static {
     /// and a client is known only from the request's forwarded address.
     const MAY_BE_PROXIED: bool;
 
+    /// Whether `handshake` reads anything. A listener whose handshake does
+    /// nothing takes no handshake place.
+    const READS_HANDSHAKE: bool;
+
     /// The next connection, as soon as the kernel has one. Must not wait on
     /// anything the client sends.
     fn accept(&mut self) -> impl Future<Output = (TcpStream, SocketAddr)> + Send;
@@ -152,6 +159,7 @@ pub trait Accept: Send + 'static {
 
 impl Accept for TcpListener {
     const MAY_BE_PROXIED: bool = true;
+    const READS_HANDSHAKE: bool = false;
 
     async fn accept(&mut self) -> (TcpStream, SocketAddr) {
         // axum's handling of accept errors: back off on running out of
@@ -200,12 +208,19 @@ where
             conn = listener.accept() => conn,
             _ = signal_tx.closed() => break,
         };
-        // A connection waits here for its handshake (the onion listener's
-        // PROXY line) and its admission; past that many at once it is closed.
-        let Ok(waiting) = shared.handshakes.clone().try_acquire_owned() else {
-            drop(io);
-            shared.say_full();
-            continue;
+        // A connection waits for its handshake (the onion listener's PROXY
+        // line) in a handshake place; past that many at once it is closed.
+        let waiting = if L::READS_HANDSHAKE {
+            match shared.handshakes.clone().try_acquire_owned() {
+                Ok(w) => Some(w),
+                Err(_) => {
+                    drop(io);
+                    shared.say_full();
+                    continue;
+                }
+            }
+        } else {
+            None
         };
         tokio::spawn(serve_connection::<L>(shared.clone(), io, peer, waiting, signal_tx.clone(), close_rx.clone()));
     }
@@ -222,10 +237,10 @@ where
     }
 }
 
-/// Connections a listener holds between accept and admission: the onion
-/// listener's PROXY line takes at most two seconds, the clearnet listener
-/// has nothing to read. Only a process on the box can hold these (the onion
-/// listener takes loopback only), and only for those two seconds.
+/// Connections the onion listener holds between accept and admission, while
+/// it reads their PROXY line (two seconds at most). The clearnet listener has
+/// nothing to read and takes none. Only a process on the box can hold these
+/// (the onion listener takes loopback only), and only for those two seconds.
 const HANDSHAKES: usize = 64;
 
 /// What every connection of one listener shares.
@@ -278,11 +293,11 @@ impl Shared {
 
     /// Whether client `key` may take one more place, closing the oldest of
     /// the biggest holder's to make room if the listener is full.
-    fn take_place(&self, reg: &mut Registry, key: &str) -> Result<(), Refused> {
-        if reg.count(key) >= self.max_per_client {
+    fn take_place(&self, reg: &mut Registry, groups: &[String]) -> Result<(), Refused> {
+        if reg.count(&groups[0]) >= self.max_per_client {
             return Err(Refused::Share);
         }
-        if reg.held < self.max_held || reg.make_room_for(key) {
+        if reg.held < self.max_held || reg.make_room_for(groups) {
             Ok(())
         } else {
             Err(Refused::Full)
@@ -302,20 +317,20 @@ impl Shared {
             }
             reg.add(id, progress.clone(), None, now);
         } else {
-            let key = clientip::rate_limit_key(false, &HeaderMap::new(), peer);
-            self.take_place(&mut reg, &key)?;
-            reg.add(id, progress.clone(), Some(key), now);
+            let groups = clientip::client_groups(false, &HeaderMap::new(), peer);
+            self.take_place(&mut reg, &groups)?;
+            reg.add(id, progress.clone(), Some(groups), now);
         }
         Ok(())
     }
 
-    /// Behind a proxy: a request from forwarded client `key` starts on
-    /// connection `id`. Returns the token that ends it.
-    fn start_request(&self, id: u64, key: String) -> Result<u64, Refused> {
+    /// Behind a proxy: a request from the forwarded client in `groups`
+    /// starts on connection `id`. Returns the token that ends it.
+    fn start_request(&self, id: u64, groups: Vec<String>) -> Result<u64, Refused> {
         let mut reg = self.registry();
-        self.take_place(&mut reg, &key)?;
+        self.take_place(&mut reg, &groups)?;
         let now = self.now();
-        Ok(reg.set_owner(id, Some(key), now))
+        Ok(reg.set_owner(id, Some(groups), now))
     }
 
     fn end_request(&self, id: u64, token: u64) {
@@ -336,19 +351,23 @@ enum Refused {
 }
 
 /// Who holds a listener's places. A place is a connection, or behind a proxy
-/// a request in flight; its owner is the client it is counted against.
+/// a request in flight; its owner is the client it is counted against, as
+/// the groups `clientip::client_groups` gives: the client itself first, and
+/// for IPv6 also its /56 and its /48. A client's holding is the largest count
+/// among its groups, so the /64s of one /48 hold as one.
 #[derive(Default)]
 struct Registry {
     conns: HashMap<u64, Place>,
+    /// Places held per group.
     counts: HashMap<String, usize>,
-    /// Places with an owner that is not closing: the sum of `counts`.
+    /// Places with an owner that is not closing.
     held: usize,
     next_token: u64,
 }
 
 struct Place {
     progress: Arc<WriteProgress>,
-    owner: Option<String>,
+    owner: Option<Vec<String>>,
     /// When the place was taken, in ms after the listener's origin.
     since: u64,
     token: u64,
@@ -357,30 +376,42 @@ struct Place {
 }
 
 impl Registry {
-    fn count(&self, key: &str) -> usize {
-        self.counts.get(key).copied().unwrap_or(0)
+    fn count(&self, group: &str) -> usize {
+        self.counts.get(group).copied().unwrap_or(0)
     }
 
-    fn uncount(&mut self, key: &str) {
-        if let Some(n) = self.counts.get_mut(key) {
-            *n -= 1;
-            if *n == 0 {
-                self.counts.remove(key);
-            }
-            self.held -= 1;
+    fn holding(&self, groups: &[String]) -> usize {
+        groups.iter().map(|g| self.count(g)).max().unwrap_or(0)
+    }
+
+    fn count_in(&mut self, groups: &[String]) {
+        for g in groups {
+            *self.counts.entry(g.clone()).or_insert(0) += 1;
         }
+        self.held += 1;
     }
 
-    fn add(&mut self, id: u64, progress: Arc<WriteProgress>, owner: Option<String>, now: u64) {
-        if let Some(k) = &owner {
-            *self.counts.entry(k.clone()).or_insert(0) += 1;
-            self.held += 1;
+    fn uncount(&mut self, groups: &[String]) {
+        for g in groups {
+            if let Some(n) = self.counts.get_mut(g) {
+                *n -= 1;
+                if *n == 0 {
+                    self.counts.remove(g);
+                }
+            }
+        }
+        self.held -= 1;
+    }
+
+    fn add(&mut self, id: u64, progress: Arc<WriteProgress>, owner: Option<Vec<String>>, now: u64) {
+        if let Some(g) = &owner {
+            self.count_in(g);
         }
         self.next_token += 1;
         self.conns.insert(id, Place { progress, owner, since: now, token: self.next_token, closing: false });
     }
 
-    fn set_owner(&mut self, id: u64, owner: Option<String>, now: u64) -> u64 {
+    fn set_owner(&mut self, id: u64, owner: Option<Vec<String>>, now: u64) -> u64 {
         self.next_token += 1;
         let token = self.next_token;
         let Some(place) = self.conns.get_mut(&id) else { return token };
@@ -390,30 +421,29 @@ impl Registry {
         let old = std::mem::replace(&mut place.owner, owner.clone());
         place.since = now;
         place.token = token;
-        if let Some(k) = old {
-            self.uncount(&k);
+        if let Some(g) = old {
+            self.uncount(&g);
         }
-        if let Some(k) = owner {
-            *self.counts.entry(k).or_insert(0) += 1;
-            self.held += 1;
+        if let Some(g) = owner {
+            self.count_in(&g);
         }
         token
     }
 
     fn remove(&mut self, id: u64) {
         if let Some(place) = self.conns.remove(&id) {
-            if let (Some(k), false) = (place.owner, place.closing) {
-                self.uncount(&k);
+            if let (Some(g), false) = (place.owner, place.closing) {
+                self.uncount(&g);
             }
         }
     }
 
-    /// Makes room for `key` if some client holds at least two more places
-    /// than `key` does: that client's oldest place is closed. Otherwise
-    /// letting `key` in would only make it the biggest holder, and nothing
-    /// is closed.
-    fn make_room_for(&mut self, key: &str) -> bool {
-        let mine = self.count(key);
+    /// Makes room for the client in `groups` if some group holds at least two
+    /// more places than that client's holding: the group's oldest place is
+    /// closed. Otherwise letting the client in would only make it the
+    /// biggest holder, and nothing is closed.
+    fn make_room_for(&mut self, groups: &[String]) -> bool {
+        let mine = self.holding(groups);
         let Some((top, n)) = self.counts.iter().max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0))) else {
             return false;
         };
@@ -424,7 +454,7 @@ impl Registry {
         let victim = self
             .conns
             .iter()
-            .filter(|(_, p)| !p.closing && p.owner.as_deref() == Some(top.as_str()))
+            .filter(|(_, p)| !p.closing && p.owner.as_ref().is_some_and(|g| g.contains(&top)))
             .min_by_key(|(_, p)| p.since)
             .map(|(id, _)| *id);
         match victim {
@@ -436,25 +466,30 @@ impl Registry {
         }
     }
 
-    /// Behind a proxy: closes the connection that has been idle longest.
+    /// Behind a proxy: closes the connection that has been idle longest. A
+    /// connection whose request place was given back may still be writing
+    /// the tail of its answer; one with a write waiting, or a write in the
+    /// last second, is not idle.
     fn close_oldest_idle(&mut self) -> bool {
         let victim = self
             .conns
             .iter()
-            .filter(|(_, p)| !p.closing && p.owner.is_none())
+            .filter(|(_, p)| !p.closing && p.owner.is_none() && !p.progress.writing())
             .min_by_key(|(_, p)| p.since)
             .map(|(id, _)| *id);
         victim.map(|id| self.close(id)).is_some()
     }
 
+    /// Marks a place to close and wakes its task. The task sets `abort` when
+    /// it acts on it: a connection that has become a websocket in between
+    /// keeps its graceful close.
     fn close(&mut self, id: u64) {
         let Some(place) = self.conns.get_mut(&id) else { return };
         place.closing = true;
         place.progress.evicted.store(true, Ordering::Relaxed);
-        place.progress.abort.store(true, Ordering::Relaxed);
         place.progress.wake.notify_one();
-        if let Some(k) = place.owner.clone() {
-            self.uncount(&k);
+        if let Some(g) = place.owner.clone() {
+            self.uncount(&g);
         }
     }
 }
@@ -475,7 +510,7 @@ async fn serve_connection<L: Accept>(
     shared: Arc<Shared>,
     io: TcpStream,
     peer: SocketAddr,
-    waiting: OwnedSemaphorePermit,
+    waiting: Option<OwnedSemaphorePermit>,
     signal_tx: watch::Sender<()>,
     _close_rx: watch::Receiver<()>,
 ) {
@@ -509,8 +544,8 @@ async fn serve_connection<L: Accept>(
         let held = match &per_request {
             None => None,
             Some(shared) => {
-                let key = clientip::rate_limit_key(true, req.headers(), peer);
-                match shared.start_request(id, key) {
+                let groups = clientip::client_groups(true, req.headers(), peer);
+                match shared.start_request(id, groups) {
                     Ok(token) => Some(RequestHeld { shared: shared.clone(), id, token }),
                     Err(why) => {
                         if matches!(why, Refused::Full) {
@@ -558,6 +593,7 @@ async fn serve_connection<L: Accept>(
             }
             _ = progress.wake.notified() => {
                 if progress.evicted.load(Ordering::Relaxed) {
+                    progress.abort.store(true, Ordering::Relaxed);
                     tracing::debug!(
                         "a full listener closed the oldest connection of the client holding the most, to make room"
                     );
@@ -690,6 +726,9 @@ struct WriteProgress {
     abort: AtomicBool,
     /// Set when a full listener closes this connection to make room.
     evicted: AtomicBool,
+    /// Milliseconds after `origin`, plus one, of the last write that moved a
+    /// byte; zero before the first.
+    wrote_at: AtomicU64,
     /// Wakes the task when a stall begins or the connection is closed to
     /// make room.
     wake: Notify,
@@ -706,6 +745,7 @@ impl WriteProgress {
             stalled_since: AtomicU64::new(0),
             abort: AtomicBool::new(false),
             evicted: AtomicBool::new(false),
+            wrote_at: AtomicU64::new(0),
             wake: Notify::new(),
         }
     }
@@ -718,9 +758,19 @@ impl WriteProgress {
                     self.wake.notify_one();
                 }
             }
-            Poll::Ready(Ok(n)) if *n > 0 => self.stalled_since.store(0, Ordering::Relaxed),
+            Poll::Ready(Ok(n)) if *n > 0 => {
+                self.stalled_since.store(0, Ordering::Relaxed);
+                self.wrote_at.store(ms_since(self.origin), Ordering::Relaxed);
+            }
             Poll::Ready(_) => {}
         }
+    }
+
+    /// Whether a write is waiting, or one moved a byte in the last second.
+    fn writing(&self) -> bool {
+        let wrote = self.wrote_at.load(Ordering::Relaxed);
+        self.stalled_since.load(Ordering::Relaxed) != 0
+            || (wrote != 0 && ms_since(self.origin).saturating_sub(wrote) < 1000)
     }
 
     /// How long a write has been waiting with nothing written, if one is.
@@ -857,4 +907,41 @@ async fn hand_over(state: &crate::AppState) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     tracing::info!(rooms, "handed open rooms their tickets to the next process; stopping");
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    fn progress() -> Arc<WriteProgress> {
+        Arc::new(WriteProgress::new(Instant::now()))
+    }
+
+    /// The task sets `abort` when it acts on an eviction. Set here, it would
+    /// reach a connection that finished a websocket upgrade first, and the
+    /// websocket's close would become a reset.
+    #[test]
+    fn choosing_a_victim_does_not_mark_its_socket_for_a_reset() {
+        let mut reg = Registry::default();
+        let p = progress();
+        reg.add(1, p.clone(), None, 1);
+        assert!(reg.close_oldest_idle());
+        assert!(p.evicted.load(Ordering::Relaxed));
+        assert!(!p.abort.load(Ordering::Relaxed), "abort is the task's to set");
+    }
+
+    /// Behind a proxy, a connection with no request place may still be
+    /// writing the tail of an answer; it is not idle.
+    #[test]
+    fn a_connection_still_writing_is_not_the_idle_one_closed() {
+        let mut reg = Registry::default();
+        let writing = progress();
+        writing.note_write(&Poll::Pending);
+        let idle = progress();
+        reg.add(1, writing.clone(), None, 1);
+        reg.add(2, idle.clone(), None, 2);
+        assert!(reg.close_oldest_idle());
+        assert!(!writing.evicted.load(Ordering::Relaxed), "the older one is still writing");
+        assert!(idle.evicted.load(Ordering::Relaxed));
+    }
 }

@@ -60,6 +60,7 @@ impl TorListener {
 impl Accept for TorListener {
     /// The circuit is the client: nothing forwarded is believed here.
     const MAY_BE_PROXIED: bool = false;
+    const READS_HANDSHAKE: bool = true;
 
     async fn accept(&mut self) -> (TcpStream, SocketAddr) {
         loop {

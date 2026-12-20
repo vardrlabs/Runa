@@ -924,3 +924,26 @@ async fn behind_a_proxy_a_full_listener_makes_room_for_a_smaller_holder() {
     let (line, _a) = status_of_download(addr, "203.0.113.50").await;
     assert_eq!(line, "HTTP/1.1 429", "the biggest holder is not");
 }
+
+#[tokio::test]
+async fn many_ipv6_64s_in_one_48_count_as_one_holder_behind_a_proxy() {
+    let state = AppState::new(runa_server::config::Config { trusted_proxy: true, ..stall_cfg() });
+    let limits = HttpLimits {
+        max_connections: 8,
+        max_per_client: 8,
+        write_stall: Duration::from_secs(30),
+        ..HttpLimits::from_config(&state.cfg)
+    };
+    let addr = spawn_limits(state, limits).await;
+    // Eight /64s inside one /48, one held download each: every /64 holds
+    // one place, but the /48 holds all eight.
+    let mut held = Vec::new();
+    for n in 1..=8 {
+        held.push(status_of_download(addr, &format!("2001:db8:77:{n:x}::1")).await);
+    }
+    assert!(held.iter().all(|(l, _)| l == "HTTP/1.1 200"));
+    let (line, _a) = status_of_download(addr, "203.0.113.60").await;
+    assert_eq!(line, "HTTP/1.1 200", "a client outside that /48 is let in");
+    let (line, _b) = status_of_download(addr, "2001:db8:77:99::1").await;
+    assert_eq!(line, "HTTP/1.1 429", "a ninth /64 of the same /48 is part of the biggest holder");
+}
