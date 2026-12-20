@@ -534,6 +534,30 @@ describe("a connection whose frame the room is holding", () => {
     expect(ws.onmessage === null ? "abandoned" : `still connected after 3 s, ${pongs} PONGs`).toBe("abandoned");
   });
 
+  // Second review round 2, N2: a 7 MiB paste under a flood. Each part waits
+  // its turn after the one before, so the k-th waits about k turns from when
+  // it was sent; counted from then, the eleventh outlived the allowance and
+  // the page gave up. Each part's allowance now starts when it becomes the
+  // oldest still waiting for its ack. Scaled down: an ack every 250 ms, an
+  // allowance of 300 ms, HELD every 50 ms.
+  it("gives every part of a long paste its own allowance from when it becomes the oldest", async () => {
+    const { socket } = await makeSocket({ ackTimeoutMs: 150, heldMaxPauseMs: 300 });
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck({ heartbeat: true }));
+    for (let i = 0; i < 14; i++) await socket.sendUpdate(text(`part ${i}`));
+    await waitFor(() => docFrames(ws).length === 14);
+    const stopHeld = keepDelivering(ws, held, 50);
+    for (let i = 0; i < 14; i++) {
+      await sleep(250);
+      expect(ws.onmessage === null ? `gave up before part ${i} was stored` : "waiting").toBe("waiting");
+      ws.deliver(docAck());
+    }
+    stopHeld();
+    expect(ws.onmessage).not.toBeNull();
+    expect(FakeWebSocket.all).toHaveLength(1);
+  });
+
   it("ignores a frame type it does not know", async () => {
     const errors: number[] = [];
     await makeSocket({ events: { onError: (c) => errors.push(c) } });

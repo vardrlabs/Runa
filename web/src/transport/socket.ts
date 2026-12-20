@@ -340,7 +340,9 @@ export class RunaSocket {
   /// One entry per frame sent on the current connection and not yet
   /// acknowledged, in send order. The server acknowledges in the order it
   /// reads, so the head is always the frame an ack refers to.
-  private inflight: { item: Pending; sentAt: number }[] = [];
+  /// `oldestAt` is when the entry became the head, the one an ack would be
+  /// for: its HELD allowance runs from then (see `deadlineFrom`).
+  private inflight: { item: Pending; sentAt: number; oldestAt: number }[] = [];
   private pumping = false;
   private bucket = { frames: 0, bytes: 0, at: 0 };
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
@@ -1123,6 +1125,7 @@ export class RunaSocket {
     if (ok && this.indexed && typeof index === "number") this.events.onEntriesTaken?.([index]);
     const entry = this.inflight.shift();
     if (!entry) return;
+    if (this.inflight[0]) this.inflight[0].oldestAt = performance.now();
     const { item } = entry;
     if (item.refused) return;
     if (!ok) {
@@ -1362,7 +1365,8 @@ export class RunaSocket {
         sentNow += 1;
         item.sent += 1;
         if (this.acksEnabled) {
-          this.inflight.push({ item, sentAt: performance.now() });
+          const now = performance.now();
+          this.inflight.push({ item, sentAt: now, oldestAt: this.inflight.length === 0 ? now : 0 });
         } else {
           item.acked = item.sent;
           this.events.onUpdatesStored?.(1);
@@ -1403,11 +1407,17 @@ export class RunaSocket {
 
   /// What the deadline of something sent at `sentAt` counts from: when it
   /// was sent, or the latest HELD, but never later than HELD_MAX_PAUSE_MS
-  /// after it was sent (flood review 2, R2: a run of HELD used to restart
-  /// at every PONG, so a server answering PINGs could hold an edit for good).
-  private deadlineFrom(sentAt: number): number {
+  /// after `since`: when it was sent for a PING, when it became the oldest
+  /// in flight for a frame. Nothing restarts it (flood review 2, R2: a run of
+  /// HELD used to restart at every PONG, so a server answering PINGs could
+  /// hold an edit for good). Frames count from when they became the oldest
+  /// because each waits its turn after the one before: counted from when it
+  /// was sent, the eleventh part of a long paste under a flood outlived its
+  /// allowance (round 2, N2). A server that takes nothing still cannot hold
+  /// the page: the oldest frame's two minutes run all the same.
+  private deadlineFrom(sentAt: number, since: number): number {
     if (this.lastHeldAt === null) return sentAt;
-    return Math.max(sentAt, Math.min(this.lastHeldAt, sentAt + (this.opts.heldMaxPauseMs ?? HELD_MAX_PAUSE_MS)));
+    return Math.max(sentAt, Math.min(this.lastHeldAt, since + (this.opts.heldMaxPauseMs ?? HELD_MAX_PAUSE_MS)));
   }
 
   private startLiveness(): void {
@@ -1426,13 +1436,13 @@ export class RunaSocket {
       }
       const now = performance.now();
       const oldest = this.inflight[0];
-      if (oldest && now - this.deadlineFrom(oldest.sentAt) > timeout) {
+      if (oldest && now - this.deadlineFrom(oldest.sentAt, oldest.oldestAt || oldest.sentAt) > timeout) {
         this.abandonConnection();
         return;
       }
       if (!this.heartbeat) return;
       if (this.pingSentAt !== null) {
-        if (now - Math.max(this.deadlineFrom(this.pingSentAt), this.lastFrameAt) > timeout) this.abandonConnection();
+        if (now - Math.max(this.deadlineFrom(this.pingSentAt, this.pingSentAt), this.lastFrameAt) > timeout) this.abandonConnection();
         return;
       }
       if (now - this.lastPingAt >= beat) {
