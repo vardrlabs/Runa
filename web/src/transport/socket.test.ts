@@ -558,6 +558,40 @@ describe("a connection whose frame the room is holding", () => {
     expect(FakeWebSocket.all).toHaveLength(1);
   });
 
+  it("asks for a reload notice when it joins", async () => {
+    await makeSocket();
+    const ws = latest();
+    ws.open();
+    await waitFor(() => ws.sent.length > 0);
+    const join = JSON.parse(new TextDecoder().decode(ws.sent[0].slice(HEADER_LEN)));
+    expect(join.reload_notice).toBe(true);
+  });
+
+  it("on ERROR 4016 stops reconnecting and says so once, keeping what it has queued", async () => {
+    const errors: number[] = [];
+    const { socket } = await makeSocket({ ackTimeoutMs: 60_000, events: { onError: (c) => errors.push(c) } });
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck({ heartbeat: true }));
+    await socket.sendUpdate(text("typed just before the upgrade"));
+    ws.deliver(buildJsonFrame(FT.ERROR, ROOM, 0, { code: 4016 }));
+    ws.close(4016);
+    await sleep(600);
+    expect(errors).toEqual([4016]);
+    expect(FakeWebSocket.all).toHaveLength(1);
+    expect(socket.hasQueued).toBe(true);
+  });
+
+  it("stops the same way on close 4016 alone", async () => {
+    const errors: number[] = [];
+    await makeSocket({ events: { onError: (c) => errors.push(c) } });
+    latest().open();
+    latest().close(4016);
+    await sleep(600);
+    expect(errors).toEqual([4016]);
+    expect(FakeWebSocket.all).toHaveLength(1);
+  });
+
   it("ignores a frame type it does not know", async () => {
     const errors: number[] = [];
     await makeSocket({ events: { onError: (c) => errors.push(c) } });

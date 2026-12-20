@@ -117,6 +117,8 @@ function wire(m: Member) {
 function recorder() {
   const seen = {
     removed: 0,
+    reload: 0,
+    unavailable: 0,
     tempers: [] as string[],
     ignored: [] as string[],
     states: [] as [string, string | undefined][],
@@ -136,7 +138,8 @@ function recorder() {
     onShredRejected: () => {},
     onHistoryPressure: () => {},
     onDivergence: () => {},
-    onRoomUnavailable: () => {},
+    onRoomUnavailable: () => void (seen.unavailable += 1),
+    onReloadRequired: () => void (seen.reload += 1),
     onServerRestart: () => {},
     onConnectionRefused: () => {},
     onKeyStatus: (m, a) => void seen.keyStatus.push([m, a]),
@@ -222,6 +225,20 @@ const waitFor = (check: () => void) => vi.waitFor(check, { timeout: 3000, interv
 
 /// A wrapped Yjs update, as a snapshot carries one.
 const snapshotBlob = () => wrapWithLengthAndPad(Y.encodeStateAsUpdate(new Y.Doc()));
+
+describe("Session.create wiring: a page older than the server", () => {
+  it("on ERROR 4016 stops reconnecting and asks for a reload once, keeping its text and its keys", async () => {
+    const { socket, seen } = await joined();
+    socket.events.onError(4016);
+    socket.events.onError(4016);
+    expect(seen.reload).toBe(1);
+    expect(socket.calls.filter((c) => c === "stopReconnecting")).toHaveLength(1);
+    expect(socket.calls).not.toContain("dropKeys");
+    expect(socket.calls).not.toContain("close");
+    expect(seen.removed).toBe(0);
+    expect(seen.unavailable).toBe(0);
+  });
+});
 
 describe("Session.create wiring: removal (amendment K)", () => {
   it("ends the tab on ERROR 4014: it stops reconnecting and says so once, with no other warning", async () => {

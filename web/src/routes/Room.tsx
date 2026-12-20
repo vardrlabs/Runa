@@ -106,6 +106,7 @@ function JoinableRoom(props: RoomProps) {
   // refresh forgets it. Said once, so nobody refreshes and is locked out.
   const [highestNotice, setHighestNotice] = useState(false);
   const [historyPressure, setHistoryPressure] = useState<string | null>(null);
+  const [reloadRequired, setReloadRequired] = useState(false);
   const [keyStatus, setKeyStatus] = useState<{ text: string; alarming: boolean } | null>(null);
   const [tally, setTally] = useState<{ approved: number; total: number; waitingOn?: string } | null>(null);
   const [diverged, setDiverged] = useState(false);
@@ -400,6 +401,7 @@ function JoinableRoom(props: RoomProps) {
             announce("The server was updated, and this room carried over.");
           },
           onConnectionRefused: (message) => setConnRefused(message),
+          onReloadRequired: () => setReloadRequired(true),
           onEvictPrompt: (p) => {
             // The prompt is raised after VOTING, once the handles are worked
             // out, so the vote may already be over by the time it arrives:
@@ -920,6 +922,14 @@ function JoinableRoom(props: RoomProps) {
       {connRefused && (
         <div className="banner" role="status">
           <span>{connRefused}</span>
+        </div>
+      )}
+      {reloadRequired && (
+        <div className="banner" role="alert">
+          <span className="error-text">
+            The server was updated and no longer takes this page, so your edits aren't reaching anyone. Copy anything
+            you typed in the last few minutes, then reload the page.
+          </span>
         </div>
       )}
       {historyPressure && (

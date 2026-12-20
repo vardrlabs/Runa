@@ -377,6 +377,8 @@ export class RunaSocket {
   /// The room removed this member (amendment K). Said once, whether the
   /// ERROR or the close arrives first.
   private removed = false;
+  /// The server said this page is older than it accepts (4016). Said once.
+  private reloadAsked = false;
   /// When this socket started sending under the keyring's current root, if
   /// it got there by a re-root (amendment K). Once the overlap after it has
   /// passed, a live update under an older root is not read.
@@ -540,6 +542,17 @@ export class RunaSocket {
         if (!this.removed) {
           this.removed = true;
           this.events.onError(4014);
+        }
+      }
+      // The server will not take this page any more: only a reload helps,
+      // so it stops trying. The ERROR before this close says so too.
+      if (code === 4016) {
+        this.closedByUs = true;
+        if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+        if (!this.reloadAsked) {
+          this.reloadAsked = true;
+          this.events.onError(4016);
         }
       }
       this.events.onDisconnected();
@@ -758,6 +771,9 @@ export class RunaSocket {
       heartbeat: true,
       kx_pubkey: toB64(this.opts.kx.publicKeyRaw),
       kx_sig: toB64(this.opts.kx.sig),
+      // This page understands ERROR 4016 (reload required): a server that
+      // will not take it any more can ask it to be reloaded.
+      reload_notice: true,
     };
     keyCopy.fill(0);
     const frame = buildJsonFrame(FT.JOIN, this.opts.roomId, this.epoch, body);
@@ -922,7 +938,7 @@ export class RunaSocket {
       // 4001 covers "wrong key" and "no such room": both are terminal. Left
       // to reconnect, a purged room turned every open tab into a client that
       // hammered the server every 15 seconds indefinitely.
-      if (code === 4001 || code === 4010 || code === 4011 || code === 4014) {
+      if (code === 4001 || code === 4010 || code === 4011 || code === 4014 || code === 4016) {
         this.closedByUs = true;
         if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
         this.reconnectTimer = null;
@@ -930,6 +946,10 @@ export class RunaSocket {
       if (code === 4014) {
         if (this.removed) return;
         this.removed = true;
+      }
+      if (code === 4016) {
+        if (this.reloadAsked) return;
+        this.reloadAsked = true;
       }
       this.events.onError(code);
       return;

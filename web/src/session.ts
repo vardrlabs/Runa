@@ -275,6 +275,10 @@ export interface SessionEvents {
   onRoomCarriedOver?(): void;
   /// Why the server is refusing this connection, or null once it is accepted.
   onConnectionRefused(message: string | null): void;
+  /// The server will not take this page any more (ERROR 4016): it is older
+  /// than the server accepts, and only a reload helps. The socket has
+  /// stopped; the text stays on screen, nothing is wiped and the key is kept.
+  onReloadRequired(): void;
   /// How the room asks for its key to be kept, from its sealed config. Raised
   /// on every join.
   onSecurityLevel?(level: SecurityLevel): void;
@@ -456,6 +460,7 @@ export class Session {
     const away = new Map<string, { handle: string; leftAt: number }>();
     const internals: SocketInternals = { roster, away, myPeerId: "", myJoinedSeq: 0, joinPerfMs: 0 };
     let sessionRef: Session | null = null;
+    let reloadAsked = false;
 
     /// `announced` for a PEER_JOIN, not for a peer a roster refresh lists.
     const peerJoined = (entry: RosterEntry, announced = false): void => {
@@ -569,6 +574,16 @@ export class Session {
           // so trying again would only ever be refused.
           if (code === 4014) {
             sessionRef?.removedFromRoom();
+            return;
+          }
+          // The server turns this page away as too old for it (ERROR 4016).
+          // Only a reload helps; nothing here is wiped and the key is kept,
+          // so the person can copy what they typed and reload.
+          if (code === 4016) {
+            if (reloadAsked) return;
+            reloadAsked = true;
+            socket.stopReconnecting();
+            events.onReloadRequired();
             return;
           }
           // 4001 after a successful join means the room is gone, not that the
