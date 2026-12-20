@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "runa-server"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -678,6 +678,8 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "hmac",
+ "hyper",
+ "hyper-util",
  "libc",
  "rlimit",
  "secrecy",

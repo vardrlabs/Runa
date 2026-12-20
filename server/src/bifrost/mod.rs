@@ -3,6 +3,7 @@ pub mod http;
 pub mod limits;
 pub mod onion;
 pub mod router;
+pub mod serve;
 
 use std::time::Duration;
 

@@ -2,9 +2,14 @@ use std::net::SocketAddr;
 
 use anyhow::Result;
 use runa_server::config::Config;
-use axum::serve::ListenerExt;
 use runa_server::bifrost::onion;
+use runa_server::bifrost::serve::{self, HttpLimits};
 use runa_server::{build_router, memguard, AppState};
+
+/// The server's own events at info, and axum's only at error. The one error
+/// axum logs is a failed accept, such as running out of file descriptors,
+/// and it carries the I/O error alone, never a client's address or request.
+const DEFAULT_LOG_FILTER: &str = "runa_server=info,axum=error";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -14,7 +19,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "runa_server=info".into()),
+                .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into()),
         )
         .init();
     hardening.log();
@@ -45,6 +50,8 @@ async fn main() -> Result<()> {
         max_peers_per_room = cfg.max_peers_per_room,
         max_connections = cfg.max_connections,
         max_queue_kib_per_conn = cfg.max_queued_bytes_per_conn / 1024,
+        max_http_connections_per_listener = cfg.max_http_connections,
+        max_http_conns_per_client = cfg.max_http_conns_per_ip,
         "resource ceiling: retained ciphertext will not exceed max_total_log_mib \
          across all rooms; set RUNA_MAX_TOTAL_LOG_MB and RUNA_MAX_ROOMS to fit the host"
     );
@@ -57,7 +64,27 @@ async fn main() -> Result<()> {
     tokio::spawn(state.clone().run_forgetting());
 
     let app = build_router(state.clone());
+    let limits = HttpLimits::from_config(&cfg);
 
+    // Both listeners stop accepting when the shutdown sequence (the countdown
+    // and the restart handover) has run, then let their open HTTP
+    // connections finish before the process exits.
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let stopped = move || {
+        let mut rx = stop_rx.clone();
+        async move {
+            let _ = rx.wait_for(|stop| *stop).await;
+        }
+    };
+    tokio::spawn({
+        let state = state.clone();
+        async move {
+            serve::shutdown_sequence(state, wait_for_signal).await;
+            let _ = stop_tx.send(true);
+        }
+    });
+
+    let mut onion_task = None;
     if let Some(bind) = cfg.onion_bind.clone() {
         let onion_addr: SocketAddr = bind.parse()?;
         anyhow::ensure!(
@@ -66,17 +93,12 @@ async fn main() -> Result<()> {
         );
         let listener = tokio::net::TcpListener::bind(onion_addr).await?;
         let onion_app = onion::router(app.clone());
-        tokio::spawn(async move {
-            let listener = onion::TorListener::new(listener).tap_io(|_| {});
-            if let Err(e) = axum::serve(
-                listener,
-                onion_app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            {
-                tracing::error!(error = %e, "onion listener stopped");
-            }
-        });
+        onion_task = Some(tokio::spawn(serve::serve(
+            onion::TorListener::new(listener),
+            onion_app,
+            limits,
+            stopped(),
+        )));
         tracing::info!(%onion_addr, "onion listener ready: one client per Tor circuit");
     }
     let app = match cfg.onion_url.clone() {
@@ -99,9 +121,10 @@ async fn main() -> Result<()> {
         tracing::warn!("RUNA_ALLOW_INSECURE=1: plain ws:// connections will be accepted");
     }
     tracing::info!(%addr, "runa server listening");
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(shutdown_signal(state))
-        .await?;
+    serve::serve(listener, app, limits, stopped()).await;
+    if let Some(task) = onion_task {
+        let _ = task.await;
+    }
     Ok(())
 }
 
@@ -123,69 +146,4 @@ async fn wait_for_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-}
-
-/// Resolves when the process should stop serving.
-///
-/// Rooms live only in memory. With people connected, the first signal warns
-/// every open room and waits out `RUNA_SHUTDOWN_GRACE_SECS`. It stops early if
-/// everyone leaves, and a second signal stops it at once. Then, with a restart
-/// key, every member still connected is handed a ticket for their room and
-/// disconnected, and brings the room back on the next process. Without one,
-/// the rooms end here. With nobody connected there is nobody to warn or hand
-/// anything to, so it stops straight away.
-async fn shutdown_signal(state: AppState) {
-    wait_for_signal().await;
-    let grace = state.cfg.shutdown_grace;
-    let live = state.live_connections();
-    if live == 0 {
-        tracing::info!("shutdown signal received with nobody connected; stopping");
-        return;
-    }
-    if grace.is_zero() {
-        hand_over(&state).await;
-        return;
-    }
-    // Listening for the second signal starts before the countdown, so one sent
-    // during it cannot be missed.
-    let second = wait_for_signal();
-    tokio::pin!(second);
-    let rooms = state.begin_restart(grace).await;
-    tracing::info!(
-        connections = live,
-        rooms,
-        grace_secs = grace.as_secs(),
-        "shutdown signal received; warned every open room. Send it again to stop now"
-    );
-    let deadline = tokio::time::Instant::now() + grace;
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => break,
-            _ = &mut second => {
-                tracing::info!("second shutdown signal; stopping now");
-                break;
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
-                if state.live_connections() == 0 {
-                    tracing::info!("everyone left before the restart; stopping now");
-                    break;
-                }
-            }
-        }
-    }
-    hand_over(&state).await;
-}
-
-/// Give out the tickets, then wait briefly for the connections they close.
-async fn hand_over(state: &AppState) {
-    let rooms = state.hand_over().await;
-    if rooms == 0 {
-        tracing::info!("stopping; the open rooms end with this process");
-        return;
-    }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-    while state.live_connections() > 0 && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    tracing::info!(rooms, "handed every open room a ticket to the next process; stopping");
 }

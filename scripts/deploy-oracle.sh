@@ -10,8 +10,9 @@
 # binary/assets/unit, wires the Caddy vhost behind a validate-and-rollback
 # guard, and then proves the deployment from outside.
 #
-# Nothing here touches any other site's config. The Caddy step backs the file
-# up, validates, and restores the backup if validation fails.
+# Nothing here touches any other site's config, or a RUNA vhost that is
+# already there. The Caddy step builds the new Caddyfile beside the live one,
+# validates it, and only then renames it into place.
 
 set -euo pipefail
 
@@ -210,6 +211,11 @@ if [ "$ONION" = "1" ]; then
       echo "HiddenServicePort 80 127.0.0.1:${ONION_PORT}"
       echo "HiddenServiceExportCircuitID haproxy"
       [ "$1" = "pow" ] && echo "HiddenServicePoWDefensesEnabled 1"
+      # At most 64 streams at once on one circuit, and a circuit that asks for
+      # more is torn down. A Tor Browser opens at most six HTTP connections to
+      # one site and a websocket per open room, so a visitor is far below it.
+      echo "HiddenServiceMaxStreams 64"
+      echo "HiddenServiceMaxStreamsCloseCircuit 1"
       true
     } | sudo tee "$CONF" >/dev/null
   }
@@ -288,6 +294,10 @@ $SSH "MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
     echo "added RUNA_TRUSTED_PROXY=1 to /etc/runa/runa.env; it was missing"
   fi
 
+  # A failed accept is logged under axum, which the old default filter hid.
+  # Only the untouched default is changed; a filter tuned by hand is kept.
+  sudo sed -i 's/^RUST_LOG=runa_server=info$/RUST_LOG=runa_server=info,axum=error/' /etc/runa/runa.env
+
   # The key that lets open rooms outlive a restart. Generated once and never
   # replaced: the process being stopped signs its tickets with the key it
   # started with, and the one starting must read them with the same.
@@ -350,7 +360,54 @@ $SSH "RUNA_HOST=$HOST bash -euo pipefail -s" <<'REMOTE'
       | grep -q "$RUNA_HOST"
   }
 
+  # Private scratch space: the box's Caddyfile holds other sites' settings
+  # too, so no copy of it goes anywhere world-readable.
+  WORK=$(mktemp -d)
+  NEW=""
+  cleanup() {
+    rm -rf "$WORK"
+    if [ -n "$NEW" ]; then sudo rm -f "$NEW"; fi
+  }
+  trap cleanup EXIT
+
+  # The shipped vhost names runa.example.com; this box serves RUNA_HOST.
+  # The host has to be the first thing on its line for the block to match.
+  sed "s/^runa\.example\.com[[:space:]]*{/${RUNA_HOST} {/" /tmp/Caddyfile.runa > "$WORK/vhost"
+
   if sudo grep -q "^${RUNA_HOST}[[:space:]]*{" "$CADDYFILE"; then
+    # An existing vhost is never edited here: the one on a running box may
+    # have been written by hand, and a mistake in this file takes TLS down
+    # for every site on it. If it differs from the shipped copy, say what
+    # the shipped copy adds and leave the change to the operator. The block
+    # is read (not written) with the walk rollback-oracle.sh uses.
+    vhost_block() {
+      awk -v host="$RUNA_HOST" '
+        $0 ~ "^" host "[[:space:]]*\\{" { inb=1; depth=0 }
+        inb { print; depth += gsub(/\{/,"{") - gsub(/\}/,"}"); if (depth<=0) { inb=0 } }
+      ' "$1"
+    }
+    sudo cat "$CADDYFILE" > "$WORK/current"
+    vhost_block "$WORK/current" > "$WORK/current.block"
+    vhost_block "$WORK/vhost" > "$WORK/vhost.block"
+    if ! cmp -s "$WORK/current.block" "$WORK/vhost.block"; then
+      echo "  NOTICE: the $RUNA_HOST vhost in $CADDYFILE differs from deploy/Caddyfile.runa."
+      echo "  This deploy does not edit an existing vhost. If the block lacks them, add"
+      echo "  these lines inside it by hand, keeping its log and tls lines, with the"
+      echo "  reverse_proxy lines in place of the plain 'reverse_proxy 127.0.0.1:3000':"
+      echo
+      echo "      request_body /api/* {"
+      echo "          max_size 96KB"
+      echo "      }"
+      echo "      reverse_proxy 127.0.0.1:3000 {"
+      echo "          transport http {"
+      echo "              keepalive 5s"
+      echo "          }"
+      echo "      }"
+      echo
+      echo "  Then: sudo caddy validate --config $CADDYFILE --adapter caddyfile"
+      echo "  and:  sudo systemctl reload caddy, while rooms are quiet: a reload closes"
+      echo "  every open websocket on the box. See docs/DEPLOY.md, HTTP limits."
+    fi
     if vhost_is_live; then
       echo "  vhost present and live; leaving it alone"
       exit 0
@@ -365,19 +422,27 @@ $SSH "RUNA_HOST=$HOST bash -euo pipefail -s" <<'REMOTE'
     exit 0
   fi
 
-  # A broken Caddyfile takes every site on this box down, so: back up,
-  # append, validate, and restore the backup if validation fails.
-  BACKUP="${CADDYFILE}.bak.$(date +%s)"
-  sudo cp "$CADDYFILE" "$BACKUP"
-  printf '\n' | sudo tee -a "$CADDYFILE" >/dev/null
-  sudo tee -a "$CADDYFILE" < /tmp/Caddyfile.runa >/dev/null
-
-  if ! sudo caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null 2>&1; then
-    echo "Caddyfile failed validation — restoring $BACKUP and leaving Caddy untouched" >&2
-    sudo cp "$BACKUP" "$CADDYFILE"
+  # A broken Caddyfile takes every site on this box down, so the new file is
+  # built and validated beside the live one and only then renamed over it,
+  # which is atomic. Until that rename the live file is untouched, so a
+  # failure anywhere before it needs no restore. The backup is for a reload
+  # that goes wrong.
+  NEW=$(sudo mktemp "${CADDYFILE}.new.XXXXXX")
+  { sudo cat "$CADDYFILE"; printf '\n'; cat "$WORK/vhost"; } | sudo tee "$NEW" >/dev/null
+  if ! sudo caddy validate --config "$NEW" --adapter caddyfile >/dev/null 2>&1; then
+    echo "Caddyfile with the vhost added failed validation; $CADDYFILE is untouched" >&2
     exit 1
   fi
-  sudo systemctl reload caddy
+  BACKUP="${CADDYFILE}.bak.$(date +%s)"
+  sudo cp -p "$CADDYFILE" "$BACKUP"
+  sudo chown --reference="$CADDYFILE" "$NEW"
+  sudo chmod --reference="$CADDYFILE" "$NEW"
+  sudo mv "$NEW" "$CADDYFILE"
+  NEW=""
+  if ! sudo systemctl reload caddy; then
+    echo "Caddy reload failed with the vhost added; the previous file is at $BACKUP" >&2
+    exit 1
+  fi
   echo "vhost appended, validated, Caddy reloaded (backup at $BACKUP)"
 REMOTE
 ok "Caddy configured"

@@ -4,6 +4,67 @@ Newest first. The release workflow reads the section matching the tag and
 publishes it as the release notes, and refuses to build a tag that has no
 section — so this file is not documentation of the release, it is part of it.
 
+## 0.5.6
+
+### Security
+
+- **HTTP connections are held to deadlines and a cap.** Until now a
+  request's headers could take as long as they liked to arrive, a kept-alive
+  connection could sit idle for good, and once a request was in, nothing
+  limited how long its answer took to go out. A client that stopped partway
+  kept its connection and the memory behind it until the process exited, and
+  enough of them could stop the server taking anyone new on either listener.
+  Rooms already open kept working. Both listeners now run RÚNA's own accept
+  loop: a request's headers have ten seconds to arrive and can be at most
+  16 KiB, a kept-alive connection closes after ten idle seconds, and a
+  connection whose answer moves no byte for 30 seconds is closed
+  (`RUNA_HTTP_WRITE_STALL_SECS`). That limit counts time without progress, not
+  the length of a download, so a slow reader who is still reading isn't cut.
+  Each listener serves at most 128 HTTP connections at once
+  (`RUNA_MAX_HTTP_CONNECTIONS`) and one client at most 64
+  (`RUNA_MAX_HTTP_CONNS_PER_IP`). A full listener is shared out fairly: a
+  newcomer whose client holds at least two fewer connections than the biggest
+  holder takes that holder's oldest one, and an IPv6 client is counted in its
+  /64, /56 and /48 together. The biggest holder gives way first, which under
+  heavy load can be an office behind one address or a Tor Browser loading the
+  page. Behind Caddy a client is its forwarded address and what counts is its
+  requests in flight. When the service stops, open HTTP connections get ten
+  seconds to finish, after the restart countdown and handover. The `/api`
+  deadline from 0.5.5 covers the answer being ready; sending it is covered by
+  the new write limit. Everyone running 0.5.5 or earlier should update.
+- **The onion listener no longer waits on one connection to take the next.**
+  It read each connection's PROXY line before accepting the next one, so a
+  local connection that sent nothing held up the Tor visitors behind it. It
+  now reads the line in each connection's own task.
+- **An address could be counted as holding fewer websockets than it did.**
+  Releasing one connection's place and taking another for the same address
+  at the same moment could lose the new one from the count, so an address
+  could end up past `RUNA_MAX_CONNS_PER_IP`. I found it with a stress test.
+  The count is now updated in one step.
+
+### Changed
+
+- If RÚNA is updated while a tab is open, the tab now says so and asks you to
+  reload it. It keeps your text on screen, and asks you to copy what you need
+  and the room's link first. This needs a server that sends the notice, which
+  comes in a later release; nothing changes with a 0.5.6 server.
+
+### Deploy
+
+- A kept `/etc/runa/runa.env` needs no change: the new limits have defaults,
+  and the HTTP connections add at most about 104 MB with the onion service on
+  (`docs/DEPLOY.md`, "Sizing").
+- The Caddy vhost the deploy installs now caps `/api` request bodies at 96 KB
+  and lets go of an idle upstream connection after 5 seconds, before RÚNA
+  closes it. The deploy leaves an existing vhost alone, so on a box that
+  already runs RÚNA add `request_body /api/* { max_size 96KB }` and
+  `transport http { keepalive 5s }` by hand; `docs/DEPLOY.md` lists them.
+- The torrc the deploy writes for the onion service now sets
+  `HiddenServiceMaxStreams 64` and `HiddenServiceMaxStreamsCloseCircuit 1`.
+  Run the deploy again with `RUNA_ONION=1` to pick it up.
+- A failed accept, such as running out of file descriptors, now reaches the
+  log.
+
 ## 0.5.5
 
 ### Security

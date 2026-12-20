@@ -4,7 +4,6 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use axum::serve::ListenerExt;
 use runa_server::bifrost::onion;
 use runa_server::build_router;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,13 +25,16 @@ fn cfg() -> runa_server::config::Config {
 async fn spawn_onion() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = onion::router(build_router(runa_server::AppState::new(cfg())));
-    tokio::spawn(async move {
-        let listener = onion::TorListener::new(listener).tap_io(|_| {});
-        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-            .await
-            .unwrap();
-    });
+    let state = runa_server::AppState::new(cfg());
+    let limits = runa_server::bifrost::serve::HttpLimits::from_config(&state.cfg);
+    let app = onion::router(build_router(state));
+    // The accept loop `main` runs the onion listener with.
+    tokio::spawn(runa_server::bifrost::serve::serve(
+        onion::TorListener::new(listener),
+        app,
+        limits,
+        std::future::pending(),
+    ));
     addr
 }
 

@@ -30,11 +30,15 @@ use axum::Router;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::bifrost::serve::Accept;
+
 /// A PROXY v1 line is at most 107 bytes, CRLF included.
 const MAX_HEADER: usize = 107;
 
 /// How long the Tor daemon gets to send the PROXY line. It sends it at once;
-/// this only bounds a connection that is not from Tor at all.
+/// this only bounds a connection that is not from Tor at all. The line is
+/// read in the connection's own task (`serve`), so a connection that sends
+/// nothing holds only itself up, and only for this long.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Accepts only from loopback (the local Tor daemon) and only connections
@@ -47,38 +51,33 @@ impl TorListener {
     pub fn new(inner: TcpListener) -> Self {
         TorListener { inner }
     }
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
 }
 
-impl axum::serve::Listener for TorListener {
-    type Io = TcpStream;
-    type Addr = SocketAddr;
+impl Accept for TorListener {
+    /// The circuit is the client: nothing forwarded is believed here.
+    const MAY_BE_PROXIED: bool = false;
+    const READS_HANDSHAKE: bool = true;
 
     async fn accept(&mut self) -> (TcpStream, SocketAddr) {
         loop {
-            let (mut stream, peer) = match self.inner.accept().await {
-                Ok(c) => c,
+            match self.inner.accept().await {
+                Ok((stream, peer)) if peer.ip().is_loopback() => return (stream, peer),
+                Ok(_) => continue,
                 Err(e) => {
                     tracing::debug!(error = %e, "onion listener accept failed");
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
                 }
-            };
-            if !peer.ip().is_loopback() {
-                continue;
-            }
-            match tokio::time::timeout(HEADER_TIMEOUT, read_header_line(&mut stream)).await {
-                Ok(Some(line)) => {
-                    if let Some(circuit) = parse_proxy_v1(&line) {
-                        return (stream, circuit);
-                    }
-                }
-                _ => continue,
             }
         }
     }
 
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.inner.local_addr()
+    async fn handshake(mut stream: TcpStream, _peer: SocketAddr) -> Option<(TcpStream, SocketAddr)> {
+        let line = tokio::time::timeout(HEADER_TIMEOUT, read_header_line(&mut stream)).await.ok()??;
+        parse_proxy_v1(&line).map(|circuit| (stream, circuit))
     }
 }
 
@@ -187,7 +186,8 @@ mod tests {
             s
         });
         let mut tor = TorListener::new(listener);
-        let (mut stream, peer) = axum::serve::Listener::accept(&mut tor).await;
+        let (stream, peer) = Accept::accept(&mut tor).await;
+        let (mut stream, peer) = TorListener::handshake(stream, peer).await.unwrap();
         assert_eq!(peer.ip().to_string(), "fc00:dead:beef:4dad::7");
         let mut rest = [0u8; 16];
         stream.read_exact(&mut rest).await.unwrap();
@@ -209,7 +209,12 @@ mod tests {
             drop((plain, tor));
         });
         let mut tor = TorListener::new(listener);
-        let (_, peer) = axum::serve::Listener::accept(&mut tor).await;
-        assert_eq!(peer.ip().to_string(), "fc00:dead:beef:4dad::9", "the bare request was skipped");
+        let mut circuits = Vec::new();
+        for _ in 0..2 {
+            let (stream, peer) = Accept::accept(&mut tor).await;
+            circuits.push(TorListener::handshake(stream, peer).await.map(|(_, c)| c.ip().to_string()));
+        }
+        circuits.sort();
+        assert_eq!(circuits, [None, Some("fc00:dead:beef:4dad::9".to_string())], "the bare request was dropped");
     }
 }

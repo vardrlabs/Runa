@@ -351,6 +351,43 @@ describe("the server explaining itself", () => {
   });
 });
 
+describe("a tab left open across an upgrade", () => {
+  it("tells the server in its JOIN that it can show a reload notice", async () => {
+    await makeSocket();
+    const ws = latest();
+    ws.open();
+    await waitFor(() => ws.sent.length === 1);
+    const join = ws.sent[0];
+    expect(join[3]).toBe(FT.JOIN);
+    const body = JSON.parse(new TextDecoder().decode(join.slice(HEADER_LEN))) as Record<string, unknown>;
+    expect(body.reload_notice).toBe(true);
+  });
+
+  it("stops reconnecting when the server answers ERROR 4016, and says why", async () => {
+    const errors: number[] = [];
+    await makeSocket({ events: { onError: (c) => errors.push(c) } });
+    const ws = latest();
+    ws.open();
+    ws.deliver(buildJsonFrame(FT.ERROR, ROOM, 0, { code: 4016 }));
+    await waitFor(() => errors.length === 1);
+    ws.close(1000);
+    await sleep(800);
+    expect(errors).toEqual([4016]);
+    expect(FakeWebSocket.all.length).toBe(1);
+  });
+
+  it("stops reconnecting when the server closes with 4016, and says why", async () => {
+    const errors: number[] = [];
+    await makeSocket({ events: { onError: (c) => errors.push(c) } });
+    const ws = latest();
+    ws.open();
+    ws.close(4016);
+    await sleep(800);
+    expect(errors).toEqual([4016]);
+    expect(FakeWebSocket.all.length).toBe(1);
+  });
+});
+
 /// What the server relays to a connection that asked for indexes: the sender
 /// envelope, then the entry's log index, then the body.
 function relayIndexed(frame: Uint8Array, index: number): Uint8Array {

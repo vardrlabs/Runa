@@ -22,6 +22,7 @@ SSH_KEY=${RUNA_SSH_KEY:-$HOME/.ssh/id_ed25519}
 
 # Sizing. Container memory and the RUNA_* ceilings must move together:
 #   peak ~= 25 MB + 1.4 x LOG_MB + (CONNECTIONS x QUEUE_KB) + ~32 MB
+#           + 416 KB x RUNA_MAX_HTTP_CONNECTIONS (128 by default) HTTP places
 MEM=${RUNA_MEM:-2g}
 LOG_MB=${RUNA_LOG_MB:-700}
 MAX_ROOMS=${RUNA_ROOMS:-512}
@@ -122,7 +123,7 @@ $SSH "MEM=$MEM LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS MAX_PEERS=$MAX_PEERS \
     -e RUNA_MAX_PEERS="$MAX_PEERS" \
     -e RUNA_MAX_CONNECTIONS="$MAX_CONNS" \
     -e RUNA_MAX_QUEUE_KB="$QUEUE_KB" \
-    -e RUST_LOG=runa_server=info \
+    -e RUST_LOG=runa_server=info,axum=error \
     --env-file "$HOME/.runa/restart.env" \
     runa:latest
   # Prove it stayed up. --read-only and --cap-drop=ALL are each capable of

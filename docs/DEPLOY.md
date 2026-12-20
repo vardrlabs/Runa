@@ -90,12 +90,15 @@ that a hard error rather than a surprise in production.
 | 4 | `git archive` the commit; tar the bundle; `scp` both |
 | 5 | Build on the box with `--locked`, niced, stamping commit + digest into the binary |
 | 6 | Install binary, swap assets atomically, install unit, restart |
-| 7 | Append the Caddy vhost behind backup → validate → rollback-on-failure; if Caddy comes from its official apt repository, add that origin to unattended-upgrades (`/etc/apt/apt.conf.d/52runa-caddy`) |
+| 7 | Append the Caddy vhost if it is not there yet (built and validated beside the live Caddyfile, then renamed over it); an existing vhost is left alone, with a notice if it differs from the shipped copy; if Caddy comes from its official apt repository, add that origin to unattended-upgrades (`/etc/apt/apt.conf.d/52runa-caddy`) |
 | 8 | Verify: loopback bind, HTTPS 200, `/version` matches, no client IPs in logs, other sites still healthy |
 
-Step 7 never edits another site's configuration. It backs the file up,
-appends, validates, and restores the backup if validation fails — a broken
-Caddyfile would take TLS down for every site on the box.
+Step 7 never edits another site's configuration, and never edits a RÚNA
+vhost that is already there. On the first deploy it builds the new Caddyfile
+beside the live one, validates it, and only then renames it into place, so a
+failure leaves the live file as it was, because a broken Caddyfile would take
+TLS down for every site on the box. It keeps a backup in case the reload
+goes wrong.
 
 ## Sizing
 
@@ -108,10 +111,22 @@ peak ≈ 25 MB baseline
      + 1.4 × RUNA_MAX_TOTAL_LOG_MB      (entry records + allocator slack)
      + RUNA_MAX_CONNECTIONS × RUNA_MAX_QUEUE_KB
      + ~32 MB rate-limiter tables, fully saturated
+     + 416 KB × RUNA_MAX_HTTP_CONNECTIONS × listeners   (HTTP connections)
 ```
 
-The shipped values — 700 MB of history, 512 concurrent editors — work out to
-about 1549 MB, under a `MemoryMax=2G` cap with roughly 500 MB of headroom.
+The HTTP term is for connections that have not become websockets: page
+loads, `/api` requests, and a client that asked for something and is slow to
+take it, or never takes it. Each listener holds at most
+`RUNA_MAX_HTTP_CONNECTIONS` of them (128 by default), so `listeners` is 2 with
+the onion service on and 1 without. The 416 KB was measured on Linux with 128
+held connections charged to their own cgroup: about 240 KB of the process for
+a download nobody reads, counted as 256 KB; up to about 100 KB of kernel send
+and receive buffers, counted as 128 KB; and 32 KB for the idle connection a
+proxy may keep beside each place.
+
+The shipped values, 700 MB of history, 512 concurrent editors and 128 HTTP
+connections on each of two listeners, work out to about 1653 MB, under a
+`MemoryMax=2G` cap with roughly 400 MB of headroom.
 `MemoryHigh=1700M` makes the kernel reclaim and throttle before the cap kills
 anything, which matters: a throttled RÚNA recovers, a killed one has
 destroyed every live document.
@@ -125,6 +140,159 @@ Two variables must stay unset in production:
 - `RUNA_ALLOW_INSECURE` — permits plain `ws://`.
 - `RUNA_ALLOW_CEILING_OPTOUT` — lets any anonymous caller create a room that
   never expires, which is a permanent memory reservation.
+
+## HTTP limits
+
+RÚNA holds every HTTP connection to these limits itself, on the clearnet
+listener and the onion listener alike. The first six are fixed in the binary;
+the last three can be set in `runa.env`:
+
+| Limit | Value | What happens past it |
+|---|---|---|
+| Time to send a request's headers | 10 s | the connection is closed |
+| Time a kept-alive connection may sit idle between requests | 10 s | the connection is closed |
+| Size of a request's headers | 16 KiB | `431`, and the connection is closed |
+| Size of a request body | 80 KiB | `413` |
+| Time for an `/api` request's body to arrive and its answer to be ready, once its headers are in | 10 s | `408` |
+| Time open HTTP connections get to finish when the service stops | 10 s | the process exits anyway |
+| Time a write may wait with nothing going out (`RUNA_HTTP_WRITE_STALL_SECS`) | 30 s | the connection is dropped |
+| HTTP connections each listener serves at once (`RUNA_MAX_HTTP_CONNECTIONS`), or behind a proxy requests in flight | 128 | the oldest connection of the client holding the most is closed to make room, if that client holds at least two more than the newcomer's; otherwise the newcomer is closed, or behind a proxy answered `429` |
+| HTTP connections one client may hold on a listener (`RUNA_MAX_HTTP_CONNS_PER_IP`) | 64 | a new connection is closed at once, or behind a proxy the request is answered `429` |
+
+The write limit counts time without progress, not the length of a download.
+On Linux RÚNA sets `TCP_NOTSENT_LOWAT` to 32 KiB on every HTTP socket, so a
+write moves again once the kernel has sent most of what it was given. Without
+it, Linux woke the writer only after a third of the socket's send buffer had
+drained, which on loopback (Caddy and the Tor daemon both reach RÚNA over
+loopback) is about 870 KB. With it, readers of the 3.3 MB editor bundle at 10,
+20 and 30 KB/s all finished on Linux with no cuts. On loopback the kernel
+moves data in steps of up to 64 KiB, so a reader slower than about 2 KB/s can
+still go 30 s without a step, and is cut. Thirty seconds is longer than a
+mobile handover or a congested Tor circuit stalls an honest one.
+
+Each listener has its own budget, so a flood on the onion listener leaves the
+clearnet listener serving, and the other way round, and between them they
+stay far below `LimitNOFILE=16384` in `runa.service` (a static download uses
+two descriptors, the socket and the file). A client is its address on a
+listener that sees clients directly, and its Tor circuit on the onion
+listener. A connection counts from accept until it closes or becomes a
+websocket, so a kept-alive connection waiting for its next request counts
+too. Behind Caddy with `RUNA_TRUSTED_PROXY=1`, every connection comes from
+Caddy, so there the client is the forwarded address and what counts is its
+requests in flight: from the moment a request's headers are read until RÚNA
+has handed over the last of its answer. A download holds its place for as
+long as the visitor takes to read it, which is why the listener is sized for
+about a hundred people fetching the bundle at once, and one address may
+hold 64, enough for a school or an office opening a room together (though
+on a full listener under attack it is the biggest holder that gives way
+first, see below). `RUNA_MAX_HTTP_CONNS_PER_IP` defaults to half of
+`RUNA_MAX_HTTP_CONNECTIONS` when that is below 128.
+
+A full listener is shared out fairly rather than first come, first served. A
+newcomer whose client holds at least two fewer places than the client holding
+the most takes that client's oldest place; a newcomer whose client would
+become (or already is) the biggest holder is turned away. It does not matter
+what the holders do with their places, whether they read slowly, send a byte
+now and then or ask for `/version` every few seconds: what decides is how
+many places each client holds. An IPv6 client is counted in its /64, its /56
+and its /48 at once, and holds as many places as the largest of the three, so
+the 65,536 /64s of one /48 hold as one client. IPv4 addresses are counted
+one by one, and each Tor circuit is its own client.
+
+Two consequences are worth knowing. First, the biggest holder is the one
+that gives way, and under attack that can be an honest one: an office or a
+school behind one address, or a Tor Browser loading the page over several
+connections of one circuit, loses its oldest connections first, which are
+often its downloads in progress (behind Caddy those visitors see a 502 and
+reload). Second, once every holder has just one place, nobody new gets in,
+since letting a newcomer in would only make it the biggest holder. So a
+client with as many IPv4 addresses, separate IPv6 /48s or Tor circuits as the
+listener has places, each holding one, can still fill it, and on the onion
+listener that is 128 circuits, each paying Tor's proof of work while the
+service is under load. Behind Caddy the clearnet listener only sees requests
+in flight, so there an attacker needs that many forwarded addresses with an
+answer stalled behind each.
+
+A websocket leaves these limits once it is upgraded; the per-connection frame
+and byte limits, the websocket caps and the websocket layer's own write limit
+take over from there.
+
+The stop limit comes after the restart countdown and the handover. The
+handover gives the members still connected their room's tickets one at a
+time, with up to 2 s for each member whose connection is backed up, then
+waits up to 3 s for those connections to close. So the longest stop is
+`RUNA_SHUTDOWN_GRACE_SECS`, plus up to 2 s for each backed-up member, plus
+3 s, plus the 10 s drain, and that has to stay below `TimeoutStopSec` in
+`runa.service` (90 s as shipped). With the shipped 60 s grace, that leaves
+room for about eight members whose connections are backed up.
+
+Through 0.5.5 none of these limits existed apart from the body size and the
+`/api` deadline: a connection that sent part of its headers and stopped was
+held forever, with up to about 400 KB of buffer behind it, and a client that
+sent a request and never read the answer held its connection, and for a
+static file a second descriptor, until the process exited, so enough of them
+could use up the descriptor table both listeners share. With the limits,
+1,000 half-sent heads held about 27 MB and were all closed 10 s later.
+
+On the clearnet side Caddy sits in front and meets every connection first,
+so it has limits of its own. `deploy/Caddyfile.runa` carries two, and both
+stay inside the RÚNA vhost:
+
+- `request_body /api/* { max_size 96KB }`, a body cap a little above
+  RÚNA's, so Caddy refuses a larger body without passing it on. Only `/api`
+  takes a body, and the websocket path stays outside the cap whatever
+  protocol carries the socket;
+- `transport http { keepalive 5s }` on the `reverse_proxy`. RÚNA closes a
+  kept-alive connection after 10 idle seconds, and Caddy keeps idle upstream
+  connections for 2 minutes unless told otherwise. A POST that Caddy sends on
+  a connection RÚNA is closing is not retried, and the visitor gets a 502, so
+  Caddy has to let go first.
+
+`deploy-oracle.sh` appends the vhost only on the first deploy. It never
+edits a vhost that is already there. When the one on the box differs from
+the shipped copy, it prints a notice and carries on. So on a box that already
+runs RÚNA, or if you look after Caddy yourself, add these lines by hand
+inside the RÚNA site block you already have, keeping its `log` and `tls`
+lines as they are:
+
+```caddy
+	request_body /api/* {
+		max_size 96KB
+	}
+	reverse_proxy 127.0.0.1:3000 {
+		transport http {
+			keepalive 5s
+		}
+	}
+```
+
+The `reverse_proxy` lines replace the plain `reverse_proxy 127.0.0.1:3000`
+line. Then check the file with
+`sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile` and
+load it with `sudo systemctl reload caddy`. A reload closes every open
+websocket on the box, RÚNA's included, so do it while the rooms are quiet.
+
+Caddy's read timeouts are global options (`servers { timeouts { ... } }`)
+and apply to every site on the box, so the deploy does not set them. Caddy
+documents defaults of 1 minute for `read_header` and 5 minutes for `idle`.
+If every site on the box can live with it, something like this is a
+reasonable backstop:
+
+```caddy
+{
+	servers {
+		timeouts {
+			read_header 10s
+			idle 2m
+		}
+	}
+}
+```
+
+Check the option names against the documentation for the Caddy version on
+the box (`caddy version`) before using them. The onion listener has no
+proxy in front of it, which is why RÚNA's own limits are the ones that
+count there.
 
 ## Onion service
 
@@ -158,6 +326,11 @@ What the option does, and nothing else:
 - `HiddenServicePoWDefensesEnabled 1` makes opening circuits in bulk costly,
   since each circuit is a fresh allowance. If the box's tor build lacks it,
   the deploy says so and carries on without it.
+- `HiddenServiceMaxStreams 64` with `HiddenServiceMaxStreamsCloseCircuit 1`
+  makes tor tear down a circuit that opens more than 64 streams at once,
+  which bounds one circuit's HTTP connections and websockets together. A Tor
+  Browser opens at most six HTTP connections to one site and a websocket for
+  each open room, so an honest visitor is far below it.
 - `RUNA_ONION_URL` makes the clearnet pages send `Onion-Location`, so Tor
   Browser offers the onion address on its own.
 
