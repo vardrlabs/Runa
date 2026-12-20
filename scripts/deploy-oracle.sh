@@ -284,7 +284,9 @@ $SSH "MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
     # (Config::worst_case_bytes), against the MemoryHigh this deploy installs.
     # A file from an older deploy can allow far more than the unit's cap.
     awk -F= -v high="$MEM_HIGH" -v onion="$ONION" '
-      { v = $2; gsub(/["\047]/, "", v) }
+      # A quoted value is a string after gsub, and awk compares strings as
+      # text ("128" < "8"), so +0 makes each one a number again.
+      { v = $2; gsub(/["\047]/, "", v); v = v + 0 }
       /^RUNA_MAX_TOTAL_LOG_MB=/ { log_mb = v }
       /^RUNA_MAX_CONNECTIONS=/  { conns = v }
       /^RUNA_MAX_ROOMS=/        { rooms = v }
