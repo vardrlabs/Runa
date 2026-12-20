@@ -436,6 +436,37 @@ async fn a_client_without_key_agreement_still_joins_a_room_that_never_rotated() 
     assert_eq!(ack["roster"].as_array().unwrap().len(), 2);
 }
 
+/// Flood review 2 round 2, N1. A page that asks for heartbeats but sends no
+/// key-agreement key is a page from before 0.6.0, still open across the
+/// upgrade. It does not understand HELD and gives up a connection whose
+/// frame waits 10 s for its turn, coming back as a newcomer to any running
+/// vote. It is turned away with ERROR 4004 and close 4004, after its key is
+/// checked: the 0.5.x page shows that as "your latest edits did not reach
+/// anyone. Copy your work out", keeps its text on screen, and keeps trying
+/// until it is reloaded (`.superpowers/audit/flood2/v055/old-client.test.ts`).
+/// Nothing about it reaches the room. A wrong key is still answered 4001, and
+/// a client that asks for no heartbeats is not affected.
+#[tokio::test]
+async fn a_page_from_before_0_6_is_told_its_edits_do_not_reach_anyone() {
+    let s = spawn(cfg_with(30_000, 0)).await;
+    let k = create(&s).await;
+    let (mut a, _) = join_with(&s, &k, json!({"heartbeat": true})).await;
+    let _own = next_ft(&mut a, 0x07).await;
+
+    let mut old = join_raw(&s, &k, json!({"heartbeat": true, "acks": true, "indexed": true, "client_version": "runa/1.0"})).await;
+    let err = json_body(&next_ft(&mut old, 0x30).await);
+    assert_eq!(err["code"], 4004);
+    assert_eq!(close_code(&mut old).await, 4004);
+    assert!(frames_of(&mut a, 0x07, 300).await.is_empty(), "a PEER_JOIN went out for the refused page");
+
+    let wrong = Keys { auth: rand32(), hex: k.hex.clone() };
+    let mut guess = join_raw(&s, &wrong, json!({"heartbeat": true})).await;
+    assert_eq!(json_body(&next_ft(&mut guess, 0x30).await)["code"], 4001, "a wrong key must not learn more");
+
+    let (_raw, ack) = join_bare(&s, &k, json!({})).await;
+    assert_eq!(ack["roster"].as_array().unwrap().len(), 2, "a client without heartbeats still joins");
+}
+
 #[tokio::test]
 async fn a_client_without_key_agreement_is_closed_when_a_step_is_accepted() {
     let s = spawn(cfg_with(30_000, 0)).await;

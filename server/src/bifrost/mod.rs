@@ -578,6 +578,28 @@ async fn run_connection(
         _ => None,
     };
 
+    // A page from before 0.6.0, still open across the upgrade, asks for
+    // heartbeats and sends no key-agreement key (every 0.6.0 page sends
+    // one). It does not understand HELD, so a frame of its that waits ten
+    // seconds for its turn makes it give the connection up and come back as
+    // a newcomer to any running vote, which a member flooding the room could
+    // use to change the link without it (flood review 2 round 2, N1). It
+    // also cannot be handed a rotated key or vote on a removal. No answer
+    // makes that page tell its user to reload; ERROR 4004 makes it say
+    // "your latest edits did not reach anyone. Copy your work out", keep its
+    // text on screen and keep trying, which is the safest for that text. Its
+    // key has been checked, so this says nothing to a guesser.
+    if join.heartbeat && kx.is_none() {
+        let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::FrameTooLarge))).await;
+        let _ = sink
+            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: u16::from(WireCode::FrameTooLarge),
+                reason: "".into(),
+            })))
+            .await;
+        return Err(WireCode::FrameTooLarge);
+    }
+
     // A join puts a PEER_JOIN in every member's queue now and a PEER_LEAVE
     // when the connection goes. Both are paid for out of the room's budget
     // before the connection is let in, waiting its turn like a frame, so

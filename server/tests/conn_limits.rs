@@ -127,6 +127,11 @@ async fn join_room(server: &str, room: &str, auth: &[u8; 32]) -> Ws {
         "auth_key": B64.encode(auth),
         "pubkey": B64.encode(pubkey),
         "heartbeat": true,
+        // A page that asks for heartbeats is a 0.6.0 page and sends a
+        // key-agreement key; without one it is turned away with 4004. The
+        // server checks only the key's shape.
+        "kx_pubkey": B64.encode([4u8; 65]),
+        "kx_sig": B64.encode([7u8; 64]),
     });
     join.extend_from_slice(body.to_string().as_bytes());
     ws.send(Message::Binary(join.into())).await.unwrap();

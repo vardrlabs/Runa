@@ -187,6 +187,13 @@ async fn join_on(mut ws: Ws, k: &Keys, pubkey: &[u8], caps: Value) -> (Ws, Value
     for (name, v) in caps.as_object().unwrap() {
         body[name] = v.clone();
     }
+    // A page that asks for heartbeats is a 0.6.0 page, and every 0.6.0 page
+    // sends a key-agreement key: one without is a page from before 0.6.0 and
+    // is turned away with 4004. The server checks only the key's shape.
+    if body["heartbeat"] == true && body.get("kx_pubkey").is_none() {
+        body["kx_pubkey"] = json!(B64.encode([4u8; 65]));
+        body["kx_sig"] = json!(B64.encode([7u8; 64]));
+    }
     ws.send(json_frame(&k.room, FT_JOIN, body)).await.unwrap();
     let ack = body_json(&next_of(&mut ws, FT_JOIN_ACK).await);
     (ws, ack)
