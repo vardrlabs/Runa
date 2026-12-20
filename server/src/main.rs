@@ -50,6 +50,8 @@ async fn main() -> Result<()> {
         max_peers_per_room = cfg.max_peers_per_room,
         max_connections = cfg.max_connections,
         max_queue_kib_per_conn = cfg.max_queued_bytes_per_conn / 1024,
+        max_http_connections_per_listener = cfg.max_http_connections,
+        max_http_conns_per_client = cfg.max_http_conns_per_ip,
         "resource ceiling: retained ciphertext will not exceed max_total_log_mib \
          across all rooms; set RUNA_MAX_TOTAL_LOG_MB and RUNA_MAX_ROOMS to fit the host"
     );
