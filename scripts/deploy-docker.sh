@@ -22,6 +22,7 @@ SSH_KEY=${RUNA_SSH_KEY:-$HOME/.ssh/id_ed25519}
 
 # Sizing. Container memory and the RUNA_* ceilings must move together:
 #   peak ~= 25 MB + 1.4 x LOG_MB + (CONNECTIONS x QUEUE_KB) + ~32 MB
+#           + 416 KB x RUNA_MAX_HTTP_CONNECTIONS (128 by default) HTTP places
 MEM=${RUNA_MEM:-2g}
 LOG_MB=${RUNA_LOG_MB:-700}
 MAX_ROOMS=${RUNA_ROOMS:-512}

@@ -211,6 +211,11 @@ if [ "$ONION" = "1" ]; then
       echo "HiddenServicePort 80 127.0.0.1:${ONION_PORT}"
       echo "HiddenServiceExportCircuitID haproxy"
       [ "$1" = "pow" ] && echo "HiddenServicePoWDefensesEnabled 1"
+      # At most 64 streams at once on one circuit, and a circuit that asks for
+      # more is torn down. A Tor Browser opens at most six HTTP connections to
+      # one site and a websocket per open room, so a visitor is far below it.
+      echo "HiddenServiceMaxStreams 64"
+      echo "HiddenServiceMaxStreamsCloseCircuit 1"
       true
     } | sudo tee "$CONF" >/dev/null
   }

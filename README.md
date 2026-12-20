@@ -675,6 +675,9 @@ with anything else needs.
 | `RUNA_MAX_CONFIG_BLOB` | `4096` | Bytes of encrypted room config held for the room's life |
 | `RUNA_MAX_CONNECTIONS` | `1024` | Concurrent sockets, process-wide. The per-IP limit bounds one address; this bounds the sum |
 | `RUNA_MAX_CONNS_PER_IP` | `64` | Concurrent sockets one address may hold, at most a quarter of `RUNA_MAX_CONNECTIONS`. Offices and mobile carriers put many people behind one address |
+| `RUNA_MAX_HTTP_CONNECTIONS` | `128` | HTTP connections each listener serves at once (behind a trusted proxy, requests in flight), from accept until the connection closes or becomes a websocket. Sized for about a hundred people downloading the editor bundle at once. When it is full, a newcomer whose client holds at least two fewer than the biggest holder takes that holder's oldest connection; otherwise it is closed, or behind a proxy answered `429`. The onion listener has its own, so a flood on one listener leaves the other serving |
+| `RUNA_MAX_HTTP_CONNS_PER_IP` | `64` | HTTP connections one client may hold on a listener, at most half of `RUNA_MAX_HTTP_CONNECTIONS`. A client is an address, a Tor circuit on the onion listener, or behind a trusted proxy a forwarded address, counted by its requests in flight. Enough for an office or a classroom behind one address opening a room together. This share is per IPv6 /64; on a full listener an IPv6 client's /56 and /48 count as well |
+| `RUNA_HTTP_WRITE_STALL_SECS` | `30` | How long a write to an HTTP connection may wait with nothing going out before the connection is dropped. It counts time without progress, not the length of a download: with the 32 KiB low-water mark RÚNA sets on each socket on Linux, readers of the editor bundle at 10 KB/s and up finish. Between 5 and 600 |
 | `RUNA_SHUTDOWN_GRACE_SECS` | `60` | On SIGTERM, how long every open room is shown a countdown before the process stops. `0` stops at once |
 | `RUNA_RESTART_KEY` | unset | 64 hex characters. Lets open rooms carry over a restart: the stopping process hands each member a ticket signed with it, and the next process, holding the same key, takes the room back from their copies. Unset, a restart ends every room. A secret; both deploy scripts generate it once into a root-only file and never rotate it |
 | `RUNA_MAX_QUEUE_KB` | `4096` | Bytes one connection may have queued but not yet written to its socket. Floored at twice `RUNA_MAX_FRAME`, so raising the frame cap raises this too |
@@ -694,7 +697,8 @@ RUNA_TRUSTED_PROXY=1 RUNA_BIND=127.0.0.1:3000 RUNA_DIST=web/dist \
   ./runa-server
 ```
 
-That works out to roughly `25 + 179 + 512 + 32 ≈ 748 MB` worst case. The
+That works out to roughly `25 + 179 + 512 + 32 + 52 ≈ 800 MB` worst case,
+the last term being 128 HTTP connections on the one listener. The
 queue term dominates once `RUNA_MAX_FRAME` is 1 MiB, because a queue has to
 hold at least two frames — drop `RUNA_MAX_CONNECTIONS` before dropping
 `RUNA_MAX_QUEUE_KB`, since a queue below one frame cannot accept anything.
@@ -706,6 +710,7 @@ peak ≈ 25 MB baseline
      + 1.4 × RUNA_MAX_TOTAL_LOG_MB      (entry overhead and allocator slack)
      + RUNA_MAX_CONNECTIONS × RUNA_MAX_QUEUE_KB
      + ~32 MB rate-limiter tables, fully saturated
+     + 416 KB × RUNA_MAX_HTTP_CONNECTIONS × listeners   (2 with RUNA_ONION_BIND)
 ```
 
 The 1.4 factor is because the budget counts frame bytes; each log entry also
