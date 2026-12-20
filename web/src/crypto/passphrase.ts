@@ -231,6 +231,10 @@ function tokenBits(raw: string[], charBits: number, memo: Map<string, number>): 
   const isLetter = (i: number) => i >= 0 && i < n && /^[a-z]$/.test(lower[i]);
   const best = new Array<number>(n + 1).fill(Infinity);
   best[0] = 0;
+  // runs[4k + c]: the cheapest way to reach character k with a run of c
+  // number words just before it (c = 3 for three or more), from where the
+  // run began at best[] cost. c = 0 is a run starting at k.
+  const runs = new Float64Array(4 * (n + 1)).fill(Infinity);
   const relax = (end: number, cost: number) => {
     if (cost < best[end]) best[end] = cost;
   };
@@ -264,32 +268,26 @@ function tokenBits(raw: string[], charBits: number, memo: Map<string, number>): 
     // already cheap one at a time, so a run only changes the price of the
     // three that are on it ("twelve", "sixteen", "nineteen"), and two of
     // those side by side, as Generate can draw them, keep their 11 bits each.
+    // The cheapest run of number words that ends at each place, carried
+    // forward a word at a time with the word's own capitals and l33t
+    // characters, by how many words it holds (1, 2, then 3 or more), so the
+    // search is linear in the token. It used to walk every run again for
+    // each of its ends, which a crafted 4 KB input made the slowest path
+    // (estimator review round 4, E3).
+    if (here < Infinity) runs[4 * i] = Math.min(runs[4 * i], here);
     if (/^[a-z]$/.test(folded[i])) {
-      const words = new Map<number, number>([[i, 0]]);
-      let reach = i;
-      for (let p = i; p <= reach && p < n; p++) {
-        const count = words.get(p);
-        if (count === undefined) continue;
-        for (let q = p + 3; q <= Math.min(n, p + NUMBER_MAX); q++) {
-          if (!NUMBER_KEYS.has(folded.slice(p, q).join(""))) continue;
-          if (count + 1 < (words.get(q) ?? Infinity)) words.set(q, count + 1);
-          reach = Math.max(reach, q);
-        }
-      }
-      for (const [end, count] of words) {
-        if (count < 3) continue;
-        let caps = 0;
+      for (let q = i + 3; q <= Math.min(n, i + NUMBER_MAX); q++) {
+        if (!NUMBER_KEYS.has(folded.slice(i, q).join(""))) continue;
         let subs = 0;
-        for (let k = i; k < end; k++) if (!/^[a-z]$/.test(lower[k])) subs += 1;
-        // Each word's capitals on their own, as camel case writes them.
-        let from = i;
-        for (let k = i + 1; k <= end; k++) {
-          if (k === end || (chars[k] !== lower[k] && k > from)) {
-            caps += caseBits(chars.slice(from, k));
-            from = k;
-          }
+        for (let k = i; k < q; k++) if (!/^[a-z]$/.test(lower[k])) subs += 1;
+        const word = NUMBER_BITS + caseBits(chars.slice(i, q)) + subs;
+        for (let c = 0; c < 4; c++) {
+          const from = runs[4 * i + c];
+          if (from === Infinity) continue;
+          const to = 4 * q + Math.min(c + 1, 3);
+          if (from + word < runs[to]) runs[to] = from + word;
         }
-        relax(end, here + count * NUMBER_BITS + caps + subs);
+        relax(q, runs[4 * q + 3]);
       }
     }
     // A run up or down the alphabet or the digits: abc, cba, 123, 987.

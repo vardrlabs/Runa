@@ -693,6 +693,16 @@ What it still cannot see:
   characters, and so are letters from another script that only look like
   Latin ones (a Cyrillic a in Pаssw0rd), which NFKC does not fold.
 - Digits that are well known (3141592653) are scored as random digits.
+- A word on the Generate list is worth 11 bits wherever it stands, so that
+  Generate's own phrases pass however they are joined. Eleven of its words
+  are also common password words (password, google, winter, family and
+  others), and a phrase of five of them, spaced or joined
+  (PasswordGoogleWinterFamilyFriday), passes, though it is far easier to
+  guess than its score says.
+- Number words count as a cheap run only when three or more touch, so
+  twelve, sixteen and nineteen, which are on the Generate list, keep 11 bits
+  each when a single character or digit separates them
+  (Twelve1Sixteen2Nineteen3 passes).
 
 In the other direction, a random string of letters in one case needs at least
 34 letters to pass, because up to twelve it is taken for one word and beyond

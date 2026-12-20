@@ -303,6 +303,31 @@ describe("review of the rewritten check", () => {
     for (const p of ["q1w2e3r4t5", "q1w2e3r4t5y6", "a1b2c3d4e5f6", "1a2b3c4d5e"]) expect(estimatePassphrase(p).ok, p).toBe(false);
   });
 
+  it("answers in bounded time for long runs of number words", () => {
+    // Estimator review round 4, E3: the number-run search re-walked every
+    // run for each of its ends to price its capitals, so 16 distinct
+    // 255-character tokens of camel-case number words took about 230 ms.
+    const words = ["One", "Two", "Six", "Ten"];
+    const token = (seed: number) => {
+      let x = "";
+      let r = (seed * 2654435761) >>> 0;
+      while (x.length < 255) {
+        r = (Math.imul(r, 1103515245) + 12345) >>> 0;
+        x += words[r % 4];
+      }
+      return x.slice(0, 255);
+    };
+    const input = Array.from({ length: 16 }, (_, i) => token(i + 1)).join(" ");
+    estimatePassphrase(input + " x"); // warm up on a twin
+    let fastest = Infinity;
+    for (let run = 0; run < 5; run++) {
+      const t0 = performance.now();
+      expect(estimatePassphrase(input).ok).toBe(false);
+      fastest = Math.min(fastest, performance.now() - t0);
+    }
+    expect(fastest).toBeLessThan(100);
+  });
+
   it("answers in bounded time for crafted long input", () => {
     // Many short words that are starts of many long ones made every long word
     // be described again for each: about a second per call.
