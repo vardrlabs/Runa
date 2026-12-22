@@ -561,6 +561,42 @@ describe("an idle room's clock (audit A3)", () => {
   });
 });
 
+describe("a removal or link change in the first minute after a restart (audit A5)", () => {
+  const waits = (secs: unknown) => ({ removal_wait_secs: secs });
+
+  it("is refused here, before anyone is asked", async () => {
+    const { session } = await open();
+    const ws = await join(session, [], waits(42));
+    expect(await session.proposeEviction(null)).toBe("just-restarted");
+    expect(types(ws)).not.toContain(FT.EVICT_REQUEST);
+  });
+
+  it("goes ahead after the wait, and when the server names none or something that is not a wait", async () => {
+    for (const secs of [undefined, 0, -5, "60", null, {}]) {
+      const { session } = await open();
+      await join(session, [], waits(secs));
+      expect(await session.proposeEviction(null), String(secs)).not.toBe("just-restarted");
+    }
+    const { session } = await open();
+    await join(session, [], waits(0.3));
+    expect(await session.proposeEviction(null)).toBe("just-restarted");
+    await sleep(320);
+    expect(await session.proposeEviction(null)).not.toBe("just-restarted");
+  });
+
+  it("does not believe a server that says more than a minute", async () => {
+    const { session } = await open();
+    await join(session, [], waits(1e12));
+    const now = performance.now();
+    const clock = vi.spyOn(performance, "now").mockReturnValue(now + 60_001);
+    try {
+      expect(await session.proposeEviction(null)).not.toBe("just-restarted");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+});
+
 describe("two joins close together", () => {
   it("the later JOIN_ACK counts, however long the earlier one takes", async () => {
     const { session, seen } = await open();

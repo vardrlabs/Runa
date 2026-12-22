@@ -68,6 +68,10 @@ export interface JoinAck {
   indexed?: boolean;
   /// PING is answered with PONG (amendment G).
   heartbeat?: boolean;
+  /// Seconds left in which the room takes no removal and no link change,
+  /// after a restart ticket brought it back (amendment I). Left out when it
+  /// takes them, and by a server that predates the field.
+  removal_wait_secs?: number;
   /// Which log the room has. It changes only when the room was brought back
   /// after a restart with a new, empty one (amendment I).
   log_id?: string;

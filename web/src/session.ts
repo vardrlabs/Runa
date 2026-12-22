@@ -493,6 +493,11 @@ const ROOM_RETRY_MS = 15_000;
 /// that arrived ahead of that answer to be decrypted.
 const IDLE_OPENING_MS = 500;
 
+/// The longest a server's word keeps this tab from asking for a removal or a
+/// link change after a restart. That wait is a minute, so a server that says
+/// more is not believed past it.
+const REMOVAL_WAIT_MAX_SECS = 60;
+
 /// How long a departed peer is still shown as "away" rather than gone. A
 /// phone that locks its screen drops the websocket within seconds, so without
 /// this the person simply vanishes and the rest of the room can reach quorum
@@ -999,6 +1004,11 @@ export class Session {
     return true;
   }
 
+  /// Until when, on performance.now(), the room takes no removal and no link
+  /// change: the first minute after a restart ticket brought it back. The
+  /// server drops a request made then without a word, so this tab does not
+  /// make one.
+  private removalsFrom = 0;
   /// Which JOIN_ACK is the latest. An earlier one still being worked through
   /// when it came is dropped, or it would put back what that connection knew.
   private joinSeq = 0;
@@ -1007,6 +1017,9 @@ export class Session {
 
   private async handleJoinAck(ack: JoinAck): Promise<void> {
     const seq = ++this.joinSeq;
+    this.removalsFrom = validSecs(ack.removal_wait_secs)
+      ? performance.now() + Math.min(ack.removal_wait_secs, REMOVAL_WAIT_MAX_SECS) * 1000
+      : 0;
     this.events.onConnectionRefused(null);
     this.ackSent = false;
     if (this.missingSince !== null) {
@@ -1295,6 +1308,10 @@ export class Session {
   async proposeEviction(targetKey: Uint8Array | null, passphrase?: string): Promise<string | null> {
     // A removed or left-out tab holds no way in the room still opens.
     if (this.destroyed || this.removedSaid || this.leftOutSaid) return "failed";
+    // Said before the new keys are made, which takes seconds, and before
+    // anyone is asked. The server would drop the request, and a minute later
+    // the vote would end blaming people who never saw it.
+    if (performance.now() < this.removalsFrom) return "just-restarted";
     // Any connection listed under the key: the one the dialog showed may
     // have gone while another of theirs is here.
     const victim = targetKey
@@ -1319,6 +1336,11 @@ export class Session {
     if (this.destroyed || this.removedSaid || this.leftOutSaid) {
       wipeWayIn(way);
       return "failed";
+    }
+    // Nor may the server have restarted since.
+    if (performance.now() < this.removalsFrom) {
+      wipeWayIn(way);
+      return "just-restarted";
     }
     // The coordinator looks the key up in the roster again, on its queue,
     // so a person with no connection left after Argon2id is refused there.

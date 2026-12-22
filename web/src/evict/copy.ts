@@ -175,6 +175,8 @@ export function proposeErrorText(code: string, way?: WayKind): string {
       return `That person has already left. Change the ${way === "pass" ? "passphrase" : "link"} to keep them out.`;
     case "roster-changed":
       return "Someone joined or left while the request was being made. Try again.";
+    case "just-restarted":
+      return `This room has only just come back after a restart. For its first minute nobody can be removed and the ${way === "pass" ? "passphrase" : "link"} can't change, so that people who are still reconnecting have a say. Try again in a minute.`;
     case "busy":
       return "You already have a request open, maybe in another tab, or eight requests are open in this room. Try again once one has finished.";
     case "not-joined":

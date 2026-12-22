@@ -46,7 +46,7 @@ Encrypted body = `counter` (8 B BE) `||` AES-256-GCM output `||` tag (16 B).
 | Value | Name | Dir | Body |
 |---|---|---|---|
 | 0x01 | JOIN | C→S | JSON `{auth_key_b64? (32 B), session_pubkey_b64 (32 B), client_version, acks?, indexed?, heartbeat?, kx_pubkey?, kx_sig?, reload_notice?}`; amendments E, G, H, J; `reload_notice` (from 0.5.6) says the page understands 4016 |
-| 0x02 | JOIN_ACK | S→C | JSON `{peer_id, epoch, log_len, base_index, has_snapshot, older_root, ttl, elapsed_secs, ceiling_optout, kdf:{alg,m,t,p,salt_b64}, config_blob?, roster:[{peer_id,pubkey_b64,joined_at_seq,kx_pubkey?,kx_sig?}], acks?, limits?:{max_frame_bytes,frames_per_sec,bytes_per_sec}, indexed?, heartbeat?, log_id, root_epoch}`; amendments E, G, H, I, J; `older_root`, amendment K |
+| 0x02 | JOIN_ACK | S→C | JSON `{peer_id, epoch, log_len, base_index, has_snapshot, older_root, ttl, elapsed_secs, removal_wait_secs?, ceiling_optout, kdf:{alg,m,t,p,salt_b64}, config_blob?, roster:[{peer_id,pubkey_b64,joined_at_seq,kx_pubkey?,kx_sig?}], acks?, limits?:{max_frame_bytes,frames_per_sec,bytes_per_sec}, indexed?, heartbeat?, log_id, root_epoch}`; amendments E, G, H, I, J; `older_root`, amendment K |
 | 0x03 | DOC_UPDATE | both | encrypted Yjs update, or one part of a split one; amendment E |
 | 0x04 | DOC_SYNC_REQ | C→S | JSON `{from_index}` (index form; state vectors leak clocks and are not used) |
 | 0x05 | DOC_SYNC_RESP | S→C | one or more encrypted entries: snapshot blob then tail |
@@ -1146,7 +1146,11 @@ its sender, the time and the join sequence number the next peer would get. It
 cannot read the request, so the record is that sender's most recent request;
 one sender's request never replaces another's. In the first 60 seconds after a
 restart ticket brings a room back it records and relays no request (amendment
-I). The proposer's page is not told: its vote runs out as unanswered, or, when
+I). JOIN_ACK says how much of that is left in `removal_wait_secs`, whole seconds
+rounded up, and leaves the field out when the room takes requests. A page that
+got one does not ask until it has passed, and says why; it believes at most 60
+seconds, and nothing that is not a positive number. A page that does not know
+the field asks and is not told: its vote runs out as unanswered, or, when
 nobody else had to approve, its commit is not echoed. A record counts for 150
 seconds. A step leaves these records as they are, and a re-root clears them
 all. For each connected member the server also notes when its latest
