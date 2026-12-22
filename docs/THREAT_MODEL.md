@@ -811,6 +811,8 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   or passphrase. Nothing that was written comes back, since the server never
   held anything it could read, but the old link opens a room again. Closing
   this would take writing tombstones to disk, and the server writes nothing.
+  If the shared name had been used for a new room by then, the new room still
+  comes back under it: its ticket is the later one, and ends the old room.
   A room brought back from a ticket that removes someone or changes its link
   within ten minutes also hands its members a ticket at that moment (next
   point), and that ticket can bring the room back the same way if the process

@@ -808,7 +808,13 @@ members had shredded.
   stops within ten minutes of the stop before it, the next process accepts
   the earlier stop's tickets for a room that was shredded in between, and the
   room comes back empty under its old way in. That cannot be refused without
-  writing to disk.
+  writing to disk. If the room's shared name was used for a new room in
+  between, both rooms' tickets name it, and the newer ticket has it. A restore
+  that finds its name held by a room brought back from an older ticket ends
+  that room, whose connections are closed with 1012 and whose tickets get 410
+  from then on, and takes the name. Before the audit of December 2026 (MR-4)
+  whichever ticket came first kept the name, and the other room's members got
+  409. A room created in this process keeps its name against any ticket.
 
 **J · Epochs, EPOCH_KEY (0x20) and key agreement.** The epoch field and the
 EPOCH_KEY frame type were in the first version of this protocol with nothing

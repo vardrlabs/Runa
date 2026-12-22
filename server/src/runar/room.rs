@@ -794,8 +794,9 @@ pub struct Room {
     /// nor brings it back once it has ended here. Moved only under `epochs`,
     /// so tickets issued for one room are strictly ordered.
     newest_ticket: AtomicU64,
-    /// Set once a newer ticket has replaced this room in the registry. Its
-    /// connections are closed as a restart, and nobody can join it again.
+    /// Set once a newer ticket has replaced this room in the registry, or
+    /// taken its name for another room. Its connections are closed as a
+    /// restart, and nobody can join it again.
     replaced: std::sync::atomic::AtomicBool,
     /// What all of the room's connections may send between them (see
     /// `heimdall::roombudget`). Made by the first connection, from the
@@ -2380,7 +2381,8 @@ pub enum RestoreError {
     /// Shredded or expired in this process.
     Retired,
     /// Somebody else created a room by this name in the seconds between the
-    /// old process stopping and the ticket arriving.
+    /// old process stopping and the ticket arriving, or a ticket at least as
+    /// new brought back another room under it.
     NameTaken,
     NameInvalid,
     AtCapacity,
@@ -2663,6 +2665,8 @@ impl RoomRegistry {
     /// the room for everyone by restoring it from an older ticket first and
     /// shredding it alone. What no process can refuse without disk is a
     /// ticket for a room ended in a process that has itself stopped since.
+    /// It no longer costs anyone else their room, though: of two tickets for
+    /// different rooms under one name, the newer has it (`yield_name`).
     #[allow(clippy::too_many_arguments)]
     pub fn restore(
         &self,
@@ -2757,50 +2761,97 @@ impl RoomRegistry {
         let back_at = clock();
         *room.shred.lock().unwrap() = Shred::carried_over(back_at);
         room.epochs.lock().unwrap().carried_over_until = Some(back_at + CARRY_OVER_WINDOW);
-        match self.rooms.entry(id) {
-            dashmap::mapref::entry::Entry::Vacant(slot) => {
-                // Checked again under the entry. The check above ran with no
-                // guard held, and since then another member's ticket may have
-                // brought the room back and it may have been purged:
-                // `remove_exact` writes the tombstone under this same entry,
-                // so it is either here now or the room is still live. Lock
-                // order: `rooms`, then `retired`, as in `remove_exact`.
-                if self.retired.get(&id).is_some_and(|t| t.newest == 0 || rank <= t.newest) {
-                    return Err(RestoreError::Retired);
-                }
-                if let Some(n) = name {
-                    match self.names.entry(n.to_string()) {
-                        // Still leading to this id, with no room under it:
-                        // the name is this room's own, not taken. A removal
-                        // frees the name before the room leaves, so this is
-                        // a backstop rather than a path taken today.
-                        dashmap::mapref::entry::Entry::Occupied(o) if *o.get() == id => {}
-                        dashmap::mapref::entry::Entry::Occupied(_) => return Err(RestoreError::NameTaken),
-                        dashmap::mapref::entry::Entry::Vacant(v) => {
-                            v.insert(id);
+        loop {
+            match self.rooms.entry(id) {
+                dashmap::mapref::entry::Entry::Vacant(slot) => {
+                    // Checked again under the entry. The check above ran with no
+                    // guard held, and since then another member's ticket may have
+                    // brought the room back and it may have been purged:
+                    // `remove_exact` writes the tombstone under this same entry,
+                    // so it is either here now or the room is still live. Lock
+                    // order: `rooms`, then `retired`, as in `remove_exact`.
+                    if self.retired.get(&id).is_some_and(|t| t.newest == 0 || rank <= t.newest) {
+                        return Err(RestoreError::Retired);
+                    }
+                    if let Some(n) = name {
+                        match self.names.entry(n.to_string()) {
+                            // Still leading to this id, with no room under it:
+                            // the name is this room's own, not taken. A removal
+                            // frees the name before the room leaves, so this is
+                            // a backstop rather than a path taken today.
+                            dashmap::mapref::entry::Entry::Occupied(o) if *o.get() == id => {}
+                            // Another room's. If that room came back from an
+                            // older ticket than this one, the name is this
+                            // room's by now (`yield_name`), and the whole
+                            // decision is made again once it is free. Neither
+                            // entry may be held meanwhile: ending a room takes
+                            // `rooms` and then `names`.
+                            dashmap::mapref::entry::Entry::Occupied(taken) => {
+                                drop(taken);
+                                drop(slot);
+                                if self.yield_name(n, rank) {
+                                    continue;
+                                }
+                                return Err(RestoreError::NameTaken);
+                            }
+                            dashmap::mapref::entry::Entry::Vacant(v) => {
+                                v.insert(id);
+                            }
                         }
                     }
+                    slot.insert(room.clone());
+                    break;
                 }
-                slot.insert(room.clone());
-            }
-            dashmap::mapref::entry::Entry::Occupied(mut slot) => {
-                // Checked again under the entry: another member's ticket may
-                // have got here first, with the same `issued` or a later one.
-                if !supersedes(slot.get()) {
-                    return Ok(RestoreOutcome::AlreadyLive);
+                dashmap::mapref::entry::Entry::Occupied(mut slot) => {
+                    // Checked again under the entry: another member's ticket may
+                    // have got here first, with the same `issued` or a later one.
+                    if !supersedes(slot.get()) {
+                        return Ok(RestoreOutcome::AlreadyLive);
+                    }
+                    // A named room's name already leads to this id, and the
+                    // class matched, so the name map is left as it is.
+                    let old = slot.insert(room.clone());
+                    drop(slot);
+                    old.retire_replaced();
+                    return Ok(RestoreOutcome::Replaced(room));
                 }
-                // A named room's name already leads to this id, and the
-                // class matched, so the name map is left as it is.
-                let old = slot.insert(room.clone());
-                drop(slot);
-                old.retire_replaced();
-                return Ok(RestoreOutcome::Replaced(room));
             }
         }
         // Restored over a tombstone from an older state: the tombstone no
         // longer describes anything.
         self.retired.remove_if(&id, |_, t| t.newest < rank);
         Ok(RestoreOutcome::Restored(room))
+    }
+
+    /// Free `name` for a room whose ticket ranks `rank`, by ending the room
+    /// that holds it if that one was brought back from an older ticket. False
+    /// if the name stays where it is: its room was made in this process, or
+    /// came from a ticket as new.
+    ///
+    /// Tickets for two different rooms name the same name only if the first
+    /// room ended and the name was used again, so the later ticket says whose
+    /// it is now. The older one is left over from before that, and was
+    /// accepted only because the process that ended its room, and kept its
+    /// tombstone, has itself stopped (Mythos audit, MR-4). Its members are closed as a
+    /// restart, and its tombstone refuses the ticket from here on. Call with
+    /// no entry of any map held.
+    fn yield_name(&self, name: &str, rank: u64) -> bool {
+        let Some(id) = self.names.get(name).map(|id| *id) else {
+            return true;
+        };
+        let Some(holder) = self.get(&id) else {
+            // Its room ended just now and freed the name, or a create has
+            // claimed the name and is about to put its room there.
+            return self.names.get(name).map(|now| *now) != Some(id);
+        };
+        if holder.restored_from() == 0 || rank <= holder.newest_ticket() {
+            return false;
+        }
+        // If the holder has been replaced or has ended since, look again.
+        if self.remove_exact(&holder).is_some() {
+            holder.retire_replaced();
+        }
+        true
     }
 
     pub fn resolve_name(&self, name: &str) -> Option<(String, std::sync::Arc<Room>)> {
@@ -5752,5 +5803,80 @@ mod carry_over_tests {
         assert_eq!(types(&mut rx_a), [FT_EVICT_COMMIT, FT_RESTART_TICKET]);
         assert_eq!(types(&mut rx_b), [FT_EVICT_COMMIT, FT_RESTART_TICKET]);
         assert_eq!(types(&mut rx_late), [FT_EVICT_COMMIT], "someone who was not asked was handed the ticket");
+    }
+
+    /// Mythos audit MR-4. A shared room is shredded and its name used again
+    /// for a new room, and the server stops twice inside ten minutes. The old
+    /// room's ticket brought it back first and held the name, and everyone
+    /// from the new room was told the name was taken and their room was gone.
+    /// The later ticket now has the name, and the room it takes it from ends.
+    #[test]
+    fn a_newer_ticket_takes_a_shared_name_from_a_stale_room() {
+        let reg = RoomRegistry::new();
+        let (stale_id, id) = ([0x72; 16], [0x73; 16]);
+        let Ok(RestoreOutcome::Restored(stale)) = restore_as(&reg, stale_id, Some("team-notes"), 1_000) else {
+            panic!("restored")
+        };
+        let (_, dropped, _rx) = connect_with(&stale, 1 << 20);
+        let Ok(RestoreOutcome::Restored(room)) = restore_as(&reg, id, Some("team-notes"), 2_000) else {
+            panic!("the room that held the name at the last stop was refused it")
+        };
+        assert!(std::sync::Arc::ptr_eq(&reg.resolve_name("team-notes").unwrap().1, &room));
+        // The stale room is over: out of the registry, its connection closed
+        // as a restart, and its ticket refused from here on.
+        assert!(reg.get(&stale_id).is_none());
+        assert!(stale.is_replaced() && dropped.is_set());
+        assert_eq!(reg.room_count(), 1);
+        assert_eq!(restore_as(&reg, stale_id, Some("team-notes"), 1_000).err(), Some(RestoreError::Retired));
+        // The other way round the older ticket is the one refused, and what
+        // it finds is left alone.
+        assert_eq!(restore_as(&reg, [0x74; 16], Some("team-notes"), 1_500).err(), Some(RestoreError::NameTaken));
+        assert_eq!(restore_as(&reg, [0x74; 16], Some("team-notes"), 2_000).err(), Some(RestoreError::NameTaken));
+        assert!(std::sync::Arc::ptr_eq(&reg.get(&id).unwrap(), &room) && !room.is_replaced());
+    }
+
+    /// A room made in this process keeps its name against any ticket, and a
+    /// ticket that will not be honoured anyway takes nobody's name.
+    #[test]
+    fn a_ticket_takes_no_name_from_a_room_made_here_or_for_a_room_that_ended_here() {
+        let reg = RoomRegistry::new();
+        let (made_here, _) = reg
+            .create_named("our-plan", false, Ttl::default(), false, [1u8; 32], 65536, 3, 1, test_salt(), None, 1 << 20, 5, 32)
+            .unwrap();
+        assert_eq!(restore_as(&reg, ID, Some("our-plan"), 5_000).err(), Some(RestoreError::NameTaken));
+        assert!(!made_here.is_replaced());
+        assert!(reg.resolve_name("our-plan").is_some());
+
+        assert!(restore_as(&reg, ID, Some("team-notes"), 3_000).is_ok());
+        reg.remove_room(&ID).unwrap();
+        let Ok(RestoreOutcome::Restored(holder)) = restore_as(&reg, [0x75; 16], Some("team-notes"), 1_000) else {
+            panic!("restored")
+        };
+        assert_eq!(restore_as(&reg, ID, Some("team-notes"), 3_000).err(), Some(RestoreError::Retired));
+        assert!(!holder.is_replaced(), "a refused ticket ended the room that holds its name");
+    }
+
+    /// Several tickets for one name at once, each for a room of its own: the
+    /// newest has the name when they are done, and no other room is left.
+    #[test]
+    fn tickets_racing_for_one_name_leave_the_newest_with_it() {
+        for _ in 0..200 {
+            let reg = std::sync::Arc::new(RoomRegistry::with_capacity(64));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let racers: Vec<_> = (1..=4u8)
+                .map(|n| {
+                    let (reg, barrier) = (reg.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let _ = restore_as(&reg, [n; 16], Some("team-notes"), 1_000 * u64::from(n));
+                    })
+                })
+                .collect();
+            for r in racers {
+                r.join().unwrap();
+            }
+            assert_eq!(reg.resolve_name("team-notes").map(|(_, r)| r.id), Some([4; 16]));
+            assert_eq!(reg.room_count(), 1);
+        }
     }
 }
