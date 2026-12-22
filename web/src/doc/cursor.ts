@@ -32,6 +32,11 @@ export class LogCursor {
     return this.above.size > 0;
   }
 
+  /// Whether the entry at `index` has been taken in.
+  has(index: number): boolean {
+    return index < this.through || this.above.has(index);
+  }
+
   note(index: number): void {
     if (!Number.isSafeInteger(index) || index < this.through) return;
     this.above.add(index);

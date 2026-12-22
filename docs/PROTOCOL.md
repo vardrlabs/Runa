@@ -808,7 +808,8 @@ members had shredded.
   refusal, then takes the room as gone. That is at most five JOINs a minute,
   the room's own limit. Through 0.5.6 it took the first refusal as final and
   dropped the text seconds before the room was back. A first JOIN refused with
-  4001 is final as before.
+  4001 is final as before. A client that lost its connection during a vote to
+  remove someone or change the link keeps its text even then (amendment K).
 - A restored room's idle clocks start at the restore: its last edit and the
   moment its last member left count from then. (Who a shred waits for after a
   restore is in amendment A.) So a room that ends after a stretch with no
@@ -1490,7 +1491,19 @@ already applied. A device that cannot run Argon2id, a phone short of memory
 say, cannot check a new passphrase and stops the same way, and is told that it
 was left out, not that a check failed. A member left without a wrap cannot
 follow and stops, as described below; one offline at the commit finds its next JOIN refused with
-4001, and either needs the new link or passphrase from someone who was there. A
+4001, and either needs the new link or passphrase from someone who was there. If
+its connection went while a vote it had approved, or asked for, was open, the
+4001 may mean that the vote passed, and the same code answers a room that is
+gone. The same is so of a vote that ended there without a commit at most 30
+seconds before it last heard from the server, unless it ended in a refusal, a
+withdrawal, someone leaving, or an approval that was never sent. Such a member
+asks again for a minute like any other (amendment I), then stops as one that
+was left out does, keeps the document on screen read-only, and says that either
+the way in has changed or the room is gone and that it can't tell which. A
+fixed deadline still ends its copy. It lets the text go after the minute, as
+others do, if it had approved or asked for a shred in that room at any time.
+Joining again settles the matter: the old way in still opens the room, and the
+vote cannot pass without the connection that has gone. A
 member that joined during the vote is told by 4017, without the commit. A
 commit signed by a voter for an epoch above the one this member holds means the
 room moved where it cannot follow: it says it was left out. The server cannot
@@ -1543,12 +1556,34 @@ nobody can give it to them (audit SC-1, December 2026).
   sealed below the root, or an ack for one of its own. The first member in join
   order offers one as soon as it has applied the commit, whether or not
   anything is new since the last snapshot and however recently it joined, then
-  sends a PING and reads the answer. If older entries are left it offers
-  another as soon as its watermark has moved, looking every second, and
-  otherwise after 1, 2, 4, 8 and then every 15 seconds. Each later member in
-  the order waits 3 seconds more than the one before it, up to 15, and asks
-  with a PING before it offers. So another member takes over when the first
-  has left, is slow, or joined with the new link and has none of the text.
+  sends a PING and reads the answer. It looks every second, and offers another
+  when that covers more of what was sealed before the root than the last one
+  did. One the server refused goes out again after 1, 2, 4 seconds and so on
+  up to 5 minutes; one it took that was not enough goes out again after 5
+  minutes. A member's offers together stay under 128 KiB a second on average.
+- Every other member offers one only once its own copy covers every entry it
+  knows was sealed before the root, and only once its turn has come. The turns
+  count from when that was last so. Each of the first five places after the
+  first waits 3 seconds, and the time the document takes at 128 KiB a second,
+  longer than the one before it. Each later place waits 1 second, and the time
+  it takes at 1 MiB a second. Before it offers, the member asks with a PING
+  whether one is still needed. So one member sends at a time where that is
+  possible, and another takes over when the first has left, is slow, or joined
+  with the new link and has none of the text.
+- A split update that never completes holds the watermark at its first part,
+  and so this snapshot with it. From 62 seconds after a member applied the
+  re-root (the overlap, and the time a room at its full rate takes to pass on
+  the largest log), it counts the entries of incomplete messages that lie
+  below the end of what was sealed before the root, whoever goes on sending
+  parts of them. It does so only once it has read every entry up to that point
+  and holds the part each of those carried, so it never counts a message that
+  is whole in the log; for an entry it lacks it asks the log again, within
+  the limits on asking. It keeps the parts. If the rest comes later the message
+  is applied as usual, and the elected member then sends a snapshot, since the
+  last one covered those entries without their text. A sender that is relayed
+  a snapshot covering parts of a message it is still sending sends that
+  message again from its first part, so that someone who has only the new link
+  gets all of it.
 - While it owes one, a member shows a line that asks the person to keep the
   tab open, and the page asks before it closes. A document that no longer fits
   in one frame cannot be saved this way, and the line then says that people
@@ -1557,7 +1592,11 @@ nobody can give it to them (audit SC-1, December 2026).
   opened the room with holds no key for it and never will. It does not count
   the entry as taken in, so it never sends a snapshot that covers it, and it
   says that earlier text is missing until a snapshot under its root has covered
-  the entry.
+  the entry. If a restart brings the room back first (amendment I), the new log
+  has none of that text and no such entry either. The client then goes on
+  saying so until the first update or snapshot from another client arrives,
+  since each one sends its whole document as it comes back. That client can be
+  a newcomer missing the same text, and then the line goes too soon.
 
 *The removed member.* Its client stops reconnecting on 4014 and says it was
 removed. Every connection still open under its signing key gets 4014, the

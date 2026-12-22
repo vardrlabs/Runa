@@ -23,7 +23,7 @@ import { parseSecurityLevel, securityLevelOf, type SecurityLevel } from "./secur
 import { KdfUnavailableError } from "./crypto/kdf";
 import { fingerprintWords } from "./crypto/fingerprint";
 import { estimatePassphrase, phraseEnterable } from "./crypto/passphrase";
-import { EPOCH_OVERLAP_MS, rankOf, turnHasCome } from "./epoch/rotation";
+import { EPOCH_OVERLAP_MS, rankOf } from "./epoch/rotation";
 import { EvictCoordinator, type EvictPrompt, type ReRooted, type SealedConfig } from "./evict/coordinator";
 import { newLinkWayIn, newPassWayIn, wayFragment, wipeWayIn, type WayIn, type WayKind } from "./evict/reroot";
 import { bytesEqual } from "./evict/statement";
@@ -326,23 +326,46 @@ export function rosterChanges(
   };
 }
 
-/// After a re-root, how long each member waits for the ones ahead of it in the
-/// join order before it offers the room the snapshot the new link needs, and
-/// how many places in that order it waits for at most. The first tries at once.
+/// After a re-root, how long each member waits for the one ahead of it in the
+/// join order before it offers the room the snapshot the new link needs, on
+/// top of the time that one has for sending the document (`rootTurnMs`). The
+/// first tries at once.
 export const ROOT_TURN_MS = 3_000;
-const ROOT_TURNS_MAX = 5;
-/// An offer that changed nothing is made again after a second, then two, and
-/// so on up to this. It carries the whole document each time.
-const ROOT_RETRY_MAX_MS = 15_000;
+/// Past this many places the turns come closer together, so a full room with
+/// many newcomers ahead does not wait long for someone who has the text.
+const ROOT_TURNS_FULL = 5;
+/// A refused offer is made again after a second, then two, and so on up to
+/// this, and so is one the server took that turned out not to be enough. It
+/// carries the whole document each time. All 32 members of a full room doing
+/// so with a 1 MiB document use a tenth of what the room may send.
+const ROOT_RETRY_MAX_MS = 300_000;
+const ROOT_TOO_LARGE_RETRY_MS = 15_000;
+/// Whatever makes the next one due, a tab sends no more than this many bytes a
+/// second of them on average: an eighth of what the room may send (1 MiB a
+/// second), so old edits landing one after another leave room for everyone's
+/// writing.
+const ROOT_BYTES_PER_SEC = 128 * 1024;
+const ROOM_BYTES_PER_SEC = 1024 * 1024;
+
+/// How long the member in place `rank` waits before it offers a snapshot of
+/// about `bytes`, so that the ones ahead have had time to send theirs.
+export function rootTurnMs(rank: number, bytes: number): number {
+  const full = ROOT_TURN_MS + (bytes / ROOT_BYTES_PER_SEC) * 1_000;
+  const close = ROOT_TURN_MS / 3 + (bytes / ROOM_BYTES_PER_SEC) * 1_000;
+  return Math.min(rank, ROOT_TURNS_FULL) * full + Math.max(0, rank - ROOT_TURNS_FULL) * close;
+}
 
 /// What the room still needs after a re-root this tab applied: until a
 /// snapshot under the new root covers everything sealed before it, whoever
 /// holds only the new link is missing text (amendment K).
 interface RootDebt {
-  /// When it was last incurred, on performance.now().
-  since: number;
-  /// What the last offer covered, and when to make one that covers no more.
-  offered: number | null;
+  /// Since when this tab's copy covers everything it knows was sealed before
+  /// the root (up to `end`), on performance.now(). Null while it does not.
+  since: number | null;
+  end: number;
+  /// What the last offer covered, whether that was everything up to `end`,
+  /// and when to make one that adds nothing to it.
+  offered: { covers: number; end: number; whole: boolean } | null;
   tries: number;
   next: number;
   busy: boolean;
@@ -391,7 +414,9 @@ export interface SessionEvents {
   /// The server does not know this room any more, though this tab was in it a
   /// moment ago (true): the tab keeps its text and tries again for about a
   /// minute, then says `onRoomUnavailable`. False once it is back in.
-  onRoomAwaited?(waiting: boolean): void;
+  /// `keeps`: if it is not let back in it keeps the text all the same, as
+  /// `onLeftOut(false)` says then.
+  onRoomAwaited?(waiting: boolean, keeps?: boolean): void;
   /// The server stops in this many seconds. With `handover`, the room comes
   /// back on the new process for anyone who keeps it open; without, it ends.
   onServerRestart(inSecs: number, handover: boolean): void;
@@ -445,7 +470,11 @@ export interface SessionEvents {
   /// (raised after `onEvictState("FAILED", "left-out")`), or a member's
   /// commit for an epoch this tab has not reached (with that state only if a
   /// vote was open here).
-  onLeftOut?(): void;
+  ///
+  /// `certain` is false when the connection went while a vote this tab had
+  /// agreed to could still pass, and the server then knew no such room: either
+  /// the way in changed, or the room is gone, and the tab cannot tell which.
+  onLeftOut?(certain: boolean): void;
   /// The room's way in changed and the document is not saved under the new
   /// one yet, so whoever opens the new link is missing text, and closing this
   /// tab may lose it for them ("owed"); or it cannot be, because it no longer
@@ -496,6 +525,10 @@ const ROOM_GRACE_MS = 60_000;
 /// How often it asks meanwhile. The server takes five tries a minute at one
 /// room and thirty from one address, and a try that finds no room counts.
 const ROOM_RETRY_MS = 15_000;
+/// A vote that ended here this long or less before the server was last heard
+/// from may still have passed: a member stops waiting for the change before
+/// the server stops taking it.
+const VOTE_JUST_ENDED_MS = 30_000;
 
 /// How long an idle room's end waits, after the server's answer, for edits
 /// that arrived ahead of that answer to be decrypted.
@@ -547,10 +580,17 @@ export class Session {
   /// What the room still needs since then, or null once the server's log
   /// holds nothing from before it.
   private rootDebt: RootDebt | null = null;
+  /// When the next offer may go out, on performance.now() (ROOT_BYTES_PER_SEC).
+  private rootPacedUntil = 0;
   private rootSaid: "owed" | "too-large" | null = null;
   /// One past the highest log index sealed before the root this tab opened
   /// the room with, while no snapshot under it has covered that index.
+  /// Infinity in a room brought back after a restart, whose log has none of it
+  /// until someone's whole copy comes in.
   private missingBelow = 0;
+  /// Every peer id this tab has had in the room, so that its own entries, read
+  /// back on a later connection, are not taken for someone else's.
+  private ownPeerIds = new Set<string>();
   /// The room removed this tab (amendment K).
   private removedSaid = false;
   /// This tab was left out of a re-root (amendment K): it has stopped, like a
@@ -726,12 +766,15 @@ export class Session {
         },
         onRefused: (code) => sessionRef?.connectionRefused(code),
         onUnsent: (state) => sessionRef?.unsentChanged(state),
-        onDocUpdate: (sender, envelope) =>
-          sessionRef?.handleRemoteUpdate(envelope) ?? void sender,
+        onDocUpdate: (sender, envelope) => {
+          sessionRef?.handleRemoteUpdate(envelope);
+          sessionRef?.copyArrived(sender);
+        },
         onSnapshot: (sender, covers, blob, epoch) => sessionRef?.handleSnapshot(sender, covers, blob, epoch),
         onAwareness: (sender, pt) => sessionRef?.awareness?.receive(sender, pt),
         onOpened: (sender, epoch) => sessionRef?.coordinator?.memberReads(sender, epoch),
         onShredFrame: (ft, sender, pt) => void sessionRef?.handleShredFrame(ft, sender, pt),
+        onUncoveredText: () => sessionRef?.snapshotSoon(),
         onOlderRootEntry: () => sessionRef?.owesRoot(),
         onOlderRoot: (held) => sessionRef?.olderRoot(held),
         onSealedBeforeRoot: (end) => sessionRef?.sealedBeforeRoot(end),
@@ -781,6 +824,7 @@ export class Session {
           // while the socket retried forever.
           if (code === 4001 && sessionRef?.carryOver()) return;
           if (code === 4001 && sessionRef?.awaitRoom()) return;
+          if (code === 4001 && sessionRef?.endWithoutRoom()) return;
           if (action === "unavailable") {
             socket.stopReconnecting();
             events.onRoomUnavailable(code);
@@ -975,8 +1019,36 @@ export class Session {
   /// The connection ended. If the server did not turn it away, what it said to
   /// an earlier one is no longer what keeps this tab out.
   private connectionEnded(): void {
+    // A page can take a while to notice that its connection is dead, and may
+    // have given up on the vote meanwhile.
+    if (this.evict?.mayHavePassed(VOTE_JUST_ENDED_MS + this.socket.silentMs)) this.voteUnsettled = true;
     if (!this.turnedAway) this.events.onConnectionRefused(null);
     this.turnedAway = false;
+  }
+
+  /// The connection went while a vote this tab had agreed to was open, or had
+  /// only just ended without a change, and no join has succeeded since.
+  private voteUnsettled = false;
+  /// This tab has agreed to shred this room, or asked for it.
+  private shredAgreed = false;
+
+  /// Whether the refusal "no such room" may mean that the way in changed in a
+  /// vote this tab agreed to and never heard the end of. It then keeps the
+  /// text, as a tab that saw itself left out does: through review C the member
+  /// who had approved a change and lost the connection a second too early lost
+  /// the text a minute later. Not where this tab had agreed to destroy the
+  /// text, or was told that the room ended.
+  private keepsWithoutRoom(): boolean {
+    return this.voteUnsettled && !this.shredAgreed && !this.roomEnded && !this.ackSent && !this.destroyed;
+  }
+
+  /// The room is not coming back for this tab. False if the text goes too.
+  private endWithoutRoom(): boolean {
+    if (!this.keepsWithoutRoom()) return false;
+    this.missingSince = null;
+    this.events.onRoomAwaited?.(false);
+    this.leftOutOfReRoot(false);
+    return true;
   }
 
   /// A join refused as "no such room" while holding a restart ticket is the
@@ -1014,7 +1086,7 @@ export class Session {
           wait = Math.min(wait * 2, 15_000);
         }
         this.socket.dropRestartTicket();
-        if (this.destroyed) return;
+        if (this.destroyed || this.endWithoutRoom()) return;
         this.socket.stopReconnecting();
         this.events.onRoomUnavailable(4001);
       } finally {
@@ -1049,7 +1121,7 @@ export class Session {
     // Spread a little, so tabs that were refused together do not all ask at
     // once, and never sooner.
     this.socket.retryIn(ROOM_RETRY_MS + (crypto.getRandomValues(new Uint32Array(1))[0] % 1_000));
-    this.events.onRoomAwaited?.(true);
+    this.events.onRoomAwaited?.(true, this.keepsWithoutRoom());
     return true;
   }
 
@@ -1071,6 +1143,7 @@ export class Session {
       : 0;
     this.events.onConnectionRefused(null);
     this.ackSent = false;
+    this.voteUnsettled = false;
     if (this.missingSince !== null) {
       this.missingSince = null;
       this.events.onRoomAwaited?.(false);
@@ -1093,13 +1166,19 @@ export class Session {
         wrapWithLengthAndPad(Y.encodeStateAsUpdate(this.doc.ydoc), 256, this.steady ? STEADY_MIN_BYTES : 0),
       );
       this.events.onRoomCarriedOver?.();
-      this.earlierArrived();
+      // The earlier text this tab was missing is not in a log that starts
+      // empty. Whoever has it sends a whole copy as they come back, as this tab
+      // has just done, so the notice goes with the first copy from someone
+      // else. Through review C it went at once, with nobody there to bring
+      // the text.
+      if (this.missingBelow > 0) this.missingBelow = Infinity;
     }
     // Before any await too: an old edit relayed right behind this one makes
     // it out of date.
     if (typeof ack.older_root === "boolean") this.olderRoot(ack.older_root);
     const previousPeerId = this.internals.myPeerId;
     this.internals.myPeerId = ack.peer_id;
+    this.ownPeerIds.add(ack.peer_id);
     // Joined again under a new peer id: a vote that named the previous one
     // cannot finish (amendment K).
     if (previousPeerId && previousPeerId !== ack.peer_id) void this.evict?.rejoined(fromB64(previousPeerId));
@@ -1526,7 +1605,7 @@ export class Session {
   owesRoot(): void {
     if (this.rerootAt === null || this.destroyed || this.removedSaid || this.leftOutSaid || this.rootDebt) return;
     const now = performance.now();
-    this.rootDebt = { since: now, offered: null, tries: 0, next: now, busy: false, tooLarge: false };
+    this.rootDebt = { since: null, end: -1, offered: null, tries: 0, next: now, busy: false, tooLarge: false };
     this.sayRoot();
   }
 
@@ -1569,34 +1648,66 @@ export class Session {
   /// The members take turns in join order, so in a room that works only the
   /// first sends anything. Whichever of them can takes over when those ahead
   /// have left, are slow, or joined with the new link and have no text to
-  /// offer; the server takes this one snapshot from any member.
+  /// offer; the server takes this one snapshot from any member. The turns
+  /// count from when this copy last came to hold everything needed, so members
+  /// who were all waiting for the same entry do not all send at once.
+  ///
+  /// The document goes out again only when that can change something: more
+  /// was sealed before the root than the last offer covered, or time has
+  /// passed (ROOT_RETRY_MAX_MS). Through the first version of this every
+  /// page sent it every 15 seconds for as long as one stray part of a split
+  /// update held it up, which was for good (review C, RC-1).
   payRoot(): void {
     const d = this.rootDebt;
     if (!d || d.busy || this.destroyed || !this.socket.canOfferSnapshot()) return;
     const now = performance.now();
+    this.socket.endOlderSplits(this.doc.cursor.watermark, (i) => this.doc.cursor.has(i));
+    const covers = this.doc.cursor.watermark;
+    const end = this.socket.olderRootEnd;
+    const whole = covers >= end;
+    if (!whole) d.since = null;
+    else if (d.since === null || end !== d.end) d.since = now;
+    d.end = end;
     const me = this.internals.myPeerId;
     const rank = me ? rankOf([...this.internals.roster.values()], fromB64(me)) : -1;
-    if (!turnHasCome(Math.min(rank, ROOT_TURNS_MAX), now - d.since, ROOT_TURN_MS)) return;
+    if (rank < 0) return;
     // From anyone but the elected member the server takes only one that
-    // leaves nothing out, which this copy could not make yet.
-    if (rank > 0 && this.doc.cursor.hasGap) return;
-    const covers = this.doc.cursor.watermark;
-    if (d.offered !== null && covers <= d.offered && now < d.next) return;
-    d.tries = d.offered !== null && covers <= d.offered ? d.tries + 1 : 1;
-    d.next = now + Math.min(1_000 * 2 ** (d.tries - 1), ROOT_RETRY_MAX_MS);
-    d.offered = covers;
+    // leaves nothing out. The elected member's own is of use before that: it
+    // gives the new link all but what is still missing.
+    if (rank > 0 && (d.since === null || now - d.since < rootTurnMs(rank, this.doc.snapshotSize))) return;
+    const adds = d.offered === null || (whole ? !d.offered.whole || end > d.offered.end : covers > d.offered.covers);
+    if (now < (adds ? this.rootPacedUntil : Math.max(d.next, this.rootPacedUntil))) return;
+    d.tries = adds ? 1 : d.tries + 1;
+    const again = Math.min(1_000 * 2 ** (d.tries - 1), ROOT_RETRY_MAX_MS);
+    d.next = now + again;
+    d.offered = { covers, end, whole };
     d.busy = true;
     // Taken now: a rotation that comes later is not answered by this one.
     const asked = this.snapshotAsked;
     void (async () => {
+      const sealedAt = this.socket.currentEpoch;
       try {
         // Someone ahead may have settled it already, and this carries the
         // whole document.
         if (rank > 0 && (!(await this.socket.serverHasRead()) || this.rootDebt !== d)) return;
         d.tooLarge = false;
-        if (!(await this.doc.createSnapshot(BigInt(covers), true))) return;
+        if (!(await this.doc.createSnapshot(BigInt(covers), true))) {
+          // Too large: nothing went out, so looking again soon costs the room
+          // nothing, and someone may have made it smaller.
+          if (d.tooLarge) d.next = Math.min(d.next, performance.now() + ROOT_TOO_LARGE_RETRY_MS);
+          return;
+        }
+        this.rootPacedUntil = performance.now() + (this.doc.snapshotSize / ROOT_BYTES_PER_SEC) * 1_000;
         // The PONG says where the room stands, before this resolves.
-        if (!(await this.socket.serverHasRead()) || this.rootDebt === d) return;
+        if (!(await this.socket.serverHasRead())) return;
+        if (this.rootDebt === d) {
+          // Taken, and not enough: the same again would not be either. One
+          // sealed just before a key step landed was not taken: the server
+          // drops it without an answer.
+          const taken = !this.socket.offerRefused && this.socket.currentEpoch === sealedAt;
+          if (taken) d.next = performance.now() + ROOT_RETRY_MAX_MS;
+          return;
+        }
         this.lastCovered = Math.max(this.lastCovered, covers);
         this.snapshotPaid = Math.max(this.snapshotPaid, asked);
       } finally {
@@ -1613,6 +1724,12 @@ export class Session {
     if (!Number.isSafeInteger(end) || end <= this.doc.cursor.watermark || end <= this.missingBelow) return;
     if (this.missingBelow === 0) quietly(() => this.events.onEarlierMissing?.(true));
     this.missingBelow = end;
+  }
+
+  /// Something someone else wrote came in, in a room brought back after a
+  /// restart: their whole copy is the first thing each of them sends there.
+  private copyArrived(sender: Uint8Array): void {
+    if (this.missingBelow === Infinity && !this.ownPeerIds.has(toB64(sender))) this.earlierArrived();
   }
 
   private earlierArrived(): void {
@@ -1668,13 +1785,13 @@ export class Session {
   /// connected, it would sit in every later vote's list of people without
   /// being able to answer, and block them all. Its document stays on screen.
   /// Said once.
-  private leftOutOfReRoot(): void {
+  private leftOutOfReRoot(certain = true): void {
     if (this.leftOutSaid) return;
     this.leftOutSaid = true;
     this.rootSettled();
     quietly(() => this.holdIdleClock());
     quietly(() => this.socket.stopReconnecting());
-    quietly(() => this.events.onLeftOut?.());
+    quietly(() => this.events.onLeftOut?.(certain));
   }
 
   /// A commit that failed a check may mean tampering: it is a key change
@@ -1952,7 +2069,7 @@ export class Session {
   }
 
   /// `epoch` is the epoch the snapshot was sealed under, from its frame.
-  private handleSnapshot(_sender: Uint8Array, covers: bigint, blobWithPrefix: Uint8Array, epoch?: number): void {
+  private handleSnapshot(sender: Uint8Array, covers: bigint, blobWithPrefix: Uint8Array, epoch?: number): void {
     try {
       this.doc.applyRemote(blobWithPrefix);
     } catch {
@@ -1960,6 +2077,7 @@ export class Session {
     }
     const c = Number(covers);
     this.doc.cursor.noteBelow(c);
+    this.copyArrived(sender);
     // Only one sealed under the current root is any use to someone who has
     // only the new way in (amendment K). One sealed under the old root, sent
     // just before the commit and delivered after it, is not.
@@ -2453,6 +2571,7 @@ export class Session {
       this.shredFailed(this.socket.isConnected ? "no-key" : "offline");
       return;
     }
+    this.shredAgreed = true;
     await this.flushPendingPurge();
   }
 
@@ -2475,6 +2594,7 @@ export class Session {
       this.shredFailed("answer-not-sent");
       return;
     }
+    if (choice === "APPROVE") this.shredAgreed = true;
     if (this.pendingPurge) {
       await this.flushPendingPurge();
       return;

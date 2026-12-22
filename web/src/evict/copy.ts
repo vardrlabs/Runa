@@ -160,6 +160,13 @@ function failText(reason: string | undefined, way: WayKind | undefined): string 
   }
 }
 
+/// Said when the server knows no room this tab's key opens any more, and the
+/// connection went while a vote this tab had agreed to could still pass.
+export function changedOrGoneText(way: WayKind | undefined): string {
+  const word = way === "pass" ? "passphrase" : "link";
+  return `This tab lost its connection during a vote it had agreed to, and the server doesn't let it back in. Either the room's ${word} has changed, or the room is gone, and this tab can't tell which. If the others are still there, ask one of them for the new ${word}.`;
+}
+
 /// Why a request to remove someone or change the link was not sent, for each
 /// code `Session.proposeEviction` returns.
 export function proposeErrorText(code: string, way?: WayKind): string {

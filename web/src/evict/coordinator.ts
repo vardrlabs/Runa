@@ -177,7 +177,15 @@ interface Vote {
   reported: EvictState;
   mine: boolean;
   key: Uint8Array | null;
+  /// This member approved it, or asked for it.
+  agreed: boolean;
 }
+
+/// Why a vote failed here when no commit for it can have been applied: the
+/// server takes one only with every approval, and relays it before it says
+/// that a voter left. After `root-moved` and `left-out` this tab knows what
+/// became of the room.
+const CANNOT_HAVE_PASSED = new Set(["not-sent", "send-failed", "voter-left", "proposer-left", "root-moved", "left-out"]);
 
 /// Frames for one request id that came before the request did.
 interface Early {
@@ -222,6 +230,9 @@ export class EvictCoordinator {
   private early = new Map<string, Early>();
   private earlyRoot = -1;
   private dead = false;
+  /// When a vote this member had agreed to last ended here with nothing to say
+  /// that it cannot have passed (`mayHavePassed`).
+  private agreedEndedAt: number | null = null;
 
   constructor(private d: EvictDeps) {
     this.seen = new SeenRequests(
@@ -346,7 +357,20 @@ export class EvictCoordinator {
       if (s !== "IDLE") this.say(() => this.d.state(s, reason, { requestId: v.id.slice(), mine: v.mine }));
     }
     const key = hexOf(v.id);
-    if (!m.isOpen() && s !== "IDLE" && this.votes.get(key) === v) this.votes.delete(key);
+    if (!m.isOpen() && s !== "IDLE" && this.votes.get(key) === v) {
+      this.votes.delete(key);
+      if (v.agreed && (s === "EXPIRED" || (s === "FAILED" && !CANNOT_HAVE_PASSED.has(reason ?? "")))) {
+        this.agreedEndedAt = this.d.now();
+      }
+    }
+  }
+
+  /// Whether a vote this member agreed to is open, or ended here at most
+  /// `ms` ago without the commit it could have led to: if the connection went
+  /// about then, the room's way in may have changed without this tab.
+  mayHavePassed(ms: number): boolean {
+    for (const v of this.votes.values()) if (v.agreed && v.machine.isOpen()) return true;
+    return this.agreedEndedAt !== null && this.d.now() - this.agreedEndedAt <= ms;
   }
 
   /// Lets go of held frames that are too old or from under another root.
@@ -511,7 +535,7 @@ export class EvictCoordinator {
       }
       const machine = this.newMachine();
       machine.start(req, me, members, targetKeyDigest);
-      const v: Vote = { id: id.slice(), machine, reported: "IDLE", mine: true, key: myKey.slice() };
+      const v: Vote = { id: id.slice(), machine, reported: "IDLE", mine: true, key: myKey.slice(), agreed: true };
       this.votes.set(hexOf(id), v);
       this.lastId = id.slice();
       this.pending = { requestId: id, root, way, keys, opening, config, sentAt: null, sentEpoch: null, sends: 0 };
@@ -567,6 +591,7 @@ export class EvictCoordinator {
     // checked against this member's roster before the vote opened.
     const sig = await signPayload(this.d.identity, voteStatement(this.d.roomId, r.id, r.root, r.target, p.targetKeyDigest, me, r.commitment));
     if (this.dead || this.votes.get(key) !== v || v.machine.current() !== p || v.machine.state !== "VOTING") return;
+    v.agreed = true;
     v.machine.recordOwn(sig);
     this.report(v);
     if (v.machine.state !== "VOTING" && v.machine.state !== "APPROVED") return;
@@ -624,7 +649,7 @@ export class EvictCoordinator {
         return this.refused("busy");
       }
       const key = hexOf(req.id);
-      const v: Vote = { id: req.id.slice(), machine: this.newMachine(), reported: "IDLE", mine: false, key: senderKey };
+      const v: Vote = { id: req.id.slice(), machine: this.newMachine(), reported: "IDLE", mine: false, key: senderKey, agreed: false };
       // It holds its place while its checks await, so the bounds above still
       // hold when it opens.
       this.votes.set(key, v);
@@ -1073,6 +1098,9 @@ export class EvictCoordinator {
         const reason = v.machine.memberLeft(previous);
         if (reason) this.report(v, reason);
       }
+      // The old way in still opened the room, and no vote from before can
+      // pass any more.
+      this.agreedEndedAt = null;
     }, undefined);
   }
 

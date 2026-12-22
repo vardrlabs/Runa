@@ -200,7 +200,12 @@ refusal that does not say why: a room that was shredded, one that expired, one
 whose link changed and one a restart has not brought back yet all look the
 same to it. So that a restart does not cost anyone their text, it keeps what
 it holds on screen for about a minute while it asks again, and only then lets
-it go.
+it go. There is one exception. A tab that lost its connection during a vote to
+remove someone or change the link, a vote it had agreed to, keeps the text
+read-only after that minute too, because the likeliest reason is that the vote
+passed. If the others shredded the room instead, that copy stays until the
+person closes the tab, or until the room's fixed deadline if it has one. A tab
+that had itself agreed to a shred in that room lets the text go as before.
 
 Those rules ask who is present, so they hold only if one member cannot push
 another out of the room. From 0.2.0-rc.2 through 0.5.6 one could. The server
@@ -419,7 +424,10 @@ What that buys, exactly:
 - **It gives no backward secrecy.** They keep everything they saw.
 - **The new link opens the whole document once a member's tab has saved it
   under the new key**, which it does as soon as it has applied the change,
-  usually within a second. Until then the members' tabs ask to be kept open,
+  usually within a second. If a large paste was cut off just as the change
+  landed, so that part of it is in the room and the rest never comes, it takes
+  about a minute, and nobody can make it take longer by sending pieces of it
+  again. Until then the members' tabs ask to be kept open,
   and someone who opens the new link is told that earlier text has not reached
   them. If every tab that was there for the change closes before that, the
   earlier text is gone for good, because nobody else holds a key for it. A
@@ -440,7 +448,10 @@ What that buys, exactly:
   when the way in changed comes back with the old link or passphrase, is
   refused, and shows the same "this room is gone" page as for an expired room.
   The page cannot tell the two apart, so the person needs the new one from
-  someone who was there.
+  someone who was there. A tab that had agreed to the change and lost its
+  connection before hearing that it went through is treated better: it keeps
+  the text on screen, read-only, and says that either the link has changed or
+  the room is gone.
 - **A member follows a change only for a request it saw**, in a roster that
   lists it under its own signing key. A member that did not see the request
   checks what it can and is told it was left out. Its tab then stops

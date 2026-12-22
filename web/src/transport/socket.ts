@@ -119,6 +119,10 @@ export interface SocketEvents {
   /// ours and stored, or unreadable. Reported only against a server that
   /// sends indexes.
   onEntriesTaken?(indexes: number[]): void;
+  /// A split update has just been applied after a snapshot had already covered
+  /// some of its entries without it, so the log holds its text only once
+  /// another snapshot does.
+  onUncoveredText?(): void;
   /// An entry sealed under a root the room has left is in the log: written
   /// by someone who had not applied the change yet, this tab included.
   onOlderRootEntry?(): void;
@@ -305,6 +309,13 @@ const REASSEMBLY_STALE_MS = 120_000;
 /// for parts it could have received. A hidden tab that Chrome wakes about
 /// once a minute is still counted as awake.
 const ALIVE_GAP_MS = 75_000;
+/// After a re-root, a split update that has not completed by this long later
+/// stops holding back the snapshot the new link needs (`endOlderSplits`).
+/// The server stores nothing more under the old key once the overlap (30 s) is
+/// over. An update begun before that and sent as fast as a room may send
+/// (1 MiB a second) is whole within another 32 s, even one as large as the
+/// whole log.
+const OLDER_SPLIT_MS = EPOCH_OVERLAP_MS + 32_000;
 /// Asks for the log again go out at most this often; the lowest index
 /// wanted meanwhile is asked for.
 const REASK_MIN_MS = 10_000;
@@ -416,6 +427,15 @@ interface Pending {
   /// For a split update: when its last part went out on this connection,
   /// on both clocks.
   partAt?: { perf: number; wall: number };
+  /// For a split update: the lowest log index any of its parts was stored at
+  /// since it was last sent from the first.
+  firstAt?: number;
+  /// It is to go out again from its first part (`snapshotCovered`), as soon
+  /// as no part of it is on its way through `pump`. That happens once for
+  /// each root, so a member who sends such snapshots one after another cannot
+  /// keep an update from ever being whole.
+  again?: boolean;
+  againUnder?: number;
 }
 
 /// A split update this page lapsed (`lapse`).
@@ -454,6 +474,13 @@ interface Group {
   /// Log indexes of the entries that carried these parts, reported once the
   /// whole update has been applied, or once it is given up.
   indexes: number[];
+  /// Those of them whose part was dropped with an earlier group (`lapse`) and
+  /// has not been read again yet.
+  unread: Set<number>;
+  /// Entries of it have left the log, or may have, without its text: they
+  /// were counted while it was incomplete (`endOlderSplits`), or a snapshot
+  /// covered them.
+  uncovered: boolean;
 }
 
 function limitsFrom(raw: JoinAck["limits"]): Limits {
@@ -554,11 +581,13 @@ export class RunaSocket {
   /// The PING whose PONG ends the time a refusal of a snapshot this tab
   /// offered is expected, or null (`sendSnapshot`).
   private offerUntilPing: number | null = null;
+  private offerWasRefused = false;
   /// When the server last sent anything but HELD on this connection. Any
   /// such frame shows the connection is alive, so a PING is only given up on
   /// once nothing else has arrived for the timeout (HELD stretches it only
   /// within HELD_MAX_PAUSE_MS).
   private lastFrameAt = 0;
+  private lastFrameWall = 0;
   /// The latest HELD on this connection (see HELD_MAX_PAUSE_MS). An ack
   /// does not clear it: the next frame in flight may be held too, and its
   /// next HELD can be up to three seconds away.
@@ -584,6 +613,12 @@ export class RunaSocket {
   /// it got there by a re-root (amendment K). Once the overlap after it has
   /// passed, a live update under an older root is not read.
   private rootSince: number | null = null;
+  /// One past the highest log index known to this page, its own acknowledged
+  /// updates included, and one past the highest one sealed before the
+  /// keyring's root. A snapshot has to reach the second to be the one a
+  /// re-root needs.
+  private logKnown = 0;
+  private olderEnd = 0;
   /// The log's length when this connection joined, from JOIN_ACK: a sync
   /// response holds entries below it, and nothing relayed live does.
   private joinLogLen = 0;
@@ -630,6 +665,12 @@ export class RunaSocket {
   /// one: only `serverHasRead` says that something sent has arrived.
   get isConnected(): boolean {
     return this.joined && this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  /// How long ago the server last sent anything, on whichever clock moved
+  /// further: one of them stops while some machines sleep.
+  get silentMs(): number {
+    return Math.max(performance.now() - this.lastFrameAt, Date.now() - this.lastFrameWall);
   }
 
   /// Whether the server has read everything sent on this connection so far.
@@ -684,7 +725,10 @@ export class RunaSocket {
     this.cipher = new FrameCipher(keys.contentKey, this.joined ? this.peerId : this.opts.identity.publicKeyRaw);
     this.epoch = epoch;
     this.switchedAt = performance.now();
-    if (epoch === this.opts.keyring.rootEpoch) this.rootSince = this.switchedAt;
+    if (epoch === this.opts.keyring.rootEpoch) {
+      this.rootSince = this.switchedAt;
+      this.olderEnd = this.logKnown;
+    }
     if (epoch >= this.roomEpoch) {
       this.roomEpoch = epoch;
       this.awaitingKeys = false;
@@ -1077,7 +1121,10 @@ export class RunaSocket {
     // flight, each within its own bound (`deadlineFrom`), and counted here
     // it would let a server that answers nothing but HELD keep a page with
     // nothing in flight on its connection for good (final client review, M1).
-    if (parsed.header.frameType !== FT.HELD) this.lastFrameAt = performance.now();
+    if (parsed.header.frameType !== FT.HELD) {
+      this.lastFrameAt = performance.now();
+      this.lastFrameWall = Date.now();
+    }
     const { header } = parsed;
     if (header.version !== PROTOCOL_VERSION) {
       this.events.onError(4005);
@@ -1177,6 +1224,8 @@ export class RunaSocket {
           item.sent = 0;
           item.acked = 0;
           item.partAt = undefined;
+          item.firstAt = undefined;
+          item.again = false;
         } else {
           item.sent = item.acked;
         }
@@ -1263,7 +1312,10 @@ export class RunaSocket {
       }
       // The answer to a snapshot this tab offered (`sendSnapshot`), and the
       // PONG that follows says where that leaves the room.
-      if (code === 4005 && this.offerUntilPing !== null) return;
+      if (code === 4005 && this.offerUntilPing !== null) {
+        this.offerWasRefused = true;
+        return;
+      }
       // 4001 covers "wrong key" and "no such room": both are terminal. Left
       // to reconnect, a purged room turned every open tab into a client that
       // hammered the server every 15 seconds indefinitely.
@@ -1407,6 +1459,7 @@ export class RunaSocket {
           index = Number(i);
           body = body.slice(8);
           this.noteRelayedIndex(index);
+          this.noteLogEntry(index, header.epoch);
         }
         if (this.oldRootUpdate(header.epoch, index)) return;
         let taken: number[];
@@ -1414,6 +1467,7 @@ export class RunaSocket {
           const pt = await decryptEnvelope(key, bytes.slice(0, HEADER_LEN), senderId, body);
           const accepted = this.acceptPlaintext(pt, index, senderId);
           if (accepted.whole) this.events.onDocUpdate(senderId, accepted.whole);
+          if (accepted.uncovered) this.events.onUncoveredText?.();
           taken = accepted.taken;
         } catch {
           // Nothing will ever read this entry, here or anywhere: it can be
@@ -1512,11 +1566,15 @@ export class RunaSocket {
     const index = parsed.index;
     // Our own update is in our own document already, so its entry is taken
     // in the moment the server says where it went.
-    if (ok && this.indexed && typeof index === "number") this.events.onEntriesTaken?.([index]);
+    if (ok && this.indexed && typeof index === "number") {
+      if (Number.isSafeInteger(index)) this.noteLogEntry(index, entry.epoch);
+      this.events.onEntriesTaken?.([index]);
+    }
     if (ok && entry.epoch < this.opts.keyring.rootEpoch) this.events.onOlderRootEntry?.();
     if (this.inflight[0]) this.inflight[0].oldestAt = performance.now();
     const { item } = entry;
     if (item.refused) return;
+    if (ok && item.parts && item.acked >= 0 && typeof index === "number") item.firstAt = Math.min(item.firstAt ?? index, index);
     if (!ok) {
       // The log is full. Sending it again now cannot help.
       this.noteRefusal(item);
@@ -1524,7 +1582,7 @@ export class RunaSocket {
     }
     item.acked += 1;
     this.events.onUpdatesStored?.(1);
-    if (item.acked >= this.framesFor(item).length) {
+    if (item.acked >= this.framesFor(item).length && !item.again) {
       this.removeFromOutbox(item);
       if (item.repair) this.repairStored();
     }
@@ -1657,7 +1715,7 @@ export class RunaSocket {
     pt: Uint8Array,
     index: number | null,
     sender: Uint8Array,
-  ): { whole: Uint8Array | null; taken: number[] } {
+  ): { whole: Uint8Array | null; taken: number[]; uncovered?: boolean } {
     const own = index === null ? [] : [index];
     if (!isPart(pt)) return { whole: pt, taken: own };
     const part = readPart(pt);
@@ -1690,6 +1748,8 @@ export class RunaSocket {
         at: this.aliveNow(),
         struck: false,
         indexes: [],
+        unread: new Set(),
+        uncovered: false,
       };
       this.reassemblyBytes += group.bytes;
       // A part of a message this page gave up starts it again, already
@@ -1707,13 +1767,17 @@ export class RunaSocket {
         } else {
           this.givenUp.delete(key);
           group.indexes.push(...gaveUp.indexes);
+          group.unread = new Set(gaveUp.indexes);
         }
       }
       this.reassembly.set(key, group);
     }
     // A part read again (a replay, or a restarted round) arrives at an index
     // already held or at a new one; each entry is listed once.
-    for (const i of own) if (!group.indexes.includes(i)) group.indexes.push(i);
+    for (const i of own) {
+      if (!group.indexes.includes(i)) group.indexes.push(i);
+      group.unread.delete(i);
+    }
     // Any part keeps it alive, one already held too: a sender starting again
     // from its first part (SPLIT_RESTART_GAP_MS) resends parts this one has,
     // and the group must not lapse while they arrive.
@@ -1733,7 +1797,60 @@ export class RunaSocket {
     while (this.completedParts.length > COMPLETED_PARTS_REMEMBERED) {
       this.completedPartsSet.delete(this.completedParts.shift() as string);
     }
-    return { whole: concatBytes(...(group.parts as Uint8Array[])), taken: group.indexes };
+    return { whole: concatBytes(...(group.parts as Uint8Array[])), taken: group.indexes, uncovered: group.uncovered };
+  }
+
+  private noteLogEntry(index: number, epoch: number): void {
+    this.logKnown = Math.max(this.logKnown, index + 1);
+    if (epoch < this.opts.keyring.rootEpoch) this.olderEnd = Math.max(this.olderEnd, index + 1);
+  }
+
+  /// One past the last entry sealed before the room's root, as far as this
+  /// page knows: a snapshot covering less leaves the new link without text.
+  get olderRootEnd(): number {
+    return this.olderEnd;
+  }
+
+  /// A split update that never completes holds the watermark at its first
+  /// part, and with it the snapshot the new link needs. Someone who closes the
+  /// tab in the middle of a large paste leaves one, and one part sent again
+  /// every minute or two kept it from lapsing for good (review C, RC-1).
+  ///
+  /// So OLDER_SPLIT_MS after the re-root its entries below `olderEnd` are
+  /// counted, whoever goes on sending parts of it. Two things keep that from
+  /// losing text. Nothing is counted until this page has read every entry up
+  /// to `olderEnd` and still holds each part among them, so what is
+  /// incomplete here is incomplete in the log. And the parts are kept: if the
+  /// rest comes after all, the update is applied as usual, and the session
+  /// then has a snapshot made that holds it (`onUncoveredText`), since the
+  /// one before left it out.
+  ///
+  /// `taken` says whether an entry is in the document already.
+  endOlderSplits(watermark: number, taken: (index: number) => boolean): void {
+    if (this.rootSince === null || performance.now() - this.rootSince < OLDER_SPLIT_MS) return;
+    if (!this.indexed || !this.joined || watermark >= this.olderEnd || !this.mayCount()) return;
+    const held = new Set<number>();
+    for (const g of this.reassembly.values()) {
+      // What lies below the watermark has been covered, and is not coming.
+      if ([...g.unread].some((i) => i >= watermark)) continue;
+      for (const i of g.indexes) held.add(i);
+    }
+    const counted: number[] = [];
+    for (let i = watermark; i < this.olderEnd; i++) {
+      if (taken(i)) continue;
+      if (!held.has(i)) {
+        this.askFor(i);
+        return;
+      }
+      counted.push(i);
+    }
+    for (const g of this.reassembly.values()) {
+      const rest = g.indexes.filter((i) => i >= this.olderEnd);
+      if (rest.length === g.indexes.length) continue;
+      g.indexes = rest;
+      g.uncovered = true;
+    }
+    this.events.onEntriesTaken?.(counted);
   }
 
   private dropGroup(id: string, group: Group): void {
@@ -1901,6 +2018,18 @@ export class RunaSocket {
   private snapshotCovered(covers: bigint): void {
     if (covers > BigInt(Number.MAX_SAFE_INTEGER)) return;
     const c = Number(covers);
+    // Parts of an update of ours that is still going out have left the log,
+    // so the rest of them would be of no use to someone who joins now. It goes
+    // out again whole. Only a snapshot that gave up on it after a re-root
+    // covers any (`endOlderSplits`): others stop at its first part.
+    const root = this.opts.keyring.rootEpoch;
+    for (const item of this.outbox) {
+      if (this.rootSince === null || item.firstAt === undefined || item.firstAt >= c || item.againUnder === root) continue;
+      item.again = true;
+      item.againUnder = root;
+    }
+    if (this.outbox.some((i) => i.again)) void this.pump();
+    for (const g of this.reassembly.values()) if (g.indexes.some((i) => i < c)) g.uncovered = true;
     for (const [key, r] of this.givenUp) {
       let highest = r.first;
       for (const i of r.indexes) highest = Math.max(highest, i);
@@ -1921,6 +2050,8 @@ export class RunaSocket {
     this.askFrom = null;
     this.maxSeenIndex = -1;
     this.syncProbe = null;
+    this.logKnown = 0;
+    this.olderEnd = 0;
   }
 
   private pruneReassembly(): void {
@@ -2070,6 +2201,9 @@ export class RunaSocket {
   /// that wait is a courtesy: a snapshot claims only what the watermark says,
   /// and holding more than it claims loses nothing.
   canOfferSnapshot(): boolean {
+    // Half-received updates lapse here too: the snapshot loop, which sees to
+    // it otherwise, does not run while a snapshot is owed.
+    this.pruneReassembly();
     return this.indexed && this.canSendDocuments();
   }
 
@@ -2099,8 +2233,14 @@ export class RunaSocket {
     item.partAt = now;
     if (last === undefined || !this.outbox.includes(item)) return;
     if (Math.max(now.perf - last.perf, now.wall - last.wall) <= SPLIT_RESTART_GAP_MS) return;
+    this.restartSplit(item);
+  }
+
+  private restartSplit(item: Pending): void {
     item.sent = 0;
     item.acked = -this.inflight.filter((e) => e.item === item).length;
+    item.firstAt = undefined;
+    item.again = false;
   }
 
   private removeFromOutbox(item: Pending): void {
@@ -2121,7 +2261,7 @@ export class RunaSocket {
 
   /// Whether a document frame is queued and not yet sent.
   get hasQueued(): boolean {
-    return this.outbox.some((i) => !i.refused && i.sent < (i.parts ? i.parts.length : 1));
+    return this.outbox.some((i) => !i.refused && (i.again === true || i.sent < (i.parts ? i.parts.length : 1)));
   }
 
   /// Send the next queued document frame, if the connection can take it,
@@ -2197,6 +2337,7 @@ export class RunaSocket {
       // The Steady gate is checked on every pass: turning Steady on stops a
       // drain that was already running.
       while (sentNow < limit && this.canSendDocuments() && !(limit === Infinity && this.steadyMin !== null)) {
+        for (const i of this.outbox) if (i.again) this.restartSplit(i);
         const item = this.outbox.find((i) => !i.refused && i.sent < this.framesFor(i).length);
         if (!item) return sentNow;
         const plaintext = this.framesFor(item)[item.sent];
@@ -2402,6 +2543,13 @@ export class RunaSocket {
     }
     if (!this.rawSend(frame)) throw new Error("snapshot not sent");
     if (offered && this.heartbeat) this.offerUntilPing = this.pings.sent + 1;
+    if (offered) this.offerWasRefused = false;
+  }
+
+  /// Whether the server refused the snapshot this tab offered last. Known once
+  /// `serverHasRead`, asked after it, has said yes.
+  get offerRefused(): boolean {
+    return this.offerWasRefused;
   }
 
   sendSyncRequest(fromIndex: number): void {
