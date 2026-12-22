@@ -13,6 +13,7 @@ import {
 } from "../evict/copy";
 import { PassphraseField } from "./PassphraseField";
 import type { WayKind } from "../evict/reroot";
+import { topDialog, useDialogKeys } from "./dialogkeys";
 
 /// One person, by their signing key: several connections under one key are
 /// one row.
@@ -47,21 +48,38 @@ export type FocusFallback = () => HTMLElement | null;
 
 const onScreen = (el: HTMLElement): boolean => el.isConnected && el.getClientRects().length > 0;
 
+/// What had the focus on the page when the first of the dialogs now open did.
+let opener: HTMLElement | null = null;
+
 /// Moves focus into a dialog when it opens and gives it back to whatever had
-/// it when the dialog closes, as the shred dialog does. When that control is
-/// gone or hidden, focus goes to `fallback` instead of the page body.
-function useDialogFocus(first: RefObject<HTMLElement | null>, fallback?: FocusFallback): void {
+/// it when the dialog closes. When that control is gone or hidden, focus goes
+/// to `fallback` instead of the page body.
+///
+/// A dialog that opens under another leaves the focus with the one on top, and
+/// one that closes over another hands it to that one: the page under them is
+/// not where the person's keys should go.
+export function useDialogFocus(first: RefObject<HTMLElement | null>, fallback?: FocusFallback): void {
   const fallbackRef = useRef(fallback);
   fallbackRef.current = fallback;
   useEffect(() => {
+    const own = first.current?.closest<HTMLElement>('[aria-modal="true"]') ?? null;
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : document.body;
     // The page body is where focus falls when nothing has it, such as after a
     // menu that opened the dialog folded away: it opened nothing.
-    const active = document.activeElement;
-    const back = active instanceof HTMLElement && active !== document.body ? active : null;
-    first.current?.focus();
+    if (!active.closest('[aria-modal="true"]')) {
+      const alone = document.querySelectorAll('[aria-modal="true"]').length === 1;
+      if (active !== document.body) opener = active;
+      else if (alone) opener = null;
+    }
+    if (own === topDialog()) first.current?.focus();
     return () => {
-      if (back && onScreen(back)) {
-        back.focus();
+      const left = topDialog();
+      if (left && left !== own) {
+        if (!left.contains(document.activeElement)) (left.contains(active) ? active : left).focus();
+        return;
+      }
+      if (opener && onScreen(opener)) {
+        opener.focus();
         return;
       }
       const other = fallbackRef.current?.();
@@ -112,9 +130,12 @@ export function EvictModal(props: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const mounted = useRef(true);
 
   useDialogFocus(cancelRef, props.returnFocus);
+  // Escape is answered below, where a request being made can refuse it.
+  useDialogKeys(dialogRef);
 
   useEffect(() => {
     mounted.current = true;
@@ -130,7 +151,8 @@ export function EvictModal(props: {
   const canWithdraw = !busy && props.state === "VOTING";
 
   // Disabling the button that had focus drops focus to the page in some
-  // browsers and leaves it on the disabled button in others; either way,
+  // browsers and leaves it on the disabled button in others, and Tab puts it
+  // on the dialog itself while nothing in it can be used; in every case,
   // once the keys are made, or while a vote in flight locks the form, it
   // comes back to Cancel.
   useEffect(() => {
@@ -142,7 +164,7 @@ export function EvictModal(props: {
     } catch {
       disabled = active instanceof HTMLButtonElement && active.disabled;
     }
-    if (!active || active === document.body || disabled) cancelRef.current?.focus();
+    if (!active || active === document.body || active === dialogRef.current || disabled) cancelRef.current?.focus();
   }, [busy, locked]);
   const submit = async () => {
     if (locked) return;
@@ -189,6 +211,8 @@ export function EvictModal(props: {
         className="modal"
         role="dialog"
         aria-modal="true"
+        ref={dialogRef}
+        tabIndex={-1}
         aria-labelledby="evict-title"
         aria-busy={busy}
         onKeyDown={(e) => {
@@ -259,8 +283,10 @@ export function EvictModal(props: {
 }
 
 /// What everyone else is asked. The person to be removed is not asked. It
-/// closes only by answering, like the shred vote, so Escape does nothing
-/// here; focus starts on Refuse, the choice that changes nothing.
+/// closes only by answering, like the shred vote, so Escape does nothing here.
+/// It opens when someone else asks, which can be in the middle of a word, so
+/// focus goes to the dialog itself: on Refuse, the next space ended the vote
+/// for the whole room.
 ///
 /// It never stops the person asking the room themselves: the prompt covers
 /// the bar, so it offers the bar's two ways of asking as well. Either opens
@@ -276,14 +302,17 @@ export function EvictVotePrompt(props: {
   onAsk?(relink: boolean): void;
 }) {
   const words = evictCopy(props.wayKind);
-  const rejectRef = useRef<HTMLButtonElement>(null);
-  useDialogFocus(rejectRef, props.returnFocus);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useDialogFocus(dialogRef, props.returnFocus);
+  useDialogKeys(dialogRef);
   return (
     <div className="modal-backdrop">
       <div
         className="modal"
         role="alertdialog"
         aria-modal="true"
+        ref={dialogRef}
+        tabIndex={-1}
         aria-labelledby="evict-vote-title"
         aria-describedby="evict-vote-body"
       >
@@ -292,7 +321,7 @@ export function EvictVotePrompt(props: {
         </h2>
         <p id="evict-vote-body">{voteBody(props.by, props.who, props.wayKind, props.absent === true)}</p>
         <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>
-          <button id="evict-reject" ref={rejectRef} onClick={() => props.onDecide("REJECT")}>
+          <button id="evict-reject" onClick={() => props.onDecide("REJECT")}>
             {EVICT_COPY.reject}
           </button>
           <button id="evict-approve" className="danger" onClick={() => props.onDecide("APPROVE")}>
@@ -330,18 +359,21 @@ export function ReRootNotice(props: {
 }) {
   const { link, passphrase, fingerprint, removed, removedAbsent, othersEnded } = props.view;
   const secret = link || passphrase || null;
-  const copyRef = useRef<HTMLButtonElement>(null);
-  const doneRef = useRef<HTMLButtonElement>(null);
-  useDialogFocus(secret ? copyRef : doneRef, props.returnFocus);
+  // It opens when the last person agrees, which can be while someone types, so
+  // focus goes to the dialog itself: the next space would copy the new link
+  // over the clipboard, or close the notice unread.
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useDialogFocus(dialogRef, props.returnFocus);
+  useDialogKeys(dialogRef);
   const isLink = link ? true : passphrase ? false : props.wayKind === "link";
   return (
     <div className="modal-backdrop">
-      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="reroot-title">
+      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="reroot-title" aria-describedby="reroot-body" ref={dialogRef} tabIndex={-1}>
         <h2 id="reroot-title" className="micro-label">
           {isLink ? EVICT_COPY.newLinkTitle : EVICT_COPY.newPassTitle}
         </h2>
         {removed && <p>{removedLine(removed, removedAbsent === true)}</p>}
-        {secret ? <p>{EVICT_COPY.newWayBody}</p> : <p>{noWayText(props.wayKind)}</p>}
+        <p id="reroot-body">{secret ? EVICT_COPY.newWayBody : noWayText(props.wayKind)}</p>
         {link ? (
           <code className="mono" data-new-link="" style={{ wordBreak: "break-all" }}>
             {link}
@@ -364,11 +396,11 @@ export function ReRootNotice(props: {
         )}
         <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>
           {secret && (
-            <button ref={copyRef} onClick={() => props.onCopy(secret)}>
+            <button onClick={() => props.onCopy(secret)}>
               {EVICT_COPY.copy}
             </button>
           )}
-          <button id="reroot-done" ref={doneRef} className="primary" onClick={props.onDone}>
+          <button id="reroot-done" className="primary" onClick={props.onDone}>
             {EVICT_COPY.done}
           </button>
         </div>

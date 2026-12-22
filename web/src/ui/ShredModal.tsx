@@ -1,5 +1,7 @@
-import { useEffect, useRef } from "react";
+import { useRef } from "react";
 import type { DialPeer } from "./dial";
+import { useDialogKeys } from "./dialogkeys";
+import { useDialogFocus, type FocusFallback } from "./EvictModal";
 
 export interface ShredModalProps {
   open: boolean;
@@ -15,6 +17,7 @@ export interface ShredModalProps {
   state: string;
   /// Why the last try did not shred anything, said until the next one.
   failure?: string | null;
+  returnFocus?: FocusFallback;
   onConfirm(): void;
   onCancel(): void;
 }
@@ -22,41 +25,26 @@ export interface ShredModalProps {
 const LIMIT_COPY =
   "This destroys the shared copy and the keys. It cannot reach copies other people already made.";
 
+/// When the server's own copy goes. It waits for someone who left a moment
+/// before the vote ended, and treats everyone as having just left when it has
+/// restarted, so that nobody can shred a room behind the back of a member
+/// whose connection dropped (PROTOCOL.md, amendment A). A reload counts as
+/// leaving. Whoever opens the link during the wait never saw the vote, and the
+/// room then stays: someone checking that it is really gone would bring about
+/// the opposite, so it is said before they confirm.
+const SERVER_COPY =
+  "The server normally destroys its encrypted copy at once. If anyone left or reconnected in the last 30 seconds, this tab included, or the server has just restarted, it can take up to a minute, and opening the link again in that time can keep the room.";
+
 export function ShredModal(props: ShredModalProps) {
-  const { open } = props;
+  return props.open ? <OpenShredModal {...props} /> : null;
+}
+
+function OpenShredModal(props: ShredModalProps) {
+  // Focus goes to the dialog itself: it can open by itself, to say that a
+  // shred failed, and on Cancel the next space would close it unread.
   const dialogRef = useRef<HTMLDivElement>(null);
-  const cancelRef = useRef<HTMLButtonElement>(null);
-
-  // Kept in a ref so the effect below can depend on `open` alone. Depending
-  // on `props` re-ran it on every render, and the expiry countdown ticks four
-  // times a second, so focus was yanked back to Cancel continuously and
-  // nobody could tab to Shred.
-  const onCancelRef = useRef(props.onCancel);
-  onCancelRef.current = props.onCancel;
-
-  useEffect(() => {
-    if (!open) return;
-    cancelRef.current?.focus();
-    const trap = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCancelRef.current();
-      if (e.key === "Tab" && dialogRef.current) {
-        const focusables = dialogRef.current.querySelectorAll("button");
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    document.addEventListener("keydown", trap);
-    return () => document.removeEventListener("keydown", trap);
-  }, [open]);
-
-  if (!open) return null;
+  useDialogFocus(dialogRef, props.returnFocus);
+  useDialogKeys(dialogRef, props.onCancel);
 
   return (
     <div className="modal-backdrop">
@@ -65,8 +53,9 @@ export function ShredModal(props: ShredModalProps) {
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="shred-title"
-        aria-describedby="shred-desc"
+        aria-describedby="shred-desc shred-more"
         ref={dialogRef}
+        tabIndex={-1}
       >
         <h2 id="shred-title" className="micro-label">SHRED</h2>
         <p id="shred-desc">{LIMIT_COPY}</p>
@@ -79,16 +68,21 @@ export function ShredModal(props: ShredModalProps) {
             while away, so shredding now decides without them.
           </p>
         )}
-        {props.failure ? (
-          <p className="error-text" role="alert">{props.failure}</p>
-        ) : props.state === "IDLE" ? (
-          <p className="hint">{whoDecides(props.peerCount)}</p>
-        ) : (
-          <p className="hint">
-            Any one person can block this.
-            {props.waitingOnHandle ? ` Waiting on ${props.waitingOnHandle}.` : ""}
-          </p>
-        )}
+        <div id="shred-more">
+          {props.failure ? (
+            <p className="error-text" role="alert">{props.failure}</p>
+          ) : props.state === "IDLE" ? (
+            <>
+              <p className="hint">{whoDecides(props.peerCount)}</p>
+              <p className="hint">{SERVER_COPY}</p>
+            </>
+          ) : (
+            <p className="hint">
+              Any one person can block this.
+              {props.waitingOnHandle ? ` Waiting on ${props.waitingOnHandle}.` : ""}
+            </p>
+          )}
+        </div>
         <div style={{ margin: "14px 0" }}>
           <QuorumInline peers={props.peers} />
           {humanState(props.state) && (
@@ -96,7 +90,7 @@ export function ShredModal(props: ShredModalProps) {
           )}
         </div>
         <div className="row" style={{ justifyContent: "flex-end" }}>
-          <button ref={cancelRef} onClick={props.onCancel}>Cancel</button>
+          <button onClick={props.onCancel}>Cancel</button>
           <button className="danger" onClick={() => props.onConfirm()}>Shred</button>
         </div>
       </div>
@@ -109,7 +103,7 @@ export function ShredModal(props: ShredModalProps) {
 /// the sentence says that a second tab is a second person.
 function whoDecides(peerCount: number): string {
   if (peerCount <= 1) {
-    return "You are the only one here, so the room is destroyed as soon as you confirm.";
+    return "You are the only one here, so nobody else has to agree.";
   }
   return `Every one of the ${peerCount} people connected right now has to agree, and any one of them can say no. Each open tab counts as one person.`;
 }

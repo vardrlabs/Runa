@@ -76,11 +76,16 @@ export class RunaDoc {
   /// timer, and go out padded to at least `minPad` bytes.
   private held = false;
   private minPad = 0;
+  /// After taking in formatting from another member, Yjs deletes what is
+  /// redundant in it in a transaction of its own, which carries no origin.
+  /// Every tab does the same by itself, so it is not sent: one member's frame
+  /// would otherwise make every tab in the room write one.
+  private applyingRemote = false;
 
   constructor(private opts: RunaDocOptions) {
     this.text = this.ydoc.getText("content");
     this.ydoc.on("update", (update: Uint8Array, origin: unknown) => {
-      if (origin === "remote" || origin === "snapshot") return;
+      if (origin === "remote" || origin === "snapshot" || this.applyingRemote) return;
       this.queue(update);
     });
   }
@@ -210,7 +215,12 @@ export class RunaDoc {
   }
 
   applyRemote(wrapped: Uint8Array): void {
-    Y.applyUpdate(this.ydoc, unwrapLengthPrefix(wrapped), "remote");
+    this.applyingRemote = true;
+    try {
+      Y.applyUpdate(this.ydoc, unwrapLengthPrefix(wrapped), "remote");
+    } finally {
+      this.applyingRemote = false;
+    }
   }
 
   /// Resume from what this client has actually seen. Requesting from 0 on

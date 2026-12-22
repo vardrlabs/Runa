@@ -35,6 +35,8 @@ vi.mock("../session", async (importOriginal) => {
     destroySession: () => {},
     requestShred: async () => void fake.calls.push("requestShred"),
     cancelShred: say("cancelShred"),
+    respondToEviction: async (_id: string, choice: string) => void fake.calls.push(`respondToEviction ${choice}`),
+    respondToShred: async (_req: unknown, choice: string) => void fake.calls.push(`respondToShred ${choice}`),
     evictCandidates: async () => [],
     extendExpiry: () => {
       fake.calls.push("extendExpiry");
@@ -218,6 +220,192 @@ describe("a document not saved under the new link yet (audit SC-1)", () => {
     expect(banners().some((b) => b.includes("may look empty or incomplete"))).toBe(true);
     await act(async () => events().onEarlierMissing?.(false));
     expect(banners().some((b) => b.includes("may look empty or incomplete"))).toBe(false);
+  });
+});
+
+describe("the keyboard in the page's dialogs", () => {
+  /// jsdom lays nothing out, and focus is only given back to what is on screen.
+  beforeEach(() => {
+    vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue([{}] as never);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  const focused = () => document.activeElement as HTMLElement;
+  const dialogs = () => [...document.querySelectorAll('[aria-modal="true"]')].map((d) => d.querySelector("h2")!.textContent);
+  /// Presses a key where the focus is. True when the page let the browser act on it.
+  const press = async (key: string, shiftKey = false) => {
+    let left = true;
+    await act(async () => {
+      left = focused().dispatchEvent(new KeyboardEvent("keydown", { key, shiftKey, bubbles: true, cancelable: true }));
+    });
+    return left;
+  };
+  const request = { requestId: "r", initiatorPeerIdB64: "b" } as never;
+
+  it("Export takes the focus, keeps Tab in the dialog, and gives the focus back", async () => {
+    await live();
+    button("Export")!.focus();
+    const opener = focused();
+    await click("Export");
+    expect(focused().getAttribute("role")).toBe("dialog");
+    const seen: (string | null)[] = [];
+    for (let i = 0; i < 6; i++) {
+      // Taken by the dialog, so that it never reaches the editor.
+      expect(await press("Tab")).toBe(false);
+      seen.push(focused().textContent);
+    }
+    expect(seen).toEqual(["Markdown (.md)", "Compact", "Normal", "Large", "Cancel", "Markdown (.md)"]);
+    await press("Tab", true);
+    expect(focused().textContent).toBe("Cancel");
+    await press("Escape");
+    expect(dialogs()).toEqual([]);
+    expect(focused()).toBe(opener);
+  });
+
+  it("someone else's shred request shows one dialog, and no button in it has the focus", async () => {
+    await live();
+    const typing = document.createElement("textarea");
+    document.body.appendChild(typing);
+    typing.focus();
+    await act(async () => events().onShredPrompt(request));
+    expect(dialogs()).toEqual(["SHRED REQUESTED BY A PEER"]);
+    expect(focused().getAttribute("role")).toBe("alertdialog");
+    await press("Escape");
+    expect(dialogs()).toEqual(["SHRED REQUESTED BY A PEER"]);
+    expect(fake.calls).toEqual([]);
+    await press("Tab");
+    expect(focused().textContent).toBe("Reject");
+    await press("Tab");
+    expect(focused().textContent).toBe("Approve");
+    await press("Tab");
+    expect(focused().textContent).toBe("Reject");
+    await click("Approve");
+    expect(fake.calls).toEqual(["respondToShred APPROVE"]);
+    expect(dialogs()).toEqual([]);
+    expect(focused()).toBe(typing);
+  });
+
+  it("the request on top has the keys, and Export under it stays as it was", async () => {
+    await live();
+    await click("Export");
+    await act(async () => events().onShredPrompt(request));
+    await press("Escape");
+    expect(dialogs()).toEqual(["EXPORT", "SHRED REQUESTED BY A PEER"]);
+    await press("Tab");
+    expect(focused().textContent).toBe("Reject");
+    await click("Reject");
+    expect(dialogs()).toEqual(["EXPORT"]);
+    expect(focused().getAttribute("aria-labelledby")).toBe("export-title");
+  });
+
+  const linkChange = { id: "v", by: "TIN-HARBOUR", who: null, absent: false };
+  const onPage = () => {
+    const el = document.createElement("textarea");
+    document.body.appendChild(el);
+    el.focus();
+    return el;
+  };
+  const role = () => focused().getAttribute("role");
+
+  it("a request to remove someone or change the link is not answered by whoever is typing when it comes", async () => {
+    await live();
+    const typing = onPage();
+    await act(async () => events().onEvictPrompt!(linkChange));
+    // On Refuse, the next space ended the vote for the whole room.
+    expect(role()).toBe("alertdialog");
+    await press("Escape");
+    expect(dialogs()).toHaveLength(1);
+    const seen: (string | null)[] = [];
+    for (let i = 0; i < 5; i++) {
+      expect(await press("Tab")).toBe(false);
+      seen.push(focused().textContent);
+    }
+    expect(seen).toEqual(["Refuse", "Agree", "Remove someone", "Change link", "Refuse"]);
+    await act(async () => document.getElementById("evict-reject")!.click());
+    expect(fake.calls).toEqual(["respondToEviction REJECT"]);
+    expect(focused()).toBe(typing);
+  });
+
+  it("Escape in a request on top does not withdraw this tab's own shred under it", async () => {
+    await live();
+    button("Shred")!.focus();
+    const opener = focused();
+    await click("Shred");
+    expect(dialogs()).toEqual(["SHRED"]);
+    expect(role()).toBe("alertdialog");
+    await act(async () => events().onShredState("VOTING"));
+    await act(async () => events().onEvictPrompt!(linkChange));
+    expect(dialogs()).toHaveLength(2);
+    await press("Escape");
+    expect(dialogs()).toHaveLength(2);
+    expect(fake.calls).toEqual([]);
+    // Answered, the dialog under it has the keys again, and gives them back.
+    await act(async () => document.getElementById("evict-approve")!.click());
+    expect(dialogs()).toEqual(["SHRED"]);
+    expect(focused().getAttribute("aria-labelledby")).toBe("shred-title");
+    await press("Escape");
+    expect(fake.calls).toEqual(["respondToEviction APPROVE", "cancelShred"]);
+    expect(focused()).toBe(opener);
+  });
+
+  it("a dialog that opens under another does not take the keys from it, and gets them when that closes", async () => {
+    await live();
+    const typing = onPage();
+    await act(async () => events().onShredPrompt(request));
+    await act(async () => events().onEvictPrompt!(linkChange));
+    expect(focused().getAttribute("aria-labelledby")).toBe("vote-title");
+    await click("Reject");
+    expect(focused().getAttribute("aria-labelledby")).toBe("evict-vote-title");
+    await act(async () => document.getElementById("evict-reject")!.click());
+    expect(focused()).toBe(typing);
+  });
+
+  it("the notice with the new link, or with nothing to copy, puts no button under the next space", async () => {
+    for (const fragment of ["k=new", null]) {
+      await live();
+      const typing = onPage();
+      await act(async () => events().onReRooted!({ fragment, passphrase: null, fingerprint: "A-B", removed: null, removedAbsent: false }));
+      expect(focused().getAttribute("aria-labelledby")).toBe("reroot-title");
+      expect(document.getElementById(focused().getAttribute("aria-describedby")!)!.textContent).toMatch(/Send it to anyone|could not show the new one/);
+      await act(async () => document.getElementById("reroot-done")!.click());
+      expect(focused()).toBe(typing);
+      act(() => root!.unmount());
+      root = null;
+      document.body.innerHTML = "";
+    }
+  });
+
+  it("a second shred request does not find the focus on Approve", async () => {
+    await live();
+    await act(async () => events().onShredPrompt(request));
+    button("Approve")!.focus();
+    await act(async () => events().onShredPrompt({ requestId: "r2", initiatorPeerIdB64: "c" } as never));
+    expect(dialogs()).toEqual(["SHRED REQUESTED BY A PEER"]);
+    expect(role()).toBe("alertdialog");
+  });
+
+  it("says in every request and in the shred dialog what it is about, for a screen reader too", async () => {
+    const described = () =>
+      (focused().getAttribute("aria-describedby") ?? "").split(" ").map((id) => document.getElementById(id)?.textContent ?? "").join(" ");
+    await live();
+    await click("Shred");
+    expect(described()).toMatch(/You are the only one here.*it can take up to a minute/);
+    await press("Escape");
+    await act(async () => events().onShredPrompt(request));
+    expect(described()).toMatch(/destroys the shared copy/);
+  });
+
+  it("says why a shred failed in the dialog again, once the request is off the screen", async () => {
+    await live();
+    await act(async () => events().onShredPrompt(request));
+    await act(async () => events().onShredFailed!("offline"));
+    expect(dialogs()).toEqual(["SHRED"]);
+  });
+});
+
+describe("the editor's settings", () => {
+  it("keep Monaco from asking about unusual line ends in a dialog, which any member's paste could open for everyone", () => {
+    expect(MONACO_OPTIONS.unusualLineTerminators).toBe("off");
   });
 });
 

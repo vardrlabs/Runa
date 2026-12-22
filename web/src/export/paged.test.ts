@@ -40,6 +40,13 @@ describe("print density", () => {
     }
   });
 
+  it("lets words break anywhere only when it has to", () => {
+    // In a table that takes narrow columns down to a letter or two, so a
+    // document that fits without it is laid out without it.
+    expect(printCss("normal")).not.toContain("overflow-wrap: anywhere");
+    expect(printCss("normal", true)).toContain("overflow-wrap: anywhere");
+  });
+
   it("falls back to normal rather than emitting undefined for a bad value", () => {
     expect(printCss("nonsense" as ExportDensity)).toBe(printCss("normal"));
   });

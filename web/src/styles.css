@@ -500,6 +500,8 @@ button[aria-pressed="true"] {
   max-width: 480px;
   width: calc(100% - 32px);
 }
+/* It takes the focus when it opens; its buttons show theirs. */
+.modal:focus { outline: none; }
 .quorum-dial {
   font-family: var(--mono);
   font-size: 14px;

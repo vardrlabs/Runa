@@ -28,7 +28,17 @@ const DENSITY: Record<
   roomy: { body: "12.5pt", line: "1.7", mono: "11pt", margin: "1.9cm 2cm 2.3cm" },
 };
 
-export function printCss(density: ExportDensity): string {
+/// Added when the pages laid out without it lost something: words may break
+/// anywhere, in table cells too, and nested lists step in less. Not used from
+/// the start, because a table whose words may break anywhere lets its narrow
+/// columns go down to a letter or two, in documents that fit without it.
+const TIGHT = `
+.pagedjs_page { overflow-wrap: anywhere; }
+table { max-width: 100%; }
+li ul, li ol { padding-left: 1em; }
+`;
+
+export function printCss(density: ExportDensity, tight = false): string {
   const d = DENSITY[density] ?? DENSITY.normal;
   return `
 @page {
@@ -44,16 +54,18 @@ table, blockquote, figure, .katex-display, math[display="block"] { break-inside:
 h1, h2, h3, h4 { break-after: avoid; }
 p, li { orphans: 3; widows: 3; }
 a[href^="http"]::after { content: " (" attr(href) ")"; font-size: 0.8em; }
-.pagedjs_page { background: white; }
-`;
+.pagedjs_page { background: white; overflow-wrap: break-word; }
+${tight ? TIGHT : ""}`;
 }
 
 interface PagedPreviewer {
+  /// Holds the style elements it put in the page, and takes them out again.
+  polisher?: { destroy(): void };
   preview(
     content: string,
     styles: Array<string | { textContent: string }>,
     renderTo: Element | Document,
-  ): Promise<unknown>;
+  ): Promise<{ source?: Node } | undefined>;
 }
 
 interface PagedModule {
@@ -86,6 +98,70 @@ export const PREPARING_PDF_COPY = "Preparing the PDF...";
 /// document is not the reason.
 export const NOT_LOADED_PDF_COPY =
   "The part of RÚNA that draws documents hasn't loaded, so there is no PDF yet. Try again in a moment. Markdown export writes what is in the editor now.";
+
+/// Asked before printing pages that some of the document runs off.
+export const CUT_PDF_COPY =
+  "Some of this document doesn't fit on the pages, such as a table row taller than a page, so the PDF would leave part of it out. Markdown export has all of it. Do you want the PDF anyway?";
+
+/// Whether the pages leave out anything of `source`, the document they were
+/// laid out from. A page cuts off whatever runs over its edge, without a word:
+/// a table row taller than the page, or something too wide to wrap.
+///
+/// pagedjs often leaves on a page what it then moved to the next, so being off
+/// the paper is not enough. Every copy of an element carries the same
+/// `data-ref`, and what is off one page counts only when no copy that is
+/// wholly on its paper has it.
+export function leavesTextOut(host: Element, source?: Node): boolean {
+  const letters = (n: Node): number => (n.textContent ?? "").replace(/\s/g, "").length;
+  if (source && letters(host) < letters(source)) return true;
+
+  const shown = new Map<string, string[]>();
+  const off: Array<{ ref: string; text: string }> = [];
+  const note = (ref: string, text: string, cut: string | null): void => {
+    if (cut !== null) off.push({ ref, text: cut.trim() });
+    else if (shown.has(ref)) shown.get(ref)!.push(text);
+    else shown.set(ref, [text]);
+  };
+  const refOf = (el: Element | null): string => el?.getAttribute("data-ref") ?? "";
+
+  const range = document.createRange();
+  for (const page of host.querySelectorAll(".pagedjs_pagebox")) {
+    const paper = page.getBoundingClientRect();
+    // A pixel for rounding.
+    const isOff = (r: DOMRect): boolean =>
+      r.width > 0 &&
+      r.height > 0 &&
+      (r.right > paper.right + 1 || r.bottom > paper.bottom + 1 || r.left < paper.left - 1 || r.top < paper.top - 1);
+    const anyOff = (of: Element | Range): boolean => [...of.getClientRects()].some(isOff);
+    for (const content of page.querySelectorAll(".pagedjs_page_content")) {
+      // The boxes of pictures, and of links, whose address is printed after
+      // them. Not of a table or a list, which can reach past the edge with
+      // nothing in it there, nor of a link that is its own address.
+      for (const el of content.querySelectorAll("img, a")) {
+        if (el.localName === "a" && el.textContent?.includes(el.getAttribute("href") ?? "")) continue;
+        note(`box of ${refOf(el)}`, "", anyOff(el) ? "" : null);
+      }
+      const texts = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+      for (let n = texts.nextNode(); n; n = texts.nextNode()) {
+        const text = n.nodeValue ?? "";
+        if (!text.trim()) continue;
+        range.selectNodeContents(n);
+        if (!anyOff(range)) {
+          note(refOf(n.parentElement), text, null);
+          continue;
+        }
+        let from = 0;
+        for (; from < text.length - 1; from++) {
+          range.setStart(n, from);
+          range.setEnd(n, from + 1);
+          if (anyOff(range)) break;
+        }
+        note(refOf(n.parentElement), text, text.slice(from));
+      }
+    }
+  }
+  return off.some(({ ref, text }) => !shown.get(ref)?.some((t) => t.includes(text)));
+}
 
 let exportRunning = false;
 
@@ -128,6 +204,7 @@ export async function exportPdf(
   document.body.append(status);
 
   let host: HTMLElement | null = null;
+  let previewer: PagedPreviewer | null = null;
   let refusal: string | null = null;
   try {
     const outcome = await draw(source);
@@ -140,11 +217,19 @@ export async function exportPdf(
       host = pagesHost();
       document.body.append(host);
       let laidOut = false;
+      let cut = false;
       try {
         const { Previewer } = await loadPaged();
         if (!Previewer) throw new Error("pagedjs Previewer unavailable");
-        await new Previewer().preview(outcome.html, [{ textContent: printCss(density) }], host);
-        await new Promise((r) => setTimeout(r, 250));
+        for (const tight of [false, true]) {
+          previewer?.polisher?.destroy();
+          host.replaceChildren();
+          previewer = new Previewer();
+          const laid = await previewer.preview(outcome.html, [{ textContent: printCss(density, tight) }], host);
+          await new Promise((r) => setTimeout(r, 250));
+          cut = leavesTextOut(host, laid?.source);
+          if (!cut) break;
+        }
         laidOut = true;
       } catch {
         // Whatever pages there are may be missing the end of the document,
@@ -153,8 +238,10 @@ export async function exportPdf(
       }
       if (laidOut) {
         status.remove();
-        window.print();
-        await new Promise((r) => setTimeout(r, 400));
+        if (!cut || window.confirm(CUT_PDF_COPY)) {
+          window.print();
+          await new Promise((r) => setTimeout(r, 400));
+        }
       }
     }
   } catch {
@@ -164,6 +251,8 @@ export async function exportPdf(
     // links, on the page for good.
     status.remove();
     host?.remove();
+    // Or this export's styles would still apply to the next one's pages.
+    previewer?.polisher?.destroy();
     document.body.classList.remove("paged-mode");
     exportRunning = false;
   }
