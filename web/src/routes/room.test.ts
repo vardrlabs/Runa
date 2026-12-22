@@ -327,4 +327,42 @@ describe("the countdown", () => {
     expect(banners().some((b) => b.includes("This room expires in"))).toBe(true);
     for (const label of ["Extend +30m", "Shred now"]) expect(buttons()).not.toContain(label);
   });
+
+  it("says after a restart that ends the room that this tab still has the text", async () => {
+    await live();
+    await act(async () => events().onServerRestart(-1, false));
+    expect(page()).toContain("this room ends with it. Export what you need from this tab now.");
+    expect(page()).not.toContain("is gone");
+  });
+});
+
+describe("the passphrase page", () => {
+  const enter = async (resolve: () => Promise<Response>) => {
+    // The page looks the name up by itself first; that answer is not the one
+    // under test.
+    let calls = 0;
+    vi.stubGlobal("fetch", () => (calls++ === 0 ? Promise.reject(new Error("offline")) : resolve()));
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => root!.render(createElement(Room, { name: "standup" })));
+    await click("Enter room");
+    await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+  };
+
+  it("does not call a passphrase wrong that was never tried", async () => {
+    await enter(() => Promise.reject(new Error("offline")));
+    expect(page()).toContain("The server did not answer, so the passphrase was not tried.");
+    expect(button("Enter room")?.disabled).toBe(false);
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response(null, { status: 429 })));
+    await click("Enter room");
+    await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+    expect(page()).toContain("too many requests from your network");
+    expect(page()).not.toContain("did not answer");
+  });
+
+  it("still says so when the server knows no such room", async () => {
+    await enter(() => Promise.resolve(new Response(JSON.stringify({ found: false }), { status: 200 })));
+    expect(page()).toContain("no longer exists");
+  });
 });

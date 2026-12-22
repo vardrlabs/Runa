@@ -43,7 +43,8 @@ export type DivergenceAction = "none" | "repair" | "warn" | "clear";
 /// replaces the room with the "this room is gone" screen; "reload" keeps the
 /// editor and its text where they are, read-only, and asks for a reload.
 /// The same mapping as 0.5.6, so both versions answer 4016 alike.
-export function socketErrorAction(code: number): "unavailable" | "reload" | "history-full" | "watch" {
+export function socketErrorAction(code: number): "unavailable" | "reload" | "history-full" | "room-full" | "watch" {
+  if (code === 4003) return "room-full";
   if (code === RELOAD_REQUIRED) return "reload";
   if (code === 4001 || code === 4010 || code === 4011) return "unavailable";
   if (code === 4004) return "history-full";
@@ -780,6 +781,15 @@ export class Session {
           if (action === "unavailable") {
             socket.stopReconnecting();
             events.onRoomUnavailable(code);
+            return;
+          }
+          if (action === "room-full") {
+            // Cleared by the next JOIN_ACK. Through 0.5.6 the page stayed on
+            // "connecting", or in the room with a cold dot, and gave no reason.
+            events.onConnectionRefused(
+              "This room is full: as many people as it can hold are connected. " +
+                "This tab keeps trying, and nothing you write here reaches the others until it gets in.",
+            );
             return;
           }
           if (action === "history-full") {
@@ -2059,6 +2069,13 @@ export class Session {
   private repairAttemptedAt = 0;
 
   private evaluateDivergence(): void {
+    // Out of the room, what the others last reported is old, and there is
+    // nobody to ask for a repair. One asked for before counts for nothing, so
+    // back in the room the first answer to a disagreement is to ask again.
+    if (!this.socket.isConnected) {
+      if (!this.divergenceReported) this.repairAttemptedAt = 0;
+      return;
+    }
     if (Date.now() - this.lastDocChangeAt < DIVERGENCE_QUIET_MS) return;
     const counts = this.awareness?.foreignHashCounts();
     const reporters = counts ? [...counts.values()].reduce((a, b) => a + b, 0) : 0;

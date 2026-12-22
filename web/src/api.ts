@@ -20,6 +20,10 @@ export interface CreateRoomResponse {
 /// How long a restart ticket's presentation may wait for an answer.
 export const RESTORE_TIMEOUT_MS = 8_000;
 
+/// How long a name lookup may. Without a limit the passphrase page stayed on
+/// "Deriving keys…" for minutes when the server did not answer.
+export const RESOLVE_TIMEOUT_MS = 15_000;
+
 export class Api {
   constructor(private baseUrl: string) {}
 
@@ -31,11 +35,18 @@ export class Api {
   }
 
   async resolveName(name: string): Promise<{ found: boolean; name?: string; room_id?: string; requires_auth?: boolean; kdf?: RoomMeta["kdf"] }> {
-    const res = await fetch(`${this.baseUrl}/api/names/resolve`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name }),
-    });
+    const limit = timeLimit(RESOLVE_TIMEOUT_MS);
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}/api/names/resolve`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name }),
+        signal: limit.signal,
+      });
+    } finally {
+      limit.done();
+    }
     if (res.status === 429) throw new ApiError("RATE_LIMITED");
     if (res.status === 400) throw new ApiError("NAME_INVALID");
     if (!res.ok) throw new ApiError("RESOLVE_FAILED");

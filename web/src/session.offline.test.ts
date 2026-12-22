@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as cbor2 from "cbor2";
 import * as Y from "yjs";
-import { Session, type SessionConfig, type SessionEvents } from "./session";
+import { Session, UNSENT_TEXT, type SessionConfig, type SessionEvents } from "./session";
 import { FrameCipher } from "./crypto/aead";
 import { generateIdentity } from "./crypto/identity";
 import { wrapWithLengthAndPad } from "./doc/ydoc";
@@ -594,6 +594,59 @@ describe("a removal or link change in the first minute after a restart (audit A5
     } finally {
       clock.mockRestore();
     }
+  });
+});
+
+describe("what the page is told while the room does not have this tab's edits (audit A1, A8)", () => {
+  it("says it once until more is written, and takes it back once the room has them", async () => {
+    const { session, seen } = await open();
+    await join(session);
+    const s = session as unknown as { sayUnsent(t: string): void; unsentSettled(): void };
+    lastWS().deliver(server(FT.ERROR, { code: 4004 }));
+    s.sayUnsent(UNSENT_TEXT);
+    expect(seen.pressure).toEqual([UNSENT_TEXT]);
+    session.doc.setInitialContent("more");
+    await session.doc.flush();
+    lastWS().deliver(server(FT.ERROR, { code: 4004 }));
+    expect(seen.pressure).toEqual([UNSENT_TEXT, UNSENT_TEXT]);
+    expect(seen.tempers.at(-1)).toBe("WATCH");
+    s.unsentSettled();
+    s.unsentSettled();
+    expect(seen.tempers.at(-1)).toBe("SECURE");
+    expect(seen.pressure).toEqual([UNSENT_TEXT, UNSENT_TEXT, null]);
+  });
+
+  it("says that the room is full of people, until it gets in", async () => {
+    const { session, seen } = await open();
+    const ws = lastWS();
+    ws.open();
+    ws.deliver(server(FT.ERROR, { code: 4003 }));
+    ws.serverClose(4003);
+    expect(seen.refused.at(-1)).toContain("This room is full: as many people as it can hold");
+    expect(seen.unavailable).toEqual([]);
+    await waitFor(() => expect(FakeWS.all.length).toBe(2));
+    await join(session);
+    expect(seen.refused.at(-1)).toBeNull();
+  });
+
+  it("does not call an offline copy different after a resync it could not ask for", async () => {
+    const { session, seen } = await open();
+    const ws = await join(session);
+    const s = session as unknown as { awareness: object; ownHash: string; lastDocChangeAt: number; repairAttemptedAt: number; evaluateDivergence(): void };
+    s.awareness = { foreignHashCounts: () => new Map([["other", 2]]), dispose() {}, broadcastCursor: async () => {} };
+    s.ownHash = "mine";
+    s.lastDocChangeAt = 0;
+    s.repairAttemptedAt = 1;
+    ws.serverClose(1006);
+    s.evaluateDivergence();
+    expect(seen.diverged).toEqual([]);
+    // Back in the room it asks again before it says anything.
+    await waitFor(() => expect(FakeWS.all.length).toBe(2));
+    await join(session, [], {}, OTHER);
+    s.lastDocChangeAt = 0;
+    s.evaluateDivergence();
+    expect(seen.diverged).toEqual([]);
+    expect(s.repairAttemptedAt).toBeGreaterThan(1);
   });
 });
 

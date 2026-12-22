@@ -48,7 +48,7 @@ import {
   parseFragment,
   passphraseMaterial,
 } from "../keys-session";
-import { Api } from "../api";
+import { Api, ApiError } from "../api";
 import { PreviewRenderer, createPreviewWorker, type PreviewOutcome } from "../render/preview";
 import { debounceWithCeiling, type Debouncer } from "../render/debounce";
 import { type TemperState } from "../ui/temper";
@@ -882,8 +882,20 @@ function JoinableRoom(props: RoomProps) {
         <PassphraseGate
         name={props.name!}
         onSubmit={async (passphrase) => {
-          const resolved = await api.resolveName(props.name!).catch(() => null);
-          if (!resolved?.found || !resolved.kdf || !resolved.room_id) {
+          let resolved: Awaited<ReturnType<typeof api.resolveName>>;
+          try {
+            resolved = await api.resolveName(props.name!);
+          } catch (e) {
+            const code = e instanceof ApiError ? e.code : "";
+            // Not a name any room can have.
+            if (code === "NAME_INVALID") {
+              setPhase({ kind: "auth-failed" });
+              return;
+            }
+            // Nothing was learned about the passphrase or the room.
+            return code === "RATE_LIMITED" ? NAME_LOOKUP_BUSY : NAME_LOOKUP_FAILED;
+          }
+          if (!resolved.found || !resolved.kdf || !resolved.room_id) {
             setPhase({ kind: "auth-failed" });
             return;
           }
@@ -1610,7 +1622,14 @@ const STRANDED_KEEP =
 const LIMIT_COPY =
   "This destroys the shared copy and the keys. It cannot reach copies other people already made.";
 
-function PassphraseGate({ name, onSubmit }: { name: string; onSubmit(p: string): Promise<void> }) {
+/// Said when a shared room's passphrase was not tried.
+const NAME_LOOKUP_FAILED = "The server did not answer, so the passphrase was not tried. Try again in a moment.";
+const NAME_LOOKUP_BUSY =
+  "The server has had too many requests from your network, so the passphrase was not tried. Try again in a minute.";
+
+/// `onSubmit` resolves to a sentence when the passphrase was not tried.
+function PassphraseGate({ name, onSubmit }: { name: string; onSubmit(p: string): Promise<string | void> }) {
+  const [problem, setProblem] = useState<string | null>(null);
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   return (
@@ -1623,9 +1642,12 @@ function PassphraseGate({ name, onSubmit }: { name: string; onSubmit(p: string):
           e.preventDefault();
           if (busy) return;
           setBusy(true);
+          setProblem(null);
           // Without the reset the button stays stuck on "Deriving keys…" for
           // any path that returns without replacing this component.
-          void onSubmit(value).finally(() => setBusy(false));
+          void onSubmit(value)
+            .then((said) => setProblem(said ?? null))
+            .finally(() => setBusy(false));
         }}
       >
         <div className="field">
@@ -1635,6 +1657,11 @@ function PassphraseGate({ name, onSubmit }: { name: string; onSubmit(p: string):
           <input id="pp" type="password" autoComplete="off" value={value} onChange={(e) => setValue(e.target.value)} />
         </div>
         <button disabled={busy}>{busy ? "Deriving keys…" : "Enter room"}</button>
+        {problem && (
+          <p className="error-text" role="alert">
+            {problem}
+          </p>
+        )}
       </form>
     </main>
   );
@@ -1651,7 +1678,8 @@ function restartMessage(msLeft: number, handover: boolean): string {
     const time = `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
     return `This server restarts in ${time} to update. Keep this tab open and your room carries over to the new version. Export if you want your own copy.`;
   }
-  if (msLeft <= 0) return "The server is restarting now. Anything not exported from this room is gone.";
+  // The tab still has the text, for about a minute (`ROOM_AWAITED`).
+  if (msLeft <= 0) return "The server is restarting now, and this room ends with it. Export what you need from this tab now.";
   const total = Math.ceil(msLeft / 1000);
   const time = `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
   return `This server restarts in ${time} to update. Rooms live only in memory, so this room and everything in it will be gone. Export your work now.`;
