@@ -1766,6 +1766,10 @@ export const MONACO_OPTIONS = {
   contextmenu: true,
   quickSuggestions: false,
   wordBasedSuggestions: "off",
+  // Monaco otherwise asks about U+2028 and U+2029 in a browser dialog that
+  // names no document and stops the page, in every member's tab, whoever
+  // wrote them. They are ordinary characters here and stay as written.
+  unusualLineTerminators: "off",
   "semanticHighlighting.enabled": false,
   accessibilitySupport: "auto",
   spellcheck: false,

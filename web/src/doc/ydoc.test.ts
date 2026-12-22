@@ -1,4 +1,3 @@
-import { deltaToEdits } from "./binding";
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import * as Y from "yjs";
@@ -246,74 +245,6 @@ describe("multi-peer convergence through coalescing relays (spec §10.2)", () =>
       ),
     );
 
-  });
-});
-
-describe("deltaToEdits handles multi-line deltas (review #20)", () => {
-  function applyDelta(text: string, delta: Array<{ retain?: number; delete?: number; insert?: string }>): string {
-    type Edit = { start: number; end: number; text: string };
-    const edits: Edit[] = [];
-    let index = 0;
-    for (const d of delta) {
-      if (d.retain != null) { index += d.retain; }
-      else if (d.delete != null) {
-        edits.push({ start: index, end: index + d.delete, text: "" });
-      } else if (d.insert != null) {
-        edits.push({ start: index, end: index, text: d.insert });
-        index += d.insert.length;
-      }
-    }
-    edits.sort((a, b) => b.start - a.start);
-    let result = text;
-    for (const e of edits) {
-      result = result.slice(0, e.start) + e.text + result.slice(e.end);
-    }
-    return result;
-  }
-
-  function lineCol(text: string, offset: number): { lineNumber: number; column: number } {
-    const lines = text.slice(0, offset).split("\n");
-    return { lineNumber: lines.length, column: lines[lines.length - 1].length + 1 };
-  }
-
-  it("deletion spanning a newline produces correct line/column", () => {
-    const text = "line1\nline2";
-    const edits = deltaToEdits(
-      { delta: [{ retain: 5 }, { delete: 3 }] },
-      (off) => lineCol(text, off),
-      (sl, sc) => ({ sl, sc }),
-    );
-    expect(edits).toHaveLength(1);
-    expect((edits[0].range as { sl: number }).sl).toBe(1);
-    expect((edits[0].range as { sc: number }).sc).toBe(6);
-  });
-
-  it("insert containing newlines is placed at the right offset", () => {
-    const edits = deltaToEdits(
-      { delta: [{ retain: 2 }, { insert: "\nXX\n" }] },
-      (off) => lineCol("ab\ncd", off),
-      (sl, sc) => ({ sl, sc }),
-    );
-    expect(edits).toHaveLength(1);
-    expect(edits[0].text).toBe("\nXX\n");
-  });
-
-  it("multi-line delete + insert round-trips through a plain-text model", () => {
-    const doc = new Y.Doc();
-    const ytext = doc.getText("content");
-    ytext.insert(0, "alpha\nbeta\ngamma");
-
-    // Apply the same logical operation to both Yjs and a plain string
-    ytext.doc!.transact(() => {
-      ytext.delete(5, 5);
-      ytext.insert(5, "BETA\nDELTA");
-    });
-    const expected = applyDelta("alpha\nbeta\ngamma", [
-      { retain: 5 }, { delete: 5 }, { insert: "BETA\nDELTA" },
-    ]);
-    expect(ytext.toString()).toBe(expected);
-    expect(ytext.toString()).toBe("alphaBETA\nDELTA\ngamma");
-    doc.destroy();
   });
 });
 

@@ -56,7 +56,7 @@ vi.mock("../session", async (importOriginal) => {
   };
 });
 
-const { Room } = await import("./Room");
+const { MONACO_OPTIONS, Room } = await import("./Room");
 
 let root: Root | null = null;
 
@@ -218,6 +218,12 @@ describe("a document not saved under the new link yet (audit SC-1)", () => {
     expect(banners().some((b) => b.includes("may look empty or incomplete"))).toBe(true);
     await act(async () => events().onEarlierMissing?.(false));
     expect(banners().some((b) => b.includes("may look empty or incomplete"))).toBe(false);
+  });
+});
+
+describe("the editor's settings", () => {
+  it("keep Monaco from asking about unusual line ends in a dialog, which any member's paste could open for everyone", () => {
+    expect(MONACO_OPTIONS.unusualLineTerminators).toBe("off");
   });
 });
 
