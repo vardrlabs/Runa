@@ -1772,7 +1772,7 @@ impl Room {
     /// envelope. Returns the new epoch.
     ///
     /// With a restart key, in a room that has had a ticket that could still
-    /// be presented (`ticket_outstanding`), every peer that gets the commit
+    /// be presented (`ticket_outstanding`), every voter that gets the commit
     /// is then handed a ticket for the room's new state, issued now and
     /// newer than any before it (audit T1). Whoever the commit removed may
     /// hold an older ticket, from the restart that brought the room back,
@@ -1850,8 +1850,14 @@ impl Room {
                 continue;
             }
             // A must-have like the commit itself: a peer that cannot take it
-            // is dropped, and rejoins with the new way in it now holds.
-            if ticket.as_ref().is_some_and(|t| p.tx.try_send(t.clone()).is_err()) {
+            // is dropped, and rejoins with the new way in it now holds. For
+            // the voters only: the ticket holds the new verifier and salt,
+            // and the voters are who the commit gives the new way in to. A
+            // connection that arrived during the vote is not one of them, and
+            // may be a second one of the person being removed (Mythos audit,
+            // MR-3).
+            let asked = r.voters.iter().any(|(id, _)| *id == p.peer_id);
+            if asked && ticket.as_ref().is_some_and(|t| p.tx.try_send(t.clone()).is_err()) {
                 backlogged.push(p.peer_id);
             }
         }
@@ -5612,5 +5618,40 @@ mod carry_over_tests {
         assert_eq!(r.commit_eviction(&rr, t + secs(61), &frame, m, &none, &none, None), Err(Refusal::NoOpenRequest));
         assert!(r.note_evict_request_at(m, t + secs(61)));
         assert_eq!(r.commit_eviction(&rr, t + secs(62), &frame, m, &none, &none, None), Ok(2));
+    }
+
+    /// Mythos audit MR-3. The ticket a commit hands out holds the new link's
+    /// verifier and salt, which for a shared room is enough to guess the new
+    /// passphrase offline. Only the people who approved are given the new way
+    /// in, so only they get the ticket: not a second connection the person
+    /// being removed opened under the old link once they saw the vote start.
+    #[test]
+    fn the_ticket_after_a_commit_goes_to_its_voters_only() {
+        const KEY: crate::runar::ticket::RestartKey = crate::runar::ticket::RestartKey([0x42; 32]);
+        let reg = RoomRegistry::new();
+        let r = restored(&reg, unix_now());
+        let t = Instant::now() + CARRY_OVER_WINDOW;
+        let (a, _, mut rx_a) = connect_with(&r, 1 << 20);
+        let (b, _, mut rx_b) = connect_with(&r, 1 << 20);
+        assert!(r.note_evict_request_at(a, t));
+        let (_late, _, mut rx_late) = connect_with(&r, 1 << 20);
+        let voters = vec![(a, vec![1u8; 32]), (b, vec![1u8; 32])];
+        let verifier = crate::heimdall::verifier::hash_auth_key(&[0xB2; 32]);
+        let rr = ReRoot { at_epoch: 0, root: 0, target: None, voters, verifier, salt: test_salt(), config_blob: None };
+        let mut commit = vec![0x52, 0x55, 1, crate::bifrost::frame::FT_EVICT_COMMIT];
+        commit.extend_from_slice(&[0; 40]);
+        let none = Bytes::new();
+        assert_eq!(r.commit_eviction(&rr, t, &Bytes::from(commit), a, &none, &none, Some(&KEY)), Ok(1));
+        let types = |rx: &mut mpsc::Receiver<Bytes>| {
+            let mut got = Vec::new();
+            while let Ok(f) = rx.try_recv() {
+                got.push(f[3]);
+            }
+            got
+        };
+        use crate::bifrost::frame::{FT_EVICT_COMMIT, FT_RESTART_TICKET};
+        assert_eq!(types(&mut rx_a), [FT_EVICT_COMMIT, FT_RESTART_TICKET]);
+        assert_eq!(types(&mut rx_b), [FT_EVICT_COMMIT, FT_RESTART_TICKET]);
+        assert_eq!(types(&mut rx_late), [FT_EVICT_COMMIT], "someone who was not asked was handed the ticket");
     }
 }

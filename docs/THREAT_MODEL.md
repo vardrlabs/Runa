@@ -775,9 +775,13 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   and Argon2id parameters, so for a shared room it also lets whoever holds it
   guess the passphrase offline, at Argon2id's cost per guess, where guessing
   online is held to a few tries a minute. A passphrase of the strength the
-  page asks for still holds against that, and only members are handed
-  tickets, which their pages keep in memory and send only to the server they
-  came from, but a weak passphrase does not.
+  page asks for still holds against that, and only people in the room are
+  handed tickets, which their pages keep in memory and send only to the
+  server they came from, but a weak passphrase does not. After a removal or a
+  change of passphrase only the people who approved it get the ticket for the
+  new one. Someone who joined during that vote with the old passphrase, and
+  stays connected without the new one until the server next stops, is still
+  handed a ticket then, like everyone in the room.
 - **It cannot undo a shred, except across two restarts inside ten minutes,
   and then only as an empty room.** Tickets are issued when the process
   stops, only for rooms still alive at that moment, so a room shredded before
@@ -807,7 +811,7 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   would still let them in. A person removed from a room (amendment K) may
   still hold a ticket from before the removal, from the restart that brought
   the room back. So when a removal or a link change lands in a room that has
-  had a ticket in the last ten minutes, the server hands everyone who stayed a
+  had a ticket in the last ten minutes, the server hands everyone who approved it a
   ticket for the room's new state at once, newer than any the room had
   before, crash or no crash (audit T1, December 2026). Before that fix, a
   crash after the removal left the removed person's ticket the newest one: it

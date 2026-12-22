@@ -773,8 +773,11 @@ members had shredded.
 - After a commit (amendment K: a removal or a link change), in a room that
   has had a ticket issued in the last ten minutes plus a minute for clock
   skew (the one it was restored from, or one issued since), the server sends
-  every peer that gets the commit a RESTART_TICKET for the room's new state
-  right behind it (audit T1, December 2026). This is not a handover: the
+  every member who approved it a RESTART_TICKET for the room's new state
+  right behind it (audit T1, December 2026). A connection that arrived during
+  the vote gets the commit and no ticket: it was not given the new link, and
+  the ticket holds the new verifier and salt, which are enough to guess a
+  passphrase offline (audit MR-3). This is not a handover: the
   connection stays open, and the room keeps moving. A client takes it like
   any other ticket, keeps it across a JOIN_ACK with the same `log_id`, and
   presents it before its next JOIN as above, so after a crash the members
