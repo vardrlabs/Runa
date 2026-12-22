@@ -546,6 +546,18 @@ window were lost, and nothing noticed.
   client abandons it without waiting for the browser to agree. Yjs discards
   what it already holds, so resending something that did arrive costs log
   space and nothing else.
+- An update the log refused is not sent again as it was, and nothing written
+  after it is sent on its own: it builds on the refused one, so the log would
+  store it and nobody could apply it. (Through 0.5.6 it was sent, and nothing
+  that tab wrote reached anyone again.) Ten seconds later, with up to a fifth
+  more so that the tabs of a full room do not all try at once, the client sends
+  one update with everything the log is missing from its copy as it is then,
+  without the rest of the document. Each refusal doubles the wait, up to two
+  minutes. A reconnect does not cut it short. One that takes several frames
+  leaves parts in the log when it is refused, so it is tried again only after
+  five minutes, and after three such refusals only once it is at most half the
+  size of the smallest one refused. In Steady mode it leaves on a tick like any
+  edit.
 - No encrypted frame is sent before JOIN_ACK. Until then the client does not
   know the peer id that receivers bind into the AAD, so anything it sent would
   be rejected by every peer while the server stored it regardless.

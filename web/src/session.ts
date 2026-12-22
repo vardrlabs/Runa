@@ -83,6 +83,15 @@ export function stopsOnReloadNotice(kind: "none" | "absolute" | "idle"): boolean
   return kind === "idle";
 }
 
+/// What the page says while the room's log has refused something this tab
+/// wrote, and when that is too large to be sent again as it is.
+export const UNSENT_TEXT =
+  "This room is full and your latest edits did not reach anyone. This tab goes on trying to send them, " +
+  "and this notice goes away once it has. Copy your work out in case it can't.";
+export const UNSENDABLE_TEXT =
+  "Something you added is too large for the space this room has left, so nobody else has it, or anything you wrote after it. " +
+  "If you take it out, this tab sends the rest. Otherwise copy your work out and start a new room.";
+
 /// What to do about a disagreement, given what has already been tried.
 ///
 /// The warning used to be the whole response: it appeared and sat there, and
@@ -362,8 +371,9 @@ export interface SessionEvents {
   /// A shred this person asked for or agreed to did not happen here, and why.
   /// Nothing was wiped.
   onShredFailed?(why: ShredFailure): void;
-  /// Edits are no longer reaching other people, or soon will not be.
-  onHistoryPressure(message: string): void;
+  /// Edits are no longer reaching other people, or soon will not be. Null
+  /// once the room has everything this tab wrote again.
+  onHistoryPressure(message: string | null): void;
   /// Raised with true when this copy is genuinely behind or ahead of an
   /// agreed-upon document, and with false when that resolves. It must be able
   /// to clear: a warning that latches on the first transient mismatch is
@@ -655,6 +665,11 @@ export class Session {
       kx: { publicKeyRaw: kx.publicKeyRaw, sig: kxSig },
       insecureAllowed: cfg.insecureAllowed,
       compactUpdates: mergeWrapped,
+      refusedUpdates: {
+        note: (wrapped) => doc.noteRefused(wrapped),
+        asOne: (minBytes): Uint8Array => doc.refusedAsOne(minBytes),
+        clear: () => doc.clearRefused(),
+      },
       // A ticket from a restart close goes to the server before the next
       // JOIN, so the newest stop's ticket wins even when an older one's way
       // in still opens the room (audit S6). `carryOver` still handles a 4001.
@@ -693,6 +708,8 @@ export class Session {
               ? "Your network already has as many connections to this server as one address may. Retrying…"
               : "This server is at its connection limit. Retrying…",
           ),
+        onRepaired: () => sessionRef?.unsentSettled(),
+        onUnsendable: () => sessionRef?.sayUnsent(UNSENDABLE_TEXT),
         onDocUpdate: (sender, envelope) =>
           sessionRef?.handleRemoteUpdate(envelope) ?? void sender,
         onSnapshot: (sender, covers, blob, epoch) => sessionRef?.handleSnapshot(sender, covers, blob, epoch),
@@ -755,16 +772,14 @@ export class Session {
             // The room's history is full, so this edit was neither stored nor
             // relayed. Nobody else saw it. A colour change is not enough
             // warning for silent data loss.
-            events.onHistoryPressure(
-              "This room is full and your latest edits did not reach anyone. " +
-                "Copy your work out and start a new room.",
-            );
+            sessionRef?.sayUnsent(UNSENT_TEXT);
           }
           events.onTemper("WATCH");
         },
         onEpochStale: () => events.onTemper("WATCH"),
         onSnapshotTooLarge: () => {
           if (sessionRef?.rootTooLarge()) return;
+          if (sessionRef) sessionRef.unsentShown = false;
           events.onHistoryPressure(
             "This document has grown too large to compact its edit history. " +
               "Editing still works, but consider splitting it across rooms.",
@@ -777,7 +792,10 @@ export class Session {
     const doc = new RunaDoc({
       transport: {
         sendUpdate: async (wrapped) => {
-          sessionRef?.refreshActivity();
+          if (sessionRef) {
+            sessionRef.refreshActivity();
+            sessionRef.wroteSinceUnsent = true;
+          }
           await socket.sendUpdate(wrapped);
         },
         sendSnapshot: async (state, covers, offered) => socket.sendSnapshot(state, covers, offered),
@@ -872,6 +890,30 @@ export class Session {
   /// merged update, and one large edit as several parts.
   noteUpdatesStored(count: number): void {
     this.doc.noteStored(count);
+  }
+
+  /// The page's notice, if this tab raised one, is that something it wrote has
+  /// not reached the room.
+  private unsentShown = false;
+  /// Something was written since that was last said.
+  private wroteSinceUnsent = false;
+
+  /// Says that the room does not have what this tab wrote. Every try the log
+  /// refuses comes through here, for as long as it is full, so someone who
+  /// has read and dismissed it is told again only once they have written more.
+  private sayUnsent(text: string): void {
+    if (this.unsentShown && !this.wroteSinceUnsent) return;
+    this.unsentShown = true;
+    this.wroteSinceUnsent = false;
+    this.events.onHistoryPressure(text);
+  }
+
+  /// The room has everything this tab wrote again.
+  private unsentSettled(): void {
+    if (!this.unsentShown) return;
+    this.unsentShown = false;
+    this.events.onHistoryPressure(null);
+    if (this.socket.isConnected && !this.keyStatus.alarming()) this.events.onTemper("SECURE");
   }
 
   /// A join refused as "no such room" while holding a restart ticket is the

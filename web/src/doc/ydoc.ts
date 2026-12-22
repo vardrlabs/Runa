@@ -162,6 +162,53 @@ export class RunaDoc {
     await this.opts.transport.sendUpdate(wrapWithLengthAndPad(merged, 256, this.minPad));
   }
 
+  /// What the room's log refused of this copy: for each author, the first of
+  /// their operations in it. Later ones by the same author count as missing
+  /// too, since they build on it.
+  private refusedFrom = new Map<number, number>();
+
+  /// The log refused this update of ours, or it was never sent because it
+  /// builds on one that was refused.
+  noteRefused(wrapped: Uint8Array): void {
+    for (const [client, clock] of Y.parseUpdateMeta(unwrapLengthPrefix(wrapped)).from) {
+      this.refusedFrom.set(client, Math.min(clock, this.refusedFrom.get(client) ?? clock));
+    }
+  }
+
+  /// The log has everything of this copy again.
+  clearRefused(): void {
+    this.refusedFrom.clear();
+  }
+
+  /// Everything the log refused, as this copy has it now, in one update.
+  ///
+  /// Not the refused updates themselves: a paste that was too large and then
+  /// deleted is still whole in those, and is a few bytes here. Not the whole
+  /// document either: the log has the rest of it, and one lost keystroke must
+  /// not cost a room at its limit another copy of everything. A deletion has
+  /// no operation of its own to count from, but Yjs puts every deletion it
+  /// knows into every such update, so those are never missed.
+  refusedAsOne(minBytes = 0): Uint8Array {
+    const have = Y.decodeStateVector(Y.encodeStateVector(this.ydoc));
+    for (const [client, clock] of this.refusedFrom) {
+      const held = have.get(client);
+      if (held !== undefined) have.set(client, Math.min(held, clock));
+    }
+    // Yjs also adds updates it could not apply yet, which are other people's:
+    // the log has them already, and a member could park a megabyte there to
+    // make this too large to send.
+    const store = this.ydoc.store;
+    const { pendingStructs, pendingDs } = store;
+    store.pendingStructs = null;
+    store.pendingDs = null;
+    try {
+      return wrapWithLengthAndPad(Y.encodeStateAsUpdate(this.ydoc, Y.encodeStateVector(have)), 256, minBytes);
+    } finally {
+      store.pendingStructs = pendingStructs;
+      store.pendingDs = pendingDs;
+    }
+  }
+
   applyRemote(wrapped: Uint8Array): void {
     Y.applyUpdate(this.ydoc, unwrapLengthPrefix(wrapped), "remote");
   }
