@@ -60,8 +60,12 @@ jobs:
   # A multi-arch image is what makes `docker run ghcr.io/...` a real
   # instruction rather than an aspiration. arm64 matters: the cheapest hosts
   # people will actually deploy this on are ARM.
+  #
+  # It waits for the binaries to build and be signed, because its push moves
+  # :latest at once: side by side, a failed build left :latest on a version
+  # with no release.
   image:
-    needs: release-gate
+    needs: [release-gate, build-release]
     # Final releases only. A pre-release never moves :latest, and building an
     # arm64 image under emulation is the slowest job in this pipeline, spent on
     # a tag whose purpose is to find out whether the release works.
