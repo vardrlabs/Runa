@@ -73,7 +73,7 @@ Error codes: 4001 AUTH_FAILED · 4002 RATE_LIMITED · 4003 ROOM_FULL ·
 4004 FRAME_TOO_LARGE · 4005 PROTOCOL_ERROR · 4006 EPOCH_STALE ·
 4007 TOO_MANY_CONNECTIONS · 4008 SERVER_FULL ·
 4010 PURGED · 4011 EXPIRED · 4012 NAME_TAKEN · 4013 NAME_INVALID ·
-4014 EVICTED · 4015 IDLE · 4016 RELOAD_REQUIRED.
+4014 EVICTED · 4015 IDLE · 4016 RELOAD_REQUIRED · 4017 LEFT_OUT.
 
 A JOIN that asks for `heartbeat` but carries no key-agreement key (amendment
 J) comes from a page of 0.5.0 to 0.5.6, still open across the upgrade. Such a
@@ -139,6 +139,13 @@ never sees it. A client that sees it reconnects as after any other drop.
 4014 arrives as an ERROR and then as the close code of the connection of a
 peer the room has removed (amendment K). A client stops reconnecting when it
 sees either.
+
+4017 LEFT_OUT arrives the same way, at a connection that joined after a
+removal or link change was asked for and so was not given the room's new link
+or passphrase (amendment K). A client that sees either stops reconnecting,
+keeps its document on screen and says it was left out. A client that does not
+know the code would reconnect with the old key and be refused with 4001, but
+no release that can meet one predates the code.
 
 1012 (the standard *Service Restart* close code) ends every connection that
 was handed a restart ticket (amendment I).
@@ -225,7 +232,8 @@ known limits.
   restart ticket brought the room back (amendment I).
 - EVICT_COMMIT: check the votes and, if they pass, replace the room's verifier,
   salt and config, move it to a new root and close every connection still open
-  that holds the target's signing key, all at once. See amendment K.
+  that holds the target's signing key or did not vote, all at once. See
+  amendment K.
 - EPOCH_KEY: a header epoch one above the room's advances the room to it, and
   only the first such frame for that epoch does; a header epoch equal to the
   room's is a handover and is relayed as it is; anything else is dropped. See
@@ -1321,8 +1329,21 @@ brings back the room its members hold the key to. If all of that holds, it
 replaces the verifier, salt and config, moves the room to the next epoch and
 makes that epoch its root, sends ERROR 4014 to every connection of the target's
 that is still open and closes each of them with 4014, closes any connection
-without a key-agreement key as a step does, and relays the commit to every
-other member, its sender included. Anything else is dropped without an answer;
+without a key-agreement key as a step does, sends ERROR 4017 to every other
+connection that is not one of the voters and closes it with 4017, and relays
+the commit to the voters, its sender included. A connection that is not one of
+the voters joined during the vote. It holds no key the room opens with any
+more, and it may be a second one of the target's, opened under another signing
+key once the target saw the vote start. Left in the room, it was in the roster
+of every later vote and shred and could answer none of them, and it could send
+a key step that wraps for nobody, which makes every member's page join again,
+and change the link on its own approval while they were out (audit SC-3 and
+SR-1, December 2026). It is not sent the commit, whose clear part names the
+new verifier and salt. All of these connections are out of the room's peer
+list before the locks are released, and every frame is acted on only for a
+sender still in that list, checked under the same lock as the action, so
+nothing one of them had on its way (a step, a request, a commit of its own, a
+purge ack) can land after the commit. Anything else is dropped without an answer;
 a proposer whose commit is not echoed within 10 seconds of its first send gives
 up. A commit is not held to the five-second spacing between steps, since the
 signatures of the whole cohort already limit it, but it starts that spacing for
@@ -1388,6 +1409,7 @@ root's keys. A commit ends any open shred vote. A commit that fails a check is
 refused and shown. A member left without a wrap cannot follow and stops, as
 described below; one offline at the commit finds its next JOIN refused with
 4001, and either needs the new link or passphrase from someone who was there. A
+member that joined during the vote is told by 4017, without the commit. A
 commit signed by a voter for an epoch above the one this member holds means the
 room moved where it cannot follow: it says it was left out. The server cannot
 check what it cannot read, so it may already have applied a commit a member

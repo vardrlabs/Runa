@@ -28,6 +28,10 @@ pub enum WireCode {
     /// Sent as an ERROR and then as the close code, only to a page that said
     /// in its JOIN that it understands it (`reload_notice`, from 0.5.6 on).
     ReloadRequired = 4016,
+    /// The room's way in changed and this connection was not given the new
+    /// one: it joined after everyone was asked (amendment K). Sent as an
+    /// ERROR, then as the close code.
+    LeftOut = 4017,
     /// The process is stopping to be replaced, and has handed each room a
     /// ticket to come back with (amendment I). The standard WebSocket code for
     /// it, so a client that knows nothing of tickets still reads a restart.

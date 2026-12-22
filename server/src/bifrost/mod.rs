@@ -45,7 +45,7 @@ pub fn restart_notice(room_id: [u8; 16], body: &serde_json::Value) -> Bytes {
     json_frame(room_id, FT_RESTART_NOTICE, body)
 }
 
-fn error_frame(room_id: [u8; 16], code: WireCode) -> Bytes {
+pub(crate) fn error_frame(room_id: [u8; 16], code: WireCode) -> Bytes {
     json_frame(room_id, FT_ERROR, &serde_json::json!({ "code": u16::from(code) }))
 }
 
@@ -936,8 +936,8 @@ async fn run_connection(
                 match inbound {
                     Some(Ok(Message::Binary(data))) => {
                         idle.as_mut().reset(tokio::time::Instant::now() + cfg.socket_idle_limit);
-                        // This connection's last frame is queued (ERROR 4005
-                        // or 4014), or the room has dropped it: nothing it
+                        // This connection's last frame is queued (ERROR 4005,
+                        // 4014 or 4017), or the room has dropped it: nothing it
                         // sends now is acted on, so a peer the room has just
                         // removed cannot slip one more edit in under the
                         // epoch it held.
@@ -1019,7 +1019,8 @@ async fn run_connection(
                         }
                         // The last frame this connection gets: ERROR 4005
                         // for a client that cannot be handed the room's new
-                        // key, ERROR 4014 for a peer the room removed.
+                        // key, ERROR 4014 for a peer the room removed, 4017
+                        // for one its new link was not given to.
                         if let Some(code) = last {
                             conn_ok = Err(code);
                             break;
@@ -1866,18 +1867,40 @@ mod closing_sender_tests {
         .expect("the commit is applied")
     }
 
+    /// A link change `sender` alone approves, which the room would take from
+    /// a member alone in it but for the signature, checked after the sender.
+    fn own_commit(r: &Room, sender: [u8; 16]) -> Vec<u8> {
+        let clear = evict::CommitClear {
+            request_id: [9; 16],
+            target: None,
+            new_verifier: hash_auth_key(&[0x44; 32]),
+            new_salt: [0x55; 16],
+            config_blob: &[],
+            votes: vec![evict::Vote { voter: sender, sig: [0; 64] }],
+            tail: &[],
+        };
+        let mut body = evict::encode_clear(&clear);
+        body.push(0);
+        frame(FT_EVICT_COMMIT, r.epoch(), &body)
+    }
+
     /// Every frame a member can send, at the room's current epoch (a step at
     /// the next), processed as `sender`. Afterwards nobody else has been sent
     /// anything, and the log, the epoch and the room's timer are unchanged.
     async fn assert_nothing_lands(state: &AppState, r: &std::sync::Arc<Room>, sender: [u8; 16], others: &mut [&mut Peer]) {
         let epoch = r.epoch();
-        let probes: [(&str, Vec<u8>); 8] = [
+        let probes: [(&str, Vec<u8>); 13] = [
             ("DOC_UPDATE", frame(FT_DOC_UPDATE, epoch, b"late edit")),
             ("AWARENESS", frame(FT_AWARENESS, epoch, b"late cursor")),
             ("EVICT_REQUEST", frame(FT_EVICT_REQUEST, epoch, b"late request")),
             ("EVICT_VOTE", frame(FT_EVICT_VOTE, epoch, b"late vote")),
             ("SHRED_REQUEST", frame(FT_SHRED_REQUEST, epoch, b"late shred")),
-            ("EPOCH_KEY", frame(FT_EPOCH_KEY, epoch + 1, b"late step")),
+            ("EVICT_CANCEL", frame(FT_EVICT_CANCEL, epoch, b"late cancel")),
+            ("EVICT_COMMIT", own_commit(r, sender)),
+            ("SHRED_VOTE", frame(FT_SHRED_VOTE, epoch, b"late shred vote")),
+            ("PURGE_ACK", frame(FT_PURGE_ACK, 0, br#"{"request_id":"late"}"#)),
+            ("EPOCH_KEY step", frame(FT_EPOCH_KEY, epoch + 1, b"late step")),
+            ("EPOCH_KEY handover", frame(FT_EPOCH_KEY, epoch, b"late handover")),
             ("SNAPSHOT", frame(FT_SNAPSHOT, epoch, &0u64.to_be_bytes())),
             ("TTL_EXTEND", frame(FT_TTL_EXTEND, 0, br#"{"add_secs":600}"#)),
         ];
@@ -1897,6 +1920,7 @@ mod closing_sender_tests {
             assert_eq!(log.has_snapshot(), snap, "{name} from a closing sender rebased the log");
             drop(log);
             assert_eq!(r.epoch(), epoch, "{name} from a closing sender moved the epoch");
+            assert_eq!(r.current_state(), RoomState::Active, "{name} from a closing sender ended the room");
             assert_eq!(r.effective_ttl_secs(), ttl, "{name} from a closing sender extended the room");
         }
     }
@@ -1962,6 +1986,36 @@ mod closing_sender_tests {
         assert_eq!(t.flag.get(), Some(WireCode::Evicted));
         assert_eq!(drain(&mut t).len(), 1, "the target has its error");
         assert_nothing_lands(&s, &r, t.id, &mut [&mut a, &mut b]).await;
+    }
+
+    /// The same for a connection that joined during the vote (second audit
+    /// SR-1), which the commit closes with 4017.
+    #[tokio::test]
+    async fn after_a_commit_nothing_a_connection_opened_during_the_vote_sends_lands() {
+        let s = state();
+        let r = room();
+        let mut a = peer(&r, 1, true);
+        let mut b = peer(&r, 2, true);
+        r.note_evict_request(a.id);
+        let mut late = peer(&r, 3, true);
+        r.note_evict_vote(b.id);
+        let rr = ReRoot {
+            at_epoch: 0,
+            root: 0,
+            target: None,
+            voters: vec![(a.id, key(1)), (b.id, key(2))],
+            verifier: hash_auth_key(&[0x22; 32]),
+            salt: [0x33; 16],
+            config_blob: None,
+        };
+        let relayed = Bytes::from(frame(FT_EVICT_COMMIT, 0, b"commit"));
+        let none = Bytes::new();
+        assert_eq!(r.commit_eviction(&rr, std::time::Instant::now(), &relayed, a.id, &none, &none, None), Ok(1));
+        assert_eq!((drain(&mut a).len(), drain(&mut b).len()), (1, 1));
+        assert_eq!(late.flag.get(), Some(WireCode::LeftOut));
+        let got = drain(&mut late);
+        assert_eq!(got.iter().map(|f| f[3]).collect::<Vec<_>>(), [FT_ERROR], "it has its error and not the commit");
+        assert_nothing_lands(&s, &r, late.id, &mut [&mut a, &mut b]).await;
     }
 
     /// The window the review found: the target's close flag is set and it is

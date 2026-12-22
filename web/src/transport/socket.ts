@@ -19,6 +19,10 @@ import {
 /// for a reload (PROTOCOL.md).
 export const RELOAD_REQUIRED = 4016;
 
+/// ERROR or close code 4017: the room's way in changed and this connection was
+/// not given the new one (amendment K).
+export const LEFT_OUT = 4017;
+
 export interface RosterEntry {
   peerId: Uint8Array;
   pubkey?: Uint8Array;
@@ -709,6 +713,14 @@ export class RunaSocket {
           this.events.onError(4014);
         }
       }
+      // Closed by a change of the room's way in that did not include this
+      // tab. The session says so once, whichever of the two arrives.
+      if (code === LEFT_OUT) {
+        this.closedByUs = true;
+        if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+        this.events.onError(LEFT_OUT);
+      }
       // The server will not take this page any more: only a reload helps,
       // so it stops trying. The ERROR before this close says so too.
       if (code === RELOAD_REQUIRED) {
@@ -1153,7 +1165,7 @@ export class RunaSocket {
       // 4001 covers "wrong key" and "no such room": both are terminal. Left
       // to reconnect, a purged room turned every open tab into a client that
       // hammered the server every 15 seconds indefinitely.
-      if (code === 4001 || code === 4010 || code === 4011 || code === 4014 || code === RELOAD_REQUIRED) {
+      if (code === 4001 || code === 4010 || code === 4011 || code === 4014 || code === LEFT_OUT || code === RELOAD_REQUIRED) {
         this.closedByUs = true;
         if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
         this.reconnectTimer = null;

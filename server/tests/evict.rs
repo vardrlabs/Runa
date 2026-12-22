@@ -649,6 +649,70 @@ async fn connections_opened_after_the_request_do_not_hold_the_vote_down() {
     drop(extra);
 }
 
+/// second audit SC-3 and SR-1. Someone being removed sees the request go by and
+/// opens a second connection with the old link. It was neither asked nor given
+/// the new link, and it used to stay in the room with a member's powers: it
+/// blocked every later vote, and with one key step that wraps for nobody it
+/// put the members out for a moment and changed the link on its own approval.
+/// Now the commit closes it, and nothing it had on the way lands after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_opened_during_the_vote_is_closed_by_the_commit_and_can_do_nothing_after_it() {
+    let (s, state) = spawn_with_state(runa_server::config::Config { epoch_min_interval: Duration::ZERO, ..cfg() }).await;
+    let k = create(&s).await;
+    let mut a = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::ed()).await;
+    let t = join(&s, &k, Signer::ed()).await;
+    vote(&k, &mut a, &mut [&mut b], 0).await;
+    let mut late = join(&s, &k, Signer::ed()).await;
+    let c = Commit::new(0, named(&t));
+    a.ws.send(frame(&k.hex, 0x23, 0, &c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false))).await.unwrap();
+    next_ft(&mut b.ws, 0x23).await;
+
+    // On its way before it has read that it is out: a step that wraps for
+    // nobody, its own link change with its own approval, and a purge ack.
+    let mine = Commit::new(1, None);
+    for f in [
+        frame(&k.hex, 0x20, 2, b"a step that wraps for nobody"),
+        frame(&k.hex, 0x24, 1, b"sealed request"),
+        frame(&k.hex, 0x23, 1, &mine.body(&k.id, &[(&late.key, late.id)], false)),
+        frame(&k.hex, 0x14, 0, br#"{"request_id":"consensus"}"#),
+    ] {
+        let _ = late.ws.send(f).await;
+    }
+    // Its first frame of either kind is the error: the commit, which names
+    // the new verifier and salt, is not shown to it.
+    let told = loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), late.ws.next()).await.expect("it was told nothing").expect("closed").unwrap();
+        if let Message::Binary(f) = m {
+            assert_ne!(f[3], 0x23, "the commit was sent to a connection that was not asked");
+            if f[3] == 0x30 {
+                break json_body(&f)["code"].clone();
+            }
+        }
+    };
+    assert_eq!(told, 4017);
+    assert_eq!(close_code(&mut late.ws).await, 4017);
+
+    let room = state.rooms.get(&k.id).expect("the room is still there");
+    assert_eq!((room.epoch(), room.root_epoch()), (1, 1), "something it sent moved the room");
+    assert_eq!(room.peer_count(), 2);
+    let seen = frames_of(&mut b.ws, 0x08, 300).await;
+    assert!(seen.iter().any(|f| json_body(f)["reason"] == 4017 && json_body(f)["peer_id"] == B64.encode(late.id)));
+    assert_eq!(try_join(&s, &k.hex, mine.new_auth).await.unwrap_err(), 4001);
+    assert_eq!(try_join(&s, &k.hex, c.new_auth).await.unwrap()["root_epoch"], 1);
+
+    // And the members can go on deciding things without it.
+    let again = Commit::new(1, None);
+    let body = again.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
+    a.ws.send(frame(&k.hex, 0x24, 1, b"sealed request")).await.unwrap();
+    next_ft(&mut b.ws, 0x24).await;
+    b.ws.send(frame(&k.hex, 0x25, 1, b"sealed vote")).await.unwrap();
+    while next_ft(&mut a.ws, 0x25).await[32..48] != b.id {}
+    a.ws.send(frame(&k.hex, 0x23, 1, &body)).await.unwrap();
+    next_ft(&mut b.ws, 0x23).await;
+    assert_eq!(room.root_epoch(), 2);
+}
+
 #[tokio::test]
 async fn a_commit_without_its_senders_request_is_refused() {
     let s = spawn(cfg()).await;

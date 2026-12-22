@@ -490,10 +490,16 @@ What that buys, exactly:
 - **Someone being removed cannot dodge it by reconnecting: a new connection is
   not given the new link.** The room changes its link whether or not they are
   still connected, and only the people who approved receive the new one.
-- **Connections opened after a vote started are not asked.** The server checks
-  that everyone who was connected when the request passed through it, and is
-  still connected, approved, so nobody can hold the vote down by opening
-  connections once it has begun. Connections the person being removed holds
+- **Connections opened after a vote started are not asked, and the change
+  closes them.** The server checks that everyone who was connected when the
+  request passed through it, and is still connected, approved, so nobody can
+  hold the vote down by opening connections once it has begun. When the change
+  lands, the server closes every connection that wasn't asked, because one of
+  them may be the removed person's, opened with the old link under another
+  signing key. An early build of this release left them in the room. One of
+  them could then block every later vote and shred, or put the members out for
+  a moment and take the room with a link change of its own (audit SC-3 and
+  SR-1, December 2026). Connections the person being removed holds
   under their own signing key are never asked. Connections they opened under
   other keys before anyone asked show in the room as extra people, have to be
   asked too, and can refuse, as described above. Several connections that share
@@ -503,6 +509,17 @@ What that buys, exactly:
   seconds, change the link with their own approval alone, and everyone who
   arrived since would be left out. That is no more than a member can already do
   to a room by breaking its key.
+- **A member who is still in the room can take it from the others.** They can
+  send a key change that gives the new key to nobody. Every other tab then
+  leaves for a moment to join again and be handed the key, which takes about a
+  third of a second, and in that moment the member is alone and can change the
+  link on their own approval. The others come back to a link that no longer
+  works, and their pages keep the text on screen for about a minute while
+  they look for the room, then let it go. The member learns nothing they
+  couldn't already read. The vote rule doesn't stop this, because it only asks
+  the people who are connected when a request is made. Someone who is in the
+  room and wants to break it can always do that, by filling its history or by
+  breaking its key, and removing them before they do is the only remedy.
 - **The server cannot read a vote, so it cannot tell a refusal from an
   approval, or which request a vote answers.** It sees that a vote passed, and
   the approval itself is a signature the person who asked collects. If one
@@ -836,7 +853,8 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   server they came from, but a weak passphrase does not. After a removal or a
   change of passphrase only the people who approved it get the ticket for the
   new one, then and when the server next stops. Someone who joined during that
-  vote with the old passphrase and stays connected gets neither.
+  vote with the old passphrase is closed when the change lands and gets
+  neither.
 - **It cannot undo a shred, except across two restarts inside ten minutes,
   and then only as an empty room.** Tickets are issued when the process
   stops, only for rooms still alive at that moment, so a room shredded before

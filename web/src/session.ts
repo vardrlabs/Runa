@@ -1,6 +1,6 @@
 import * as cbor2 from "cbor2";
 import * as Y from "yjs";
-import { RELOAD_REQUIRED, RunaSocket, fromB64, type JoinAck, type WireRoster } from "./transport/socket";
+import { LEFT_OUT, RELOAD_REQUIRED, RunaSocket, fromB64, type JoinAck, type WireRoster } from "./transport/socket";
 
 export { RELOAD_REQUIRED };
 import { FT } from "./transport/frame";
@@ -681,6 +681,14 @@ export class Session {
           // so trying again would only ever be refused.
           if (code === 4014) {
             sessionRef?.removedFromRoom();
+            return;
+          }
+          // The room's way in changed while this tab, which joined after
+          // everyone was asked, was in it: the same ending as a commit that
+          // holds nothing for this tab.
+          if (code === LEFT_OUT) {
+            sessionRef?.reportKeyStatus("left-out");
+            sessionRef?.leftOutOfReRoot();
             return;
           }
           // The server turns this page away as too old for it (ERROR 4016).

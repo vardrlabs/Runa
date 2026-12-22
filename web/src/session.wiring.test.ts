@@ -8,7 +8,7 @@ import { encodeCommit } from "./evict/frame";
 import { deriveReRoot, newLinkWayIn, newPassWayIn, type WayIn } from "./evict/reroot";
 import type { Keyring } from "./epoch/keyring";
 import { EPOCH_OVERLAP_MS, LEAVE_GRACE_MS, ROTATOR_FALLBACK_MS } from "./epoch/rotation";
-import { KEY_STATUS_TEXT, Session, type SessionConfig, type SessionEvents } from "./session";
+import { KEY_STATUS_TEXT, keyStatusText, Session, type SessionConfig, type SessionEvents } from "./session";
 import { encodeHeader, FT, PROTOCOL_VERSION } from "./transport/frame";
 import { toB64, type JoinAck, type SocketEvents } from "./transport/socket";
 
@@ -439,6 +439,19 @@ describe("Session.create wiring: a tab left out of a re-root (amendment K)", () 
 });
 
 describe("Session.create wiring: a left-out tab stops (amendment K)", () => {
+  it("says so once and keeps its text when the server closes it with 4017 (audit SC-3)", async () => {
+    const { session, socket, seen } = await joined();
+    session.doc.setInitialContent("what this tab holds");
+    socket.events.onError(4017);
+    socket.events.onError(4017);
+    expect(seen.leftOut).toBe(1);
+    expect(seen.keyStatus.at(-1)).toEqual([keyStatusText("link")["left-out"], false]);
+    expect(socket.calls.filter((c) => c === "stopReconnecting")).toHaveLength(1);
+    expect([seen.removed, seen.unavailable]).toEqual([0, 0]);
+    expect(session.awaitRoom()).toBe(false);
+    expect(session.doc.value).toBe("what this tab holds");
+  });
+
   /// A commit `a` signed for an epoch this tab has not reached: the evict
   /// coordinator's later-epoch route to "left out".
   async function laterCommit(a: { peerId: Uint8Array; identity: Identity }) {

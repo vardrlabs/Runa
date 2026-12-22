@@ -1814,6 +1814,23 @@ describe("eviction and re-roots (amendment K)", () => {
     expect(onError).toHaveBeenCalledWith(4014);
   });
 
+  it.each([
+    ["an ERROR and then the close", (ws: FakeWebSocket) => { ws.deliver(buildJsonFrame(FT.ERROR, ROOM, 0, { code: 4017 })); ws.close(4017); }],
+    ["the close alone", (ws: FakeWebSocket) => ws.close(4017)],
+  ])("stops for good when a change of link left it out (4017), told by %s", async (_how, tell) => {
+    const onError = vi.fn();
+    await makeSocket({ events: { onError } });
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck());
+    await sleep(0);
+    const before = FakeWebSocket.all.length;
+    tell(ws);
+    await sleep(700);
+    expect(FakeWebSocket.all.length).toBe(before);
+    expect(onError).toHaveBeenCalledWith(4017);
+  });
+
   it("passes on each snapshot with the epoch of the frame it came in, not the epoch it sends under", async () => {
     const onSnapshot = vi.fn();
     const { socket, key, keyring } = await makeSocket({ events: { onSnapshot }, epochOverlapMs: 60_000 });
