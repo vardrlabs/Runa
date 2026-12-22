@@ -4,17 +4,27 @@ import type { PreviewOutcome } from "../render/preview";
 
 /// What pagedjs was handed, and where: the stand-in records the host it laid
 /// the pages out in, as it was at that moment.
-const laidOut: Array<{ content: string; host: Element; inert: boolean; inDocument: boolean }> = [];
+const laidOut: Array<{ content: string; host: Element; inert: boolean; inDocument: boolean; css: string }> = [];
 let layoutFails = false;
+/// Whether the text of a layout with this stylesheet ends below its paper.
+let runsOff: (css: string) => boolean = () => false;
+let stylesLeft = 0;
 vi.mock("pagedjs", () => ({
   Previewer: class {
-    async preview(content: string, _styles: unknown, renderTo: Element) {
+    polisher = { destroy: () => void stylesLeft-- };
+    async preview(content: string, styles: Array<{ textContent: string }>, renderTo: Element) {
+      stylesLeft++;
       laidOut.push({
         content,
         host: renderTo,
         inert: renderTo.hasAttribute("inert"),
         inDocument: document.body.contains(renderTo),
+        css: styles[0].textContent,
       });
+      const page = document.createElement("div");
+      page.className = "pagedjs_pagebox";
+      page.innerHTML = '<div class="pagedjs_page_content"><p>text</p></div>';
+      renderTo.append(page);
       if (layoutFails) throw new Error("layout failed");
       return {};
     }
@@ -33,6 +43,12 @@ let alerted: string[];
 beforeEach(() => {
   laidOut.length = 0;
   layoutFails = false;
+  runsOff = () => false;
+  stylesLeft = 0;
+  // jsdom lays nothing out: every page is 100 by 100.
+  const rect = (bottom: number) => ({ left: 0, top: 0, right: 100, bottom, width: 100, height: bottom }) as DOMRect;
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(() => rect(100));
+  Range.prototype.getClientRects = () => [rect(runsOff(laidOut.at(-1)!.css) ? 150 : 90)] as unknown as DOMRectList;
   printed = 0;
   alerted = [];
   document.body.innerHTML = `<div class="preview-body"><p>An older version</p><a href="/r/abc">a link</a></div>`;
@@ -154,6 +170,100 @@ describe("PDF export", () => {
     expect(LAYOUT_FAILED_PDF_COPY).toMatch(/Markdown/);
     expect(document.getElementById("runa-paged-host")).toBeNull();
     expect(document.body.classList.contains("paged-mode")).toBe(false);
+  });
+});
+
+describe("a document that does not fit on the pages", () => {
+  // Such a PDF used to end in the middle of a row or lack columns, and
+  // nothing said so.
+  it("is laid out once, as before, when it fits", async () => {
+    const { exportPdf, printCss } = await fresh();
+    await exportPdf("normal", "x", drawer(drawn).draw);
+    expect(laidOut.map((l) => l.css)).toEqual([printCss("normal")]);
+    expect(printed).toBe(1);
+    expect(stylesLeft).toBe(0);
+  });
+
+  it("is laid out again with everything allowed to wrap, and printed without a word when that is enough", async () => {
+    const { exportPdf, printCss } = await fresh();
+    const ask = vi.spyOn(window, "confirm");
+    runsOff = (css) => css === printCss("compact");
+    await exportPdf("compact", "x", drawer(drawn).draw);
+    expect(laidOut.map((l) => l.css)).toEqual([printCss("compact"), printCss("compact", true)]);
+    expect(printed).toBe(1);
+    // Only the warning about an unencrypted file.
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(stylesLeft).toBe(0);
+  });
+
+  it("is said to be cut when nothing helps, and printed only if the person wants it so", async () => {
+    const { exportPdf, CUT_PDF_COPY } = await fresh();
+    runsOff = () => true;
+    let pages = -1;
+    const ask = vi.spyOn(window, "confirm").mockImplementation((m) => {
+      if (m !== CUT_PDF_COPY) return true;
+      pages = document.querySelectorAll(".pagedjs_pagebox").length;
+      return false;
+    });
+    await exportPdf("normal", "x", drawer(drawn).draw);
+    expect(ask).toHaveBeenLastCalledWith(CUT_PDF_COPY);
+    expect(CUT_PDF_COPY).toMatch(/Markdown export has all of it/);
+    // The first try's pages are gone, or the document would be there twice.
+    expect(pages).toBe(1);
+    expect(printed).toBe(0);
+    expect(alerted).toEqual([]);
+    expect(document.body.classList.contains("paged-mode")).toBe(false);
+    ask.mockReturnValue(true);
+    await exportPdf("normal", "x", drawer(drawn).draw);
+    expect(printed).toBe(1);
+  });
+});
+
+describe("what the pages leave out", () => {
+  /// Pages of one paragraph each, 100 by 100, where each letter is a line of
+  /// its own, 10 high: the first ten are on the paper.
+  function pages(...paragraphs: Array<{ ref: string; text: string }>): Element {
+    const host = document.createElement("div");
+    for (const { ref, text } of paragraphs) {
+      const page = document.createElement("div");
+      page.className = "pagedjs_pagebox";
+      page.innerHTML = `<div class="pagedjs_page_content"><p data-ref="${ref}">${text}</p></div>`;
+      host.append(page);
+    }
+    Range.prototype.getClientRects = function (this: Range) {
+      const rects = [];
+      for (let i = this.startOffset; i < (this.endContainer.nodeType === 3 ? this.endOffset : this.toString().length); i++) {
+        rects.push({ left: 0, right: 10, top: i * 10, bottom: i * 10 + 10, width: 10, height: 10 });
+      }
+      return rects as unknown as DOMRectList;
+    };
+    return host;
+  }
+
+  it("is nothing when every page holds its own", async () => {
+    const { leavesTextOut } = await fresh();
+    expect(leavesTextOut(pages({ ref: "a", text: "0123456789" }, { ref: "b", text: "xyz" }))).toBe(false);
+  });
+
+  it("is what runs off a page and is on no other", async () => {
+    const { leavesTextOut } = await fresh();
+    expect(leavesTextOut(pages({ ref: "a", text: "0123456789lost" }, { ref: "b", text: "lost" }))).toBe(true);
+    // Twice, and off the paper both times: a table row taller than a page.
+    expect(leavesTextOut(pages({ ref: "a", text: "0123456789lost" }, { ref: "a", text: "0123456789lost" }))).toBe(true);
+  });
+
+  it("is not what pagedjs left on one page and put whole on the next, as it does with ordinary tables", async () => {
+    const { leavesTextOut } = await fresh();
+    expect(leavesTextOut(pages({ ref: "a", text: "0123456789next" }, { ref: "a", text: "next" }))).toBe(false);
+  });
+
+  it("is also what pagedjs dropped from the pages altogether", async () => {
+    const { leavesTextOut } = await fresh();
+    const source = document.createElement("div");
+    source.textContent = "0123 and the end";
+    expect(leavesTextOut(pages({ ref: "a", text: "0123" }), source)).toBe(true);
+    source.textContent = " 0 1 2 3 ";
+    expect(leavesTextOut(pages({ ref: "a", text: "0123" }), source)).toBe(false);
   });
 });
 
