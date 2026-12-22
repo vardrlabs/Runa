@@ -695,7 +695,9 @@ curl -s https://runa.example.com/version
   RÚNA stops before the proxy does. The unit's `After=` line sees to that for
   Caddy and tor; with another proxy, add its unit there. The machine has to be
   back within ten minutes, which is how long a ticket lasts. Losing power, or a
-  killed process, still ends every room.
+  killed process, still ends every room. This is for the systemd setup: nothing
+  makes Docker's daemon stop the container before your proxy, so there run
+  `docker stop -t 90 runa` before you reboot, and `docker start runa` after.
 - **Rooms are not backed up, ever.** That is the product, not an omission.
 
 ## Backing out

@@ -166,7 +166,8 @@ under the fixed handover.
   has stopped. I found this by rebooting my own server with a room open, and
   with the fix the same room was back as soon as the machine was. If your proxy
   is another one, add its name to the `After=` line in `deploy/runa.service`.
-  This was in every release with restart tickets, from 0.5.0.
+  With Docker nothing orders the two, so stop the container yourself before you
+  reboot. This was in every release with restart tickets, from 0.5.0.
 - **A deploy with the onion service on no longer cuts onion visitors off just
   before the restart.** `deploy-oracle.sh` restarted tor every time, seconds
   before it restarted RÚNA. That closed every onion visitor's connection, so

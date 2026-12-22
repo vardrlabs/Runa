@@ -921,7 +921,8 @@ and sets `RUNA_TRUSTED_PROXY=1`.
 > that moment, and a killed process or a power cut, which skips the handover
 > altogether. A reboot of the machine is handed over like a restart, as long as
 > RÚNA stops before the proxy in front of it, which the shipped unit sees to for
-> Caddy and tor. Deploy at a quiet time all the same.
+> Caddy and tor. With Docker, stop the container yourself before you reboot
+> (`docker stop -t 90 runa`). Deploy at a quiet time all the same.
 
 ---
 

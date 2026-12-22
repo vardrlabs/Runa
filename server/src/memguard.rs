@@ -92,8 +92,18 @@ mod imp {
         if soft < hard && rlimit::setrlimit(Resource::MEMLOCK, hard, hard).is_ok() { hard } else { soft }
     }
 
-    /// `CapEff` of this process, or none if it cannot be read.
+    /// The inode of the machine's own user namespace (PROC_USER_INIT_INO).
+    const INITIAL_USER_NAMESPACE: u64 = 0xEFFF_FFFD;
+
+    /// `CapEff` of this process, or none if it cannot be read. Also none in a
+    /// user namespace, such as a rootless container's: it can show every
+    /// capability there, and the kernel holds it to RLIMIT_MEMLOCK all the
+    /// same.
     fn effective_capabilities() -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::metadata("/proc/self/ns/user").map(|m| m.ino()).ok() != Some(INITIAL_USER_NAMESPACE) {
+            return 0;
+        }
         std::fs::read_to_string("/proc/self/status")
             .ok()
             .and_then(|s| s.lines().find_map(|l| l.strip_prefix("CapEff:").map(str::to_owned)))
