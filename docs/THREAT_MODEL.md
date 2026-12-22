@@ -349,7 +349,8 @@ or generated, held to the same strength check as a new room's. Everyone else in
 the room has to approve, any one of them can refuse, and a vote that nobody
 settles fails after a minute. The app always sets a minute and offers no choice;
 two minutes is the longest the protocol allows. The server checks this too: it
-applies the change only when everyone the request was put to has approved. Once
+applies the change only with an approval from everyone the request was put to
+who is still connected, each of whom has answered since it was asked. Once
 everyone has approved, each member receives the new link or passphrase sealed to
 them alone, the server replaces what it checks a JOIN against, and the room's
 key starts again from the new link or passphrase. Changing the link is the same
@@ -472,6 +473,19 @@ What that buys, exactly:
   seconds, change the link with their own approval alone, and everyone who
   arrived since would be left out. That is no more than a member can already do
   to a room by breaking its key.
+- **The server cannot read a vote, so it cannot tell a refusal from an
+  approval, or which request a vote answers.** It sees that a vote passed, and
+  the approval itself is a signature the person who asked collects. If one
+  member approves, another refuses and then leaves, the person who asked can
+  still send the change within 150 seconds of asking. After that they have to
+  ask again, and then everyone has to answer again (audit MP-3, December
+  2026). The server can't tell what that answer was to, so a member who
+  answers anything at all after the new request makes an approval they gave
+  earlier usable again, as long as neither their connection nor the room's
+  link has changed. The members' own pages refuse a change like that and say
+  a key change was refused, because its votes don't cover everyone its request
+  needed. They keep the text they have, and the person who sent the change
+  ends up alone under the new link.
 - **A copy of someone's signing key counts as them.** A JOIN carries no proof
   that the connection holds the private half of the signing key it presents,
   so the server treats a connection that presents a copy of someone's public

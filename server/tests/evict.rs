@@ -357,11 +357,22 @@ async fn assert_refused(server: &str, k: &Keys, sender: &mut Member) {
     assert_eq!(ack["root_epoch"], 0);
 }
 
-/// What a proposer does: an EVICT_REQUEST first, which the server notes before
-/// relaying (the cohort the commit is counted against), then the commit. Both
-/// go over one connection, so the server handles them in that order.
-async fn propose_and_commit(k: &Keys, m: &mut Member, epoch: u32, body: &[u8]) {
-    m.ws.send(frame(&k.hex, 0x24, 0, b"sealed request")).await.unwrap();
+/// A vote as the pages run it: `m` sends its EVICT_REQUEST, which the server
+/// notes before relaying (the cohort the commit is counted against), and
+/// each of `voters` answers once the request has reached it. Ends when `m`
+/// has every answer, so the server has seen them all pass.
+async fn vote(k: &Keys, m: &mut Member, voters: &mut [&mut Member], epoch: u32) {
+    m.ws.send(frame(&k.hex, 0x24, epoch, b"sealed request")).await.unwrap();
+    for v in voters {
+        next_ft(&mut v.ws, 0x24).await;
+        v.ws.send(frame(&k.hex, 0x25, epoch, b"sealed vote")).await.unwrap();
+        next_ft(&mut m.ws, 0x25).await;
+    }
+}
+
+/// `vote`, and then the commit.
+async fn propose_and_commit(k: &Keys, m: &mut Member, voters: &mut [&mut Member], epoch: u32, body: &[u8]) {
+    vote(k, m, voters, 0).await;
     m.ws.send(frame(&k.hex, 0x23, epoch, body)).await.unwrap();
 }
 
@@ -374,7 +385,7 @@ async fn a_commit_removes_the_target_and_swaps_the_way_in() {
     let mut t = join(&s, &k, Signer::ed()).await;
     let c = Commit::new(0, named(&t));
     let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
-    propose_and_commit(&k, &mut a, 0, &body).await;
+    propose_and_commit(&k, &mut a, &mut [&mut b], 0, &body).await;
 
     // Everyone but the target gets it, the sender included, enveloped.
     let to_a = next_ft(&mut a.ws, 0x23).await;
@@ -406,7 +417,7 @@ async fn a_link_change_names_nobody_and_closes_nobody() {
     let mut b = join(&s, &k, Signer::ed()).await;
     let c = Commit::new(0, None);
     let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
-    propose_and_commit(&k, &mut a, 0, &body).await;
+    propose_and_commit(&k, &mut a, &mut [&mut b], 0, &body).await;
     next_ft(&mut a.ws, 0x23).await;
     next_ft(&mut b.ws, 0x23).await;
     assert!(frames_of(&mut b.ws, 0x08, 300).await.is_empty(), "nobody was closed");
@@ -421,7 +432,7 @@ async fn metadata_and_name_resolution_serve_the_new_salt() {
     let mut a = join(&s, &k, Signer::ed()).await;
     let c = Commit::new(0, None);
     let body = c.body(&k.id, &[(&a.key, a.id)], false);
-    propose_and_commit(&k, &mut a, 0, &body).await;
+    propose_and_commit(&k, &mut a, &mut [], 0, &body).await;
     next_ft(&mut a.ws, 0x23).await;
 
     let client = reqwest::Client::new();
@@ -448,7 +459,7 @@ async fn a_high_s_p256_vote_is_accepted() {
     let t = join(&s, &k, Signer::ed()).await;
     let c = Commit::new(0, named(&t));
     let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], true);
-    propose_and_commit(&k, &mut a, 0, &body).await;
+    propose_and_commit(&k, &mut a, &mut [&mut b], 0, &body).await;
     next_ft(&mut a.ws, 0x23).await;
     next_ft(&mut b.ws, 0x23).await;
 }
@@ -458,12 +469,12 @@ async fn a_bad_signature_is_refused() {
     let s = spawn(cfg()).await;
     let k = create(&s).await;
     let mut a = join(&s, &k, Signer::ed()).await;
-    let b = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::ed()).await;
     let t = join(&s, &k, Signer::ed()).await;
     let c = Commit::new(0, named(&t));
     let mut body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
     body[c.first_sig_at()] ^= 1;
-    propose_and_commit(&k, &mut a, 0, &body).await;
+    propose_and_commit(&k, &mut a, &mut [&mut b], 0, &body).await;
     assert_refused(&s, &k, &mut a).await;
 }
 
@@ -472,11 +483,11 @@ async fn the_target_cannot_vote() {
     let s = spawn(cfg()).await;
     let k = create(&s).await;
     let mut a = join(&s, &k, Signer::ed()).await;
-    let b = join(&s, &k, Signer::ed()).await;
-    let t = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::ed()).await;
+    let mut t = join(&s, &k, Signer::ed()).await;
     let c = Commit::new(0, named(&t));
     let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id), (&t.key, t.id)], false);
-    propose_and_commit(&k, &mut a, 0, &body).await;
+    propose_and_commit(&k, &mut a, &mut [&mut b, &mut t], 0, &body).await;
     assert_refused(&s, &k, &mut a).await;
 }
 
@@ -494,7 +505,7 @@ async fn the_targets_other_connections_are_closed_and_do_not_hold_the_vote_down(
     let c = Commit::new(0, named(&t));
     // Counted, t0 would have to vote too, and the target cannot.
     let body = c.body(&k.id, &[(&a.key, a.id)], false);
-    propose_and_commit(&k, &mut a, 0, &body).await;
+    propose_and_commit(&k, &mut a, &mut [], 0, &body).await;
     assert_eq!(&next_ft(&mut a.ws, 0x23).await[48..], &body[..]);
     for ws in [&mut t0.ws, &mut t.ws] {
         assert_eq!(json_body(&next_ft(ws, 0x30).await)["code"], 4014);
@@ -508,13 +519,13 @@ async fn a_connection_under_the_targets_key_cannot_vote() {
     let s = spawn(cfg()).await;
     let k = create(&s).await;
     let mut a = join(&s, &k, Signer::ed()).await;
-    let b = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::ed()).await;
     let key = Signer::ed();
     let t = join(&s, &k, key.clone()).await;
-    let t2 = join(&s, &k, key).await;
+    let mut t2 = join(&s, &k, key).await;
     let c = Commit::new(0, named(&t));
     let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id), (&t2.key, t2.id)], false);
-    propose_and_commit(&k, &mut a, 0, &body).await;
+    propose_and_commit(&k, &mut a, &mut [&mut b, &mut t2], 0, &body).await;
     assert_refused(&s, &k, &mut a).await;
 }
 
@@ -523,12 +534,12 @@ async fn votes_naming_a_key_the_target_does_not_hold_are_refused() {
     let s = spawn(cfg()).await;
     let k = create(&s).await;
     let mut a = join(&s, &k, Signer::ed()).await;
-    let b = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::ed()).await;
     let t = join(&s, &k, Signer::ed()).await;
     let wrong = Some(evict::Target { peer_id: t.id, key_digest: evict::key_digest(&Signer::ed().public()) });
     let c = Commit::new(0, wrong);
     let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
-    propose_and_commit(&k, &mut a, 0, &body).await;
+    propose_and_commit(&k, &mut a, &mut [&mut b], 0, &body).await;
     assert_refused(&s, &k, &mut a).await;
 }
 
@@ -542,7 +553,7 @@ async fn a_voter_counts_once() {
     let t = join(&s, &k, Signer::ed()).await;
     let c = Commit::new(0, named(&t));
     let body = c.body(&k.id, &[(&a.key, a.id), (&a.key, a.id)], false);
-    propose_and_commit(&k, &mut a, 0, &body).await;
+    propose_and_commit(&k, &mut a, &mut [], 0, &body).await;
     assert_refused(&s, &k, &mut a).await;
 }
 
@@ -556,7 +567,7 @@ async fn one_of_three_others_is_not_enough() {
     let t = join(&s, &k, Signer::ed()).await;
     let c = Commit::new(0, named(&t));
     let body = c.body(&k.id, &[(&a.key, a.id)], false);
-    propose_and_commit(&k, &mut a, 0, &body).await;
+    propose_and_commit(&k, &mut a, &mut [], 0, &body).await;
     assert_refused(&s, &k, &mut a).await;
 }
 
@@ -565,11 +576,11 @@ async fn votes_for_another_epoch_are_refused() {
     let s = spawn(cfg()).await;
     let k = create(&s).await;
     let mut a = join(&s, &k, Signer::ed()).await;
-    let b = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::ed()).await;
     let t = join(&s, &k, Signer::ed()).await;
     let c = Commit::new(1, named(&t));
     let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
-    propose_and_commit(&k, &mut a, 1, &body).await;
+    propose_and_commit(&k, &mut a, &mut [&mut b], 1, &body).await;
     assert_refused(&s, &k, &mut a).await;
 }
 
@@ -589,7 +600,7 @@ async fn a_target_that_has_left_is_still_removed() {
     next_ft(&mut b.ws, 0x08).await;
     let c = Commit::new(0, gone);
     let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
-    propose_and_commit(&k, &mut a, 0, &body).await;
+    propose_and_commit(&k, &mut a, &mut [&mut b], 0, &body).await;
     assert_eq!(&next_ft(&mut a.ws, 0x23).await[48..], &body[..]);
     assert_eq!(&next_ft(&mut b.ws, 0x23).await[48..], &body[..]);
     assert!(frames_of(&mut b.ws, 0x08, 300).await.is_empty(), "nobody else was closed");
@@ -604,7 +615,7 @@ async fn garbage_in_the_clear_part_is_dropped() {
     let s = spawn(cfg()).await;
     let k = create(&s).await;
     let mut a = join(&s, &k, Signer::ed()).await;
-    propose_and_commit(&k, &mut a, 0, b"not a commit").await;
+    propose_and_commit(&k, &mut a, &mut [], 0, b"not a commit").await;
     assert_refused(&s, &k, &mut a).await;
 }
 
@@ -621,10 +632,9 @@ async fn connections_opened_after_the_request_do_not_hold_the_vote_down() {
     let mut a = join(&s, &k, Signer::ed()).await;
     let mut b = join(&s, &k, Signer::ed()).await;
     let t = join(&s, &k, Signer::ed()).await;
-    a.ws.send(frame(&k.hex, 0x24, 0, b"sealed request")).await.unwrap();
     // The server notes the request before relaying it, so once b has it the
     // cohort is fixed.
-    next_ft(&mut b.ws, 0x24).await;
+    vote(&k, &mut a, &mut [&mut b], 0).await;
     // The target opens three more connections with the old link. Counted,
     // each of them would have to vote too.
     let mut extra = Vec::new();
@@ -760,8 +770,7 @@ async fn nothing_a_removed_connection_sends_after_the_commit_is_relayed() {
     let t_id = t.id;
     let c = Commit::new(0, named(&t));
     let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
-    a.ws.send(frame(&k.hex, 0x24, 0, b"sealed request")).await.unwrap();
-    next_ft(&mut b.ws, 0x24).await;
+    vote(&k, &mut a, &mut [&mut b], 0).await;
     let (flowing_tx, flowing_rx) = tokio::sync::oneshot::channel::<()>();
     // b reads from the start, so the flood never fills its queue.
     let collector = tokio::spawn(async move {
@@ -839,12 +848,12 @@ async fn commit_with_config(len: usize) -> (String, Keys, Member, Commit, (Membe
     let s = spawn(cfg()).await;
     let k = create(&s).await;
     let mut a = join(&s, &k, Signer::ed()).await;
-    let b = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::ed()).await;
     let t = join(&s, &k, Signer::ed()).await;
     let mut c = Commit::new(0, named(&t));
     c.config = vec![0x5A; len];
     let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
-    propose_and_commit(&k, &mut a, 0, &body).await;
+    propose_and_commit(&k, &mut a, &mut [&mut b], 0, &body).await;
     (s, k, a, c, (b, t))
 }
 
@@ -868,14 +877,14 @@ async fn an_implausible_new_verifier_is_refused() {
     let s = spawn(cfg()).await;
     let k = create(&s).await;
     let mut a = join(&s, &k, Signer::ed()).await;
-    let b = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::ed()).await;
     let t = join(&s, &k, Signer::ed()).await;
     // Every vote signs this verifier, so the signatures are good and only the
     // verifier itself is wrong: nobody could ever present a key it accepts.
     let mut c = Commit::new(0, named(&t));
     c.verifier = [0u8; 32];
     let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
-    propose_and_commit(&k, &mut a, 0, &body).await;
+    propose_and_commit(&k, &mut a, &mut [&mut b], 0, &body).await;
     assert_refused(&s, &k, &mut a).await;
 }
 
@@ -885,9 +894,9 @@ async fn a_vote_from_someone_no_longer_connected_is_refused() {
     let k = create(&s).await;
     let mut a = join(&s, &k, Signer::ed()).await;
     let b = join(&s, &k, Signer::ed()).await;
-    let c_member = join(&s, &k, Signer::ed()).await;
+    let mut c_member = join(&s, &k, Signer::ed()).await;
     let t = join(&s, &k, Signer::ed()).await;
-    a.ws.send(frame(&k.hex, 0x24, 0, b"sealed request")).await.unwrap();
+    vote(&k, &mut a, &mut [&mut c_member], 0).await;
     let b_key = b.key.clone();
     let b_id = b.id;
     drop(b);
@@ -912,11 +921,11 @@ async fn one_vote_of_two_others_is_not_enough() {
     let s = spawn(cfg()).await;
     let k = create(&s).await;
     let mut a = join(&s, &k, Signer::ed()).await;
-    let b = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::ed()).await;
     let t = join(&s, &k, Signer::ed()).await;
     let c = Commit::new(0, named(&t));
     let one = c.body(&k.id, &[(&a.key, a.id)], false);
-    propose_and_commit(&k, &mut a, 0, &one).await;
+    propose_and_commit(&k, &mut a, &mut [&mut b], 0, &one).await;
     assert!(frames_of(&mut a.ws, 0x23, 400).await.is_empty(), "one vote of two others was taken");
     // Both of the two is enough, so the room was otherwise ready to commit.
     let both = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
@@ -931,12 +940,12 @@ async fn two_votes_of_three_others_are_not_enough() {
     let s = spawn(cfg()).await;
     let k = create(&s).await;
     let mut a = join(&s, &k, Signer::ed()).await;
-    let b = join(&s, &k, Signer::ed()).await;
-    let c_member = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::ed()).await;
+    let mut c_member = join(&s, &k, Signer::ed()).await;
     let t = join(&s, &k, Signer::ed()).await;
     let c = Commit::new(0, named(&t));
     let two = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
-    propose_and_commit(&k, &mut a, 0, &two).await;
+    propose_and_commit(&k, &mut a, &mut [&mut b, &mut c_member], 0, &two).await;
     assert!(frames_of(&mut a.ws, 0x23, 400).await.is_empty(), "two votes of three others were taken");
     let all = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id), (&c_member.key, c_member.id)], false);
     a.ws.send(frame(&k.hex, 0x23, 0, &all)).await.unwrap();
@@ -952,8 +961,7 @@ async fn a_vote_from_outside_the_cohort_is_refused() {
     let mut a = join(&s, &k, Signer::ed()).await;
     let mut b = join(&s, &k, Signer::ed()).await;
     let t = join(&s, &k, Signer::ed()).await;
-    a.ws.send(frame(&k.hex, 0x24, 0, b"sealed request")).await.unwrap();
-    next_ft(&mut b.ws, 0x24).await;
+    vote(&k, &mut a, &mut [&mut b], 0).await;
     let late = join(&s, &k, Signer::ed()).await;
     let c = Commit::new(0, named(&t));
     let with_late = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id), (&late.key, late.id)], false);
@@ -970,10 +978,10 @@ async fn a_member_who_has_left_is_no_longer_required() {
     let s = spawn(cfg()).await;
     let k = create(&s).await;
     let mut a = join(&s, &k, Signer::ed()).await;
-    let b = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::ed()).await;
     let gone = join(&s, &k, Signer::ed()).await;
     let t = join(&s, &k, Signer::ed()).await;
-    a.ws.send(frame(&k.hex, 0x24, 0, b"sealed request")).await.unwrap();
+    vote(&k, &mut a, &mut [&mut b], 0).await;
     let gone_id = gone.id;
     drop(gone);
     let left = next_ft(&mut a.ws, 0x08).await;
@@ -994,7 +1002,7 @@ async fn a_step_during_the_vote_is_held_and_the_vote_goes_on() {
     let mut a = join(&s, &k, Signer::ed()).await;
     let mut b = join(&s, &k, Signer::ed()).await;
     let mut t = join(&s, &k, Signer::ed()).await;
-    a.ws.send(frame(&k.hex, 0x24, 0, b"sealed request")).await.unwrap();
+    vote(&k, &mut a, &mut [&mut b], 0).await;
     next_ft(&mut t.ws, 0x24).await;
     t.ws.send(frame(&k.hex, 0x20, 1, b"step")).await.unwrap();
     assert!(frames_of(&mut a.ws, 0x20, 400).await.is_empty(), "a step was relayed while a request was open");
@@ -1022,8 +1030,7 @@ async fn a_commit_whose_header_names_the_epoch_before_a_step_is_dropped() {
     let t = join(&s, &k, Signer::ed()).await;
     b.ws.send(frame(&k.hex, 0x20, 1, b"step")).await.unwrap();
     next_ft(&mut a.ws, 0x20).await;
-    a.ws.send(frame(&k.hex, 0x24, 1, b"sealed request")).await.unwrap();
-    next_ft(&mut b.ws, 0x24).await;
+    vote(&k, &mut a, &mut [&mut b], 1).await;
     let c = Commit::new(0, named(&t));
     let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
     a.ws.send(frame(&k.hex, 0x23, 0, &body)).await.unwrap();
@@ -1044,14 +1051,13 @@ async fn votes_naming_a_root_the_room_has_left_are_refused() {
     // A link change moves the room to epoch 1 and makes it the root.
     let first = Commit::new(0, None);
     let first_body = first.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
-    propose_and_commit(&k, &mut a, 0, &first_body).await;
+    propose_and_commit(&k, &mut a, &mut [&mut b], 0, &first_body).await;
     next_ft(&mut a.ws, 0x23).await;
     next_ft(&mut b.ws, 0x23).await;
     // A step to epoch 2, then a new request at that epoch.
     b.ws.send(frame(&k.hex, 0x20, 2, b"step")).await.unwrap();
     next_ft(&mut a.ws, 0x20).await;
-    a.ws.send(frame(&k.hex, 0x24, 2, b"sealed request")).await.unwrap();
-    next_ft(&mut b.ws, 0x24).await;
+    vote(&k, &mut a, &mut [&mut b], 2).await;
     let old_root = Commit::new(0, None);
     a.ws.send(frame(&k.hex, 0x23, 2, &old_root.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false)))
         .await
@@ -1073,13 +1079,13 @@ async fn a_commit_listing_one_voter_many_times_is_refused_before_any_signature_i
     let (s, state) = spawn_with_state(cfg()).await;
     let k = create(&s).await;
     let mut a = join(&s, &k, Signer::p256()).await;
-    let b = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::ed()).await;
     let t = join(&s, &k, Signer::ed()).await;
     let room = state.rooms.get(&k.id).expect("the room exists");
     let c = Commit::new(0, named(&t));
     let selves: Vec<(&Signer, [u8; 16])> = (0..32).map(|_| (&a.key, a.id)).collect();
     let repeated = c.body(&k.id, &selves, false);
-    propose_and_commit(&k, &mut a, 0, &repeated).await;
+    propose_and_commit(&k, &mut a, &mut [&mut b], 0, &repeated).await;
     assert!(frames_of(&mut a.ws, 0x23, 400).await.is_empty(), "the repeated voter was taken");
     assert_eq!(room.vote_checks(), 0, "signatures were verified for a commit the cheap checks refuse");
     // The control: an honest commit is verified, one signature per voter.
@@ -1168,7 +1174,7 @@ async fn after_a_removal_in_a_carried_over_room_the_members_who_stayed_hold_the_
 
     let c = Commit::new(0, named(&gone));
     let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
-    propose_and_commit(&k, &mut a, 0, &body).await;
+    propose_and_commit(&k, &mut a, &mut [], 0, &body).await;
     assert!(frames_of(&mut b.ws, 0x24, 400).await.is_empty(), "a request was relayed in the room's first minute");
     assert!(frames_of(&mut a.ws, 0x23, 50).await.is_empty(), "a commit was applied in the room's first minute");
     tokio::time::sleep_until(back_at + Duration::from_millis(60_500)).await;
@@ -1176,7 +1182,7 @@ async fn after_a_removal_in_a_carried_over_room_the_members_who_stayed_hold_the_
     // nothing.
     a.ws.send(frame(&k.hex, 0x23, 0, &body)).await.unwrap();
     assert!(frames_of(&mut a.ws, 0x23, 400).await.is_empty(), "a request made in the first minute counted after it");
-    propose_and_commit(&k, &mut a, 0, &body).await;
+    propose_and_commit(&k, &mut a, &mut [&mut b], 0, &body).await;
     next_ft(&mut a.ws, 0x23).await;
     let to_a = next_ft(&mut a.ws, 0x16).await;
     let to_b = next_ft(&mut b.ws, 0x16).await;
@@ -1208,7 +1214,7 @@ async fn after_a_removal_in_a_carried_over_room_the_members_who_stayed_hold_the_
     // A second change in the same second still hands out a newer ticket.
     let c2 = Commit::new(1, None);
     let body2 = c2.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
-    propose_and_commit(&k, &mut a, 1, &body2).await;
+    propose_and_commit(&k, &mut a, &mut [&mut b], 1, &body2).await;
     let m2 = ticket_of(&next_ft(&mut a.ws, 0x16).await);
     // Ranked by `issued`, then `seq` (review R1).
     let rank = |b: &Value| (b["issued"].as_u64().unwrap(), b["seq"].as_u64().unwrap_or(0));
@@ -1258,7 +1264,7 @@ async fn a_removed_person_cannot_make_the_room_their_old_ticket_brings_back_outr
     let mut m = join(&s, &k, Signer::ed()).await;
     let c = Commit::new(0, None);
     let body = c.body(&k.id, &[(&m.key, m.id)], false);
-    propose_and_commit(&k, &mut m, 0, &body).await;
+    propose_and_commit(&k, &mut m, &mut [], 0, &body).await;
     assert!(frames_of(&mut m.ws, 0x16, 400).await.is_empty(), "the removed person was handed a ticket for their fork");
     assert_eq!(state.rooms.get(&room_id).unwrap().epoch(), 0, "the removed person changed the link alone");
 
@@ -1279,7 +1285,7 @@ async fn a_commit_in_a_room_never_carried_over_hands_out_no_ticket() {
     let mut b = join(&s, &k, Signer::ed()).await;
     let c = Commit::new(0, None);
     let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
-    propose_and_commit(&k, &mut a, 0, &body).await;
+    propose_and_commit(&k, &mut a, &mut [&mut b], 0, &body).await;
     next_ft(&mut b.ws, 0x23).await;
     assert!(frames_of(&mut b.ws, 0x16, 300).await.is_empty());
 }
@@ -1295,10 +1301,7 @@ async fn a_member_behind_a_backlog_at_a_handover_still_gets_the_link_change_befo
     let k = create(&s).await;
     let mut a = join(&s, &k, Signer::ed()).await;
     let mut b = join(&s, &k, Signer::ed()).await;
-    a.ws.send(frame(&k.hex, 0x24, 0, b"sealed request")).await.unwrap();
-    next_ft(&mut b.ws, 0x24).await;
-    b.ws.send(frame(&k.hex, 0x25, 0, b"sealed approval")).await.unwrap();
-    next_ft(&mut a.ws, 0x25).await;
+    vote(&k, &mut a, &mut [&mut b], 0).await;
     // B stops reading. About 3 MiB of edits queue up for it, at the pace the
     // room's budget allows, and then the commit.
     for _ in 0..15 {
@@ -1340,4 +1343,26 @@ async fn a_member_behind_a_backlog_at_a_handover_still_gets_the_link_change_befo
     let next = spawn(keyed()).await;
     assert_eq!(restore(&next, &ticket).await, 201);
     assert_eq!(try_join(&next, &k.hex, c.new_auth).await.unwrap()["root_epoch"], 1, "the link B was sent opens the room");
+}
+
+/// Mythos audit MP-3, through the wire: a commit whose voter has sent no
+/// EVICT_VOTE since the request is dropped, although its signature is good.
+#[tokio::test]
+async fn a_commit_is_dropped_until_every_voter_has_answered_its_request() {
+    let s = spawn(cfg()).await;
+    let k = create(&s).await;
+    let mut a = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::ed()).await;
+    let t = join(&s, &k, Signer::ed()).await;
+    // B answers a first request. The approval it gives there is not for the
+    // second one.
+    vote(&k, &mut a, &mut [&mut b], 0).await;
+    let c = Commit::new(0, named(&t));
+    let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
+    propose_and_commit(&k, &mut a, &mut [], 0, &body).await;
+    assert_refused(&s, &k, &mut a).await;
+    b.ws.send(frame(&k.hex, 0x25, 0, b"sealed vote")).await.unwrap();
+    next_ft(&mut a.ws, 0x25).await;
+    a.ws.send(frame(&k.hex, 0x23, 0, &body)).await.unwrap();
+    assert_eq!(&next_ft(&mut a.ws, 0x23).await[48..], &body[..]);
 }

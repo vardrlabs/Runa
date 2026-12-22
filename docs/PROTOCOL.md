@@ -203,8 +203,10 @@ known limits.
 - EVICT_REQUEST, EVICT_VOTE, EVICT_CANCEL: relay verbatim to other peers
   (sender excluded), like SHRED_*, held to the room's epoch. For an
   EVICT_REQUEST the server first notes who was connected, as it does for a
-  SHRED_REQUEST, and holds key changes in the room; an EVICT_CANCEL ends its
-  sender's hold (amendment K).
+  SHRED_REQUEST, and holds key changes in the room; for an EVICT_VOTE it notes
+  that its sender has answered; an EVICT_CANCEL ends its sender's hold
+  (amendment K). An EVICT_REQUEST is dropped in the first 60 seconds after a
+  restart ticket brought the room back (amendment I).
 - EVICT_COMMIT: check the votes and, if they pass, replace the room's verifier,
   salt and config, move it to a new root and close every connection still open
   that holds the target's signing key, all at once. See amendment K.
@@ -1062,7 +1064,10 @@ replaces another's. In the first 60 seconds after a restart ticket brings a
 room back it records and relays no request (amendment I). The proposer's page
 is not told: its vote runs out as unanswered, or, when nobody else had to
 approve, its commit is not echoed. A record counts for 150 seconds. A step leaves these
-records as they are, and a re-root clears them all.
+records as they are, and a re-root clears them all. For each connected member
+the server also notes when its latest EVICT_VOTE passed, as a count of the
+requests and votes the room has seen rather than a time. It cannot read
+whether a vote approves or refuses, or which request it answers.
 
 *The hold.* An EVICT_REQUEST from a connected sender also holds key changes in
 the room. For 150 seconds from when it passes, the server applies no EPOCH_KEY
@@ -1216,7 +1221,14 @@ whoever it shut out come back under that link; the sender is one of the voters; 
 recorded within the last 150 seconds; the named target, if it is still
 connected, holds the signing key whose digest the clear part names; the voters
 are distinct, connected, not the target, and connected before that request
-passed; and every member of that request's cohort is among them. The cohort is
+passed; every member of that request's cohort is among them; and every voter
+but the sender has had an EVICT_VOTE relayed since that request. The last rule
+keeps a proposer from using, in a later request, an approval it collected for
+one that was refused or ran out: the signature alone stays good until the next
+re-root (audit MP-3, December 2026). The sender's own approval is in its
+request. An honest proposer has every vote through the server before it can
+build its commit, and a commit sent again after a step counts against the same
+request and the same votes. The cohort is
 every connection that is connected now, was connected before that request
 passed, and is not the target. To the server the target is every connection
 whose signing key has the digest the clear part names, as well as the named

@@ -1349,8 +1349,8 @@ async fn process_frame(
 
         // Amendment K: sealed under the room's content key and relayed like
         // the shred frames. The server reads none of it; it only notes when a
-        // request or a cancel passed, and the commit is where it checks the
-        // votes.
+        // request, a vote or a cancel passed, and the commit is where it
+        // checks the votes.
         FT_EVICT_REQUEST | FT_EVICT_VOTE | FT_EVICT_CANCEL => {
             // Before relaying, as for SHRED_REQUEST: who could see this
             // request is the cohort its sender's commit is counted against,
@@ -1366,6 +1366,7 @@ async fn process_frame(
                     }
                 }
                 FT_EVICT_CANCEL => room.note_evict_cancel(sender),
+                FT_EVICT_VOTE => room.note_evict_vote(sender),
                 _ => {}
             }
             gjallarhorn::relay(room, &frame_bytes, sender).await;
@@ -1788,6 +1789,9 @@ mod closing_sender_tests {
             config_blob: None,
         };
         r.note_evict_request(sender);
+        for (p, _) in voters {
+            r.note_evict_vote(p.id);
+        }
         r.commit_eviction(
             &rr,
             std::time::Instant::now(),
@@ -1965,6 +1969,7 @@ mod closing_sender_tests {
         let a = peer(&r, 1, true);
         let b = peer(&r, 2, true);
         r.note_evict_request(a.id);
+        r.note_evict_vote(b.id);
         let mut new_verifier = [0u8; 32];
         for (i, x) in new_verifier.iter_mut().enumerate() {
             *x = i as u8 + 1;

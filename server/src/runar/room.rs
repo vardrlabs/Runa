@@ -247,6 +247,9 @@ pub struct ConnectedPeer {
     pub kx: Option<PeerKx>,
     pub joined_at_seq: u64,
     pub tx: PeerTx,
+    /// When this connection's latest EVICT_VOTE passed, by the room's count
+    /// (`Room::evict_order`); 0 for none.
+    evict_voted: u64,
 }
 
 /// What a peer's queue charges for one frame on top of its bytes: the slot
@@ -547,7 +550,7 @@ struct Epochs {
     /// For each peer that has sent an EVICT_REQUEST lately: when the server
     /// relayed it, and the join sequence number the next peer would have had
     /// then. A commit from that peer counts only the peers that joined before
-    /// it (amendment K). The server cannot read a request's id, so this is
+    /// it, and only votes that passed after it (amendment K). The server cannot read a request's id, so this is
     /// that sender's most recent request. Kept per sender, so a request from
     /// someone else (the target, say) cannot move the cohort of a vote already
     /// open. Under this lock because `commit_eviction` reads it beside the
@@ -555,7 +558,7 @@ struct Epochs {
     /// senders are kept (`note_evict_request_at`). A step leaves these alone
     /// and a re-root clears them: a vote names the room's root, so it
     /// survives a step.
-    evict_opened: std::collections::HashMap<[u8; 16], (Instant, u64)>,
+    evict_opened: std::collections::HashMap<[u8; 16], EvictOpened>,
     /// For each connected peer whose EVICT_REQUEST started a hold: the holds
     /// it has started lately. While any of them is open the room applies no
     /// EPOCH_KEY step (amendment K): the person being removed could otherwise
@@ -575,6 +578,17 @@ struct Epochs {
     /// Until when a room a restart ticket brought back takes no removal and
     /// no link change (`CARRY_OVER_WINDOW`). None for a room made here.
     carried_over_until: Option<Instant>,
+}
+
+/// One sender's most recent EVICT_REQUEST, as the server saw it pass.
+#[derive(Clone, Copy)]
+struct EvictOpened {
+    at: Instant,
+    /// The join sequence number the next peer would have had.
+    seq: u64,
+    /// Where it stands among the requests and votes the room has seen
+    /// (`Room::evict_order`).
+    order: u64,
 }
 
 impl Epochs {
@@ -745,6 +759,11 @@ pub struct Room {
     /// `last_edit` (through `extend_ttl`).
     pub peers: Mutex<Vec<ConnectedPeer>>,
     pub next_seq: AtomicU64,
+    /// Counts the EVICT_REQUESTs and EVICT_VOTEs that have passed, so a
+    /// commit can tell whether a vote came after its sender's request
+    /// (amendment K). A count and not a time: a vote may follow its request
+    /// within one tick of the clock.
+    evict_order: AtomicU64,
     /// The room's epoch, the epoch of its current root (amendment J), and its
     /// way in (amendment K). Lock order everywhere: this, then `peers`, then
     /// `log`.
@@ -1034,11 +1053,10 @@ fn check_commit(
     }
     // The cohort: who was in the room when this sender's request was
     // relayed. Connections opened after it neither vote nor are waited for.
-    let Some(since) = epochs
+    let Some(opened) = epochs
         .evict_opened
         .get(&sender)
-        .filter(|(at, _)| now.saturating_duration_since(*at) < EVICT_REQUEST_WINDOW)
-        .map(|(_, seq)| *seq)
+        .filter(|o| now.saturating_duration_since(o.at) < EVICT_REQUEST_WINDOW)
     else {
         return Err(Refusal::NoOpenRequest);
     };
@@ -1049,7 +1067,18 @@ fn check_commit(
         .filter(|p| p.tx.close.get().is_none())
         .map(|p| PeerView { peer_id: p.peer_id, pubkey: p.pubkey.as_deref(), joined_at_seq: p.joined_at_seq })
         .collect();
-    decide(target, voters, &views, since)
+    decide(target, voters, &views, opened.seq)?;
+    // Every voter's own EVICT_VOTE passed after this request. An approval is
+    // a signature that stays good while the root and the voter's connection
+    // do, so the sender could keep one from a vote the room refused and use
+    // it once whoever refused had gone (Mythos audit, MP-3). The sender's own
+    // approval is inside its request. The server cannot read a vote, so this
+    // is the voter's latest answer to anyone's request.
+    let answered = |id: &[u8; 16]| live(peers, id).is_some_and(|p| p.evict_voted > opened.order);
+    if !voters.iter().all(|(v, _)| *v == sender || answered(v)) {
+        return Err(Refusal::VoteNotSeen);
+    }
+    Ok(())
 }
 
 /// The entry for `id` if it is in the room's list and its connection is not
@@ -1153,6 +1182,7 @@ impl Room {
             peers: Mutex::new(Vec::new()),
             max_peers,
             next_seq: AtomicU64::new(1),
+            evict_order: AtomicU64::new(0),
             epochs: Mutex::new(Epochs {
                 state: EpochState::new(0, 0),
                 access: Access {
@@ -1338,15 +1368,18 @@ impl Room {
         }
         let cap = MAX_EVICT_REQUESTS.max(self.max_peers);
         let opened = &mut epochs.evict_opened;
-        opened.retain(|id, (at, _)| {
-            connected.contains(id) && now.saturating_duration_since(*at) < EVICT_REQUEST_WINDOW
+        opened.retain(|id, o| {
+            connected.contains(id) && now.saturating_duration_since(o.at) < EVICT_REQUEST_WINDOW
         });
         if !opened.contains_key(&sender) && opened.len() >= cap {
-            if let Some(oldest) = opened.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| *k) {
+            if let Some(oldest) = opened.iter().min_by_key(|(_, o)| o.at).map(|(k, _)| *k) {
                 opened.remove(&oldest);
             }
         }
-        opened.insert(sender, (now, seq));
+        // Counted before the request is relayed, so any answer to it counts
+        // as later.
+        let order = self.evict_order.fetch_add(1, Ordering::SeqCst) + 1;
+        opened.insert(sender, EvictOpened { at: now, seq, order });
         // The request holds key changes in the room, if this sender's bound
         // allows it (`StepHolds::start`). Only connected senders are kept, so
         // the cap is never reached in a room within its `max_peers`; if it
@@ -1358,6 +1391,16 @@ impl Room {
             holds.entry(sender).or_default().start(now);
         }
         true
+    }
+
+    /// An EVICT_VOTE from `sender` is being relayed (amendment K). The server
+    /// cannot read which request it answers, or how; it notes that one
+    /// passed, for `check_commit`. Lock order: `peers` alone.
+    pub fn note_evict_vote(&self, sender: [u8; 16]) {
+        let mut peers = self.peers.lock().unwrap();
+        if let Some(p) = peers.iter_mut().find(|p| p.peer_id == sender) {
+            p.evict_voted = self.evict_order.fetch_add(1, Ordering::SeqCst) + 1;
+        }
     }
 
     /// An EVICT_CANCEL from `sender` is being relayed (amendment K). The
@@ -1531,7 +1574,7 @@ impl Room {
             kx: kx.clone(),
             joined_at_seq: seq,
         };
-        peers.push(ConnectedPeer { peer_id: entry.peer_id, pubkey, kx, joined_at_seq: seq, tx });
+        peers.push(ConnectedPeer { peer_id: entry.peer_id, pubkey, kx, joined_at_seq: seq, tx, evict_voted: 0 });
         Ok((entry, epochs.view()))
     }
 
@@ -1723,8 +1766,8 @@ impl Room {
     /// verified (review I1), made under the room's locks: the room has not
     /// been handed over and is past its first minute after a restore; the
     /// header names the room's epoch; the sender is a
-    /// voter; the sender has a request on record; and the voters are distinct
-    /// and exactly that request's cohort. Returns the room's root epoch,
+    /// voter; the sender has a request on record; the voters are distinct and
+    /// exactly that request's cohort; and each has sent a vote since it. Returns the room's root epoch,
     /// which every vote must name, and each voter with the signing key it
     /// joined with, in the commit's order, for the signatures to be checked
     /// against. `commit_eviction` makes every check again under its own
@@ -4024,7 +4067,16 @@ mod evict_tests {
         }
     }
 
+    /// Every voter answers the request that is open, as each one's page does.
+    fn votes_pass(r: &Room, rr: &ReRoot) {
+        for (id, _) in &rr.voters {
+            r.note_evict_vote(*id);
+        }
+    }
+
+    /// The votes and then the commit.
     fn commit(r: &Room, rr: &ReRoot, frame: &Bytes, sender: [u8; 16]) -> Result<u32, Refusal> {
+        votes_pass(r, rr);
         r.commit_eviction(
             rr,
             Instant::now(),
@@ -4554,6 +4606,7 @@ mod evict_tests {
         }
         let frame = Bytes::from(vec![0u8; 40]);
         let rr = reroot(0, target(t.id, 3), &[(&a, 1), (&b, 2)]);
+        votes_pass(&r, &rr);
         assert_eq!(r.commit_eviction(&rr, start + Duration::from_secs(1), &frame, a.id, &frame, &frame, None), Ok(1));
     }
 
@@ -4696,6 +4749,7 @@ mod evict_tests {
         r.note_evict_request_at(a.id, t0);
         r.note_evict_request_at(a.id, t0 + Duration::from_secs(150));
         r.note_evict_request_at(a.id, t0 + Duration::from_secs(300));
+        r.note_evict_vote(b.id);
         let step = Bytes::from(vec![0x57u8; 32]);
         let now = t0 + Duration::from_secs(301);
         assert_eq!(r.step_epoch(1, now, Duration::ZERO, &step, t.id, &Bytes::from_static(ERR_KX_LESS)), Offer::Advanced);
@@ -4756,6 +4810,8 @@ mod evict_tests {
         assert_eq!(r.admit_commit(0, tg, &[a.id; 32], &hash_auth_key(&NEW_AUTH), a.id, now), Err(Refusal::DuplicateVoter));
         assert_eq!(r.admit_commit(0, tg, &[a.id], &hash_auth_key(&NEW_AUTH), a.id, now), Err(Refusal::MissingVoter));
         assert_eq!(r.admit_commit(0, tg, &[a.id, [0xEE; 16]], &hash_auth_key(&NEW_AUTH), a.id, now), Err(Refusal::VoterAbsent));
+        assert_eq!(r.admit_commit(0, tg, &[a.id, b.id], &hash_auth_key(&NEW_AUTH), a.id, now), Err(Refusal::VoteNotSeen));
+        r.note_evict_vote(b.id);
         assert_eq!(r.admit_commit(0, tg, &[b.id, a.id], &hash_auth_key(&NEW_AUTH), a.id, now), Ok((0, vec![(b.id, key(2)), (a.id, key(1))])));
     }
 
@@ -4844,6 +4900,7 @@ mod evict_tests {
         let rr = reroot(0, None, &[(&a, 1), (&b, 2)]);
         let none = Bytes::new();
         assert_eq!(step_at(&r, 1, t0 + secs(1), b.id), Offer::Refused, "the room is held");
+        votes_pass(&r, &rr);
         assert_eq!(r.commit_eviction(&rr, t0 + secs(1), &frame, a.id, &none, &none, None), Ok(1));
         assert_eq!(step_at(&r, 2, t0 + secs(2), b.id), Offer::Advanced);
         assert_eq!((r.epoch(), r.root_epoch()), (2, 1));
@@ -4929,6 +4986,7 @@ mod evict_tests {
         let frame = Bytes::from(vec![0xC0u8; 40]);
         let rr = ReRoot { root: 0, ..reroot(1, None, &[(&a, 1), (&b, 2)]) };
         let none = Bytes::new();
+        votes_pass(&r, &rr);
         assert_eq!(r.commit_eviction(&rr, t0 + secs(302), &frame, a.id, &none, &none, None), Ok(2));
     }
 
@@ -4994,7 +5052,44 @@ mod evict_tests {
         let none = Bytes::new();
         assert_eq!(r.commit_eviction(&rr, t0 + secs(151), &frame, a.id, &none, &none, None), Err(Refusal::NoOpenRequest));
         assert_eq!((r.epoch(), r.root_epoch()), (0, 0));
+        votes_pass(&r, &rr);
         assert_eq!(r.commit_eviction(&rr, t0 + secs(149), &frame, a.id, &none, &none, None), Ok(1));
+    }
+
+    /// Mythos audit MP-3. An approval is a signature that stays good for as
+    /// long as the room's root and the voter's connection do. M and A
+    /// approved removing T, B refused, and M kept A's signature: once B had
+    /// gone, M sent any new request and the old commit, and T was removed on
+    /// a vote the room had turned down. A vote now has to have passed after
+    /// the request the commit is counted against.
+    #[test]
+    fn an_approval_given_to_an_earlier_request_does_not_pass_a_later_one() {
+        let r = room();
+        let m = member(&r, 1, true);
+        let a = member(&r, 2, true);
+        let b = member(&r, 3, true);
+        let t = member(&r, 4, true);
+        let t0 = Instant::now();
+        let none = Bytes::new();
+        let frame = Bytes::from(vec![0xC0u8; 40]);
+        let rr = reroot(0, target(t.id, 4), &[(&m, 1), (&a, 2)]);
+        let commit_at = |at| r.commit_eviction(&rr, at, &frame, m.id, &none, &none, None);
+        r.note_evict_request_at(m.id, t0);
+        r.note_evict_vote(a.id);
+        assert_eq!(commit_at(t0 + secs(1)), Err(Refusal::MissingVoter), "B is here and has not agreed");
+        r.remove_peer(&b.id);
+        let t1 = t0 + secs(160);
+        r.note_evict_request_at(m.id, t1);
+        assert_eq!(
+            r.admit_commit(0, rr.target, &[m.id, a.id], &rr.verifier, m.id, t1),
+            Err(Refusal::VoteNotSeen),
+            "refused before any signature is checked"
+        );
+        assert_eq!(commit_at(t1), Err(Refusal::VoteNotSeen));
+        assert_eq!(r.epoch(), 0);
+        // Once A has answered the new request, it is an ordinary commit.
+        r.note_evict_vote(a.id);
+        assert_eq!(commit_at(t1), Ok(1));
     }
 
     /// Review M8: 4014 reads back as Evicted, any other code as a protocol
@@ -5045,6 +5140,7 @@ mod evict_tests {
         for at in 0..80u32 {
             r.note_evict_request_at(a.id, now);
             let rr = reroot(at, None, &[(&a, 1), (&b, 2)]);
+            votes_pass(&r, &rr);
             r.commit_eviction(&rr, now, &Bytes::from(vec![0u8; 40]), a.id, &none, &none, Some(&KEY))
                 .expect("the commit lands");
             let mut ticket = None;
@@ -5618,6 +5714,7 @@ mod carry_over_tests {
         assert_eq!(r.commit_eviction(&rr, t + secs(59), &frame, m, &none, &none, None), Err(Refusal::CarriedOver));
         assert_eq!(r.commit_eviction(&rr, t + secs(61), &frame, m, &none, &none, None), Err(Refusal::NoOpenRequest));
         assert!(r.note_evict_request_at(m, t + secs(61)));
+        r.note_evict_vote(other);
         assert_eq!(r.commit_eviction(&rr, t + secs(62), &frame, m, &none, &none, None), Ok(2));
     }
 
@@ -5635,6 +5732,7 @@ mod carry_over_tests {
         let (a, _, mut rx_a) = connect_with(&r, 1 << 20);
         let (b, _, mut rx_b) = connect_with(&r, 1 << 20);
         assert!(r.note_evict_request_at(a, t));
+        r.note_evict_vote(b);
         let (_late, _, mut rx_late) = connect_with(&r, 1 << 20);
         let voters = vec![(a, vec![1u8; 32]), (b, vec![1u8; 32])];
         let verifier = crate::heimdall::verifier::hash_auth_key(&[0xB2; 32]);
