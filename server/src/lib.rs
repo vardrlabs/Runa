@@ -48,16 +48,27 @@ pub struct AppState {
     pub rooms_created: Arc<RateLimiter<String>>,
     pub named_created: Arc<RateLimiter<String>>,
     pub name_lookup_ip: Arc<RateLimiter<String>>,
+    /// The lookups all the clients of one IPv6 /56 or /48, or of the Tor
+    /// network, may take of the process's: half, as for websockets.
+    pub name_lookup_block: Arc<RateLimiter<String>>,
     pub name_lookup_global: Arc<RateLimiter<String>>,
+    /// Vote signatures checked for each client address (`bifrost::vote_budget`).
+    pub vote_checks: Arc<RateLimiter<String>>,
 }
 
 impl AppState {
     pub fn new(cfg: Config) -> Self {
         let started_at = runar::room::unix_now();
-        let ghost_key = Arc::new({
-            let mut k = [0u8; 32];
-            getrandom::fill(&mut k).expect("system RNG unavailable");
-            k
+        // From the restart key where there is one: a room brought back after a
+        // restart keeps its salt, so a missing id has to keep its own too, or
+        // two answers around a restart tell which is which (final sweep, SN-3).
+        let ghost_key = Arc::new(match &cfg.restart_key {
+            Some(key) => key.derive(b"runa/v1/ghost-salts"),
+            None => {
+                let mut k = [0u8; 32];
+                getrandom::fill(&mut k).expect("system RNG unavailable");
+                k
+            }
         });
         AppState {
             cfg: Arc::new(cfg.clone()),
@@ -73,7 +84,9 @@ impl AppState {
             rooms_created: Arc::new(RateLimiter::new(cfg.rooms_created_per_ip_per_hour, Duration::from_secs(3600), 100_000)),
             named_created: Arc::new(RateLimiter::new(cfg.named_rooms_created_per_ip_per_hour, Duration::from_secs(3600), 100_000)),
             name_lookup_ip: Arc::new(RateLimiter::new(cfg.name_lookups_per_ip_per_min, Duration::from_secs(60), 100_000)),
+            name_lookup_block: Arc::new(RateLimiter::new((cfg.name_lookups_global_per_min / 2).max(cfg.name_lookups_per_ip_per_min), Duration::from_secs(60), 100_000)),
             name_lookup_global: Arc::new(RateLimiter::new(cfg.name_lookups_global_per_min, Duration::from_secs(60), 8)),
+            vote_checks: Arc::new(crate::bifrost::vote_budget(crate::bifrost::VOTE_BUDGETS_PER_ADDRESS, 10_000)),
         }
     }
 }
@@ -111,7 +124,9 @@ impl AppState {
             &self.rooms_created,
             &self.named_created,
             &self.name_lookup_ip,
+            &self.name_lookup_block,
             &self.name_lookup_global,
+            &self.vote_checks,
         ] {
             limiter.sweep();
         }
@@ -418,5 +433,27 @@ mod hand_over_tests {
             "the handover took {took:?} with eight stalled members; it is meant to wait for all of them at once"
         );
         drop(held);
+    }
+}
+
+#[cfg(test)]
+mod boot_tests {
+    use super::*;
+
+    /// A room brought back after a restart keeps its salt. A missing id's
+    /// made-up one used to change with the process, so asking before and
+    /// after a restart told a live room from a missing one.
+    #[test]
+    fn a_missing_rooms_salt_survives_a_restart_like_a_live_ones() {
+        let cfg = |key: Option<[u8; 32]>| crate::config::Config {
+            restart_key: key.map(crate::runar::ticket::RestartKey),
+            ..crate::config::Config::default()
+        };
+        let salt = |s: &AppState| crate::bifrost::http::dummy_salt_for(&s.ghost_key, &[7; 16]);
+        let (before, after) = (AppState::new(cfg(Some([1; 32]))), AppState::new(cfg(Some([1; 32]))));
+        assert_eq!(salt(&before), salt(&after));
+        assert_ne!(salt(&before), salt(&AppState::new(cfg(Some([2; 32])))), "it must depend on the key");
+        assert_ne!(*before.ghost_key, [1; 32], "the restart key itself is not used for it");
+        assert_ne!(salt(&AppState::new(cfg(None))), salt(&AppState::new(cfg(None))), "with no key, nothing carries over");
     }
 }

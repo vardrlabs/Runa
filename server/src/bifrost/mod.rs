@@ -261,11 +261,19 @@ const VOTE_CHECKS_BURST: u32 = 4 * evict::MAX_VOTES as u32;
 /// Counting signatures rather than commits lets an honest proposer send its
 /// commit again at once after a step, which a one-commit-per-second limit
 /// would refuse.
-fn vote_budget() -> RateLimiter<()> {
+///
+/// A client address has `VOTE_BUDGETS_PER_ADDRESS` of these between all its
+/// connections, kept while it is away: one that came back used to start with
+/// the whole burst again, and reconnecting got it 1,600 checks a second (final
+/// sweep, SN-2). Several, so that someone being removed cannot spend the
+/// budget of a member at the same address as easily.
+pub fn vote_budget(of: u32, max_tracked: usize) -> RateLimiter<String> {
     let window = Duration::from_secs(u64::from(VOTE_CHECKS_BURST / VOTE_CHECKS_PER_SEC));
-    // One key, for this connection, in a table of one.
-    RateLimiter::new(VOTE_CHECKS_BURST, window, 1)
+    RateLimiter::new(VOTE_CHECKS_BURST * of, window, max_tracked)
 }
+
+/// See `vote_budget`.
+pub const VOTE_BUDGETS_PER_ADDRESS: u32 = 4;
 
 struct ConnLimits {
     frames: RateLimiter<()>,
@@ -563,7 +571,6 @@ async fn run_connection(
     cfg: std::sync::Arc<crate::config::Config>,
     ip: String,
 ) -> ConnResult {
-    let _ = &ip;
     let (mut sink, mut stream) = socket.split();
     let Some(room_id) = http::parse_room_hex(&room_hex) else {
         return Err(WireCode::ProtocolError);
@@ -711,9 +718,16 @@ async fn run_connection(
     let write_limit = cfg.socket_idle_limit;
     let budget = room.inbound(&cfg);
     let mut flow = budget.flow(&ip);
-    while let Err(wait) = budget.take(&mut flow, JOIN_COST, std::time::Instant::now()) {
-        tokio::time::sleep(wait).await;
+    // At a full room nothing is paid and nothing waits: `join` refuses it
+    // below, and connections kept at the door would otherwise spend the room's
+    // budget on joins that never happen.
+    while !room.is_full() {
+        match budget.take(&mut flow, JOIN_COST, std::time::Instant::now()) {
+            Ok(()) => break,
+            Err(wait) => tokio::time::sleep(wait).await,
+        }
     }
+    budget.withdraw(&flow);
 
     // The real bound on a peer's outbound queue is
     // `max_queued_bytes_per_conn`, enforced by `PeerTx`, which charges every
@@ -774,6 +788,7 @@ async fn run_connection(
         }
     };
     let peer_id = entry.peer_id;
+    flow.let_in();
 
     {
         // One read guard, dropped before anything else is locked. These three
@@ -855,7 +870,7 @@ async fn run_connection(
     // whole room log, so letting them queue turns one small frame into an
     // unbounded fan-out of spawned tasks and egress.
     let sync_slot = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-    let vote_budget = vote_budget();
+    let vote_budget = vote_budget(1, 1);
     // Frames answering this connection's own requests: DOC_ACK and PONG.
     let mut direct: Vec<Bytes> = Vec::new();
     // Every limit on a connection counts whole messages, so one that starts a
@@ -1096,7 +1111,7 @@ async fn run_connection(
         // The room has taken the frame, which is progress however long it
         // was held: a hold must not leave the deadline nearly spent.
         idle.as_mut().reset(tokio::time::Instant::now() + cfg.socket_idle_limit);
-        match process_frame(&state, &room, peer_id, &data, &sync_slot, &vote_budget, caps, &mut direct).await {
+        match process_frame(&state, &room, peer_id, &data, &sync_slot, &vote_budget, &ip, caps, &mut direct).await {
             Ok(()) => {}
             Err(Some(code)) => { conn_ok = Err(code); break; }
             Err(None) => {}
@@ -1236,7 +1251,8 @@ async fn process_frame(
     sender: [u8; 16],
     data: &[u8],
     sync_slot: &std::sync::Arc<tokio::sync::Semaphore>,
-    vote_budget: &RateLimiter<()>,
+    vote_budget: &RateLimiter<String>,
+    client: &String,
     caps: Caps,
     direct: &mut Vec<Bytes>,
 ) -> Result<(), Option<WireCode>> {
@@ -1445,8 +1461,11 @@ async fn process_frame(
                 return Ok(());
             };
             // Then the work is paid for: one token per signature, from this
-            // connection's own budget (`VOTE_CHECKS_PER_SEC`).
-            if !vote_budget.check_n(&(), voters.len() as u32) {
+            // connection's own budget (`VOTE_CHECKS_PER_SEC`) and from its
+            // address's.
+            if !vote_budget.check_n(&String::new(), voters.len() as u32)
+                || !state.vote_checks.check_n(client, voters.len() as u32)
+            {
                 return Ok(());
             }
             // Signatures are checked outside the room's locks, against the
@@ -1829,7 +1848,7 @@ mod closing_sender_tests {
         let slot = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let mut direct = Vec::new();
         let caps = Caps { acks: true, heartbeat: true };
-        let _ = process_frame(state, r, sender, data, &slot, &vote_budget(), caps, &mut direct).await;
+        let _ = process_frame(state, r, sender, data, &slot, &vote_budget(1, 1), &"client".to_string(), caps, &mut direct).await;
     }
 
     fn drain(p: &mut Peer) -> Vec<Bytes> {
@@ -1993,11 +2012,11 @@ mod closing_sender_tests {
         let caps = Caps { acks: true, heartbeat: true };
         let slot = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let mut direct = Vec::new();
-        let _ = process_frame(&s, &r, a.id, &ping, &slot, &vote_budget(), caps, &mut direct).await;
+        let _ = process_frame(&s, &r, a.id, &ping, &slot, &vote_budget(1, 1), &"client".to_string(), caps, &mut direct).await;
         assert_eq!(direct.len(), 1, "a live member is answered");
         r.remove_peer(&a.id);
         direct.clear();
-        let _ = process_frame(&s, &r, a.id, &ping, &slot, &vote_budget(), caps, &mut direct).await;
+        let _ = process_frame(&s, &r, a.id, &ping, &slot, &vote_budget(1, 1), &"client".to_string(), caps, &mut direct).await;
         assert!(direct.is_empty(), "a connection out of the room was answered: {} frame(s)", direct.len());
     }
 
@@ -2048,17 +2067,64 @@ mod closing_sender_tests {
         let mut body = evict::encode_clear(&clear);
         body.extend_from_slice(b"tail");
         let data = frame(FT_EVICT_COMMIT, 0, &body);
-        let budget = vote_budget();
         let slot = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let caps = Caps { acks: true, heartbeat: true };
         let mut direct = Vec::new();
+        let budget = vote_budget(1, 1);
         for _ in 0..200 {
-            let _ = process_frame(&s, &r, a.id, &data, &slot, &budget, caps, &mut direct).await;
+            let _ = process_frame(&s, &r, a.id, &data, &slot, &budget, &"client".to_string(), caps, &mut direct).await;
         }
         let checked = r.vote_checks();
         assert!(checked >= 64, "the burst pays for 64 frames, {checked} were checked");
         assert!(checked < 100, "{checked} signatures were checked for 200 frames");
         assert_eq!(r.epoch(), 0);
+    }
+
+    /// Coming back does not start the budget again: an address's connections
+    /// have four budgets between them, however many there are one after
+    /// another.
+    #[tokio::test]
+    async fn an_address_pays_for_signatures_across_its_connections() {
+        let s = state();
+        let r = room();
+        let mut checked_before = 0;
+        for n in 0..12u8 {
+            let a = peer(&r, n * 2 + 1, true);
+            let b = peer(&r, n * 2 + 2, true);
+            r.note_evict_request(a.id);
+            r.note_evict_vote(b.id);
+            let mut new_verifier = [0u8; 32];
+            for (i, x) in new_verifier.iter_mut().enumerate() {
+                *x = i as u8 + 1;
+            }
+            let clear = evict::CommitClear {
+                request_id: [9; 16],
+                target: None,
+                new_verifier,
+                new_salt: [3; 16],
+                config_blob: b"",
+                votes: vec![evict::Vote { voter: a.id, sig: [0; 64] }, evict::Vote { voter: b.id, sig: [0; 64] }],
+                tail: &[],
+            };
+            let mut body = evict::encode_clear(&clear);
+            body.extend_from_slice(b"tail");
+            let data = frame(FT_EVICT_COMMIT, 0, &body);
+            let slot = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+            let caps = Caps { acks: true, heartbeat: true };
+            let budget = vote_budget(1, 1);
+            for _ in 0..100 {
+                let _ = process_frame(&s, &r, a.id, &data, &slot, &budget, &"one address".to_string(), caps, &mut Vec::new()).await;
+            }
+            let now = r.vote_checks();
+            if n == 0 {
+                assert!(now >= 64, "the first connection's own budget pays for 64 frames, {now} were checked");
+            }
+            checked_before = now;
+            r.remove_peer(&a.id);
+            r.remove_peer(&b.id);
+        }
+        // Four budgets of 128 tokens at two a frame, and what refilled.
+        assert!(checked_before < 400, "{checked_before} frames were checked for twelve connections in a row");
     }
 
     /// A full commit asks for 32 signature checks, a few milliseconds of
@@ -2234,7 +2300,7 @@ mod replay_tests {
         let mut direct = Vec::new();
         let caps = Caps { acks: false, heartbeat: false };
         let req = frame(FT_DOC_SYNC_REQ, br#"{"from_index":0}"#);
-        process_frame(&state, r, id, &req, &slot, &vote_budget(), caps, &mut direct).await.unwrap();
+        process_frame(&state, r, id, &req, &slot, &vote_budget(1, 1), &"client".to_string(), caps, &mut direct).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         Reader { id, rx, meter }
     }

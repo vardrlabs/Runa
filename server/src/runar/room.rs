@@ -1669,6 +1669,11 @@ impl Room {
         true
     }
 
+    /// Whether every place in the room is taken.
+    pub fn is_full(&self) -> bool {
+        self.peers.lock().unwrap().len() >= self.max_peers
+    }
+
     /// Whether `peer_id` is in the room's list and not being closed.
     pub fn is_live(&self, peer_id: &[u8; 16]) -> bool {
         live(&self.peers.lock().unwrap(), peer_id).is_some()

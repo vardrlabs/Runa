@@ -881,6 +881,35 @@ async fn a_connection_over_the_per_address_limit_is_refused_with_a_code_the_page
     assert_eq!(ft, 0x02, "a slot freed by a closed connection must be usable again");
 }
 
+/// The server answers so many name lookups a minute for everyone together, and
+/// one host with a routed /48 could use them all up, so a shared room's name
+/// stopped working for everyone else. A block's clients share half.
+#[tokio::test]
+async fn one_routed_block_cannot_use_up_everyones_name_lookups() {
+    let cfg = runa_server::config::Config {
+        name_lookups_global_per_min: 40,
+        name_lookups_per_ip_per_min: 5,
+        trusted_proxy: true,
+        ..test_config()
+    };
+    let server = spawn_server_with(cfg).await;
+    let ask = |from: String| {
+        let url = format!("{server}/api/names/resolve");
+        async move {
+            let body = json!({ "name": "team-notes-1" });
+            reqwest::Client::new().post(url).header("x-forwarded-for", from).json(&body).send().await.unwrap().status().as_u16()
+        }
+    };
+    let mut answered = 0;
+    for i in 0..60 {
+        answered += usize::from(ask(format!("2001:db8:77:{:x}::1", 0x100 * (i + 1))).await == 200);
+    }
+    assert!((15..=25).contains(&answered), "one /48 got {answered} of 40 lookups");
+    for i in 0..10 {
+        assert_eq!(ask(format!("198.51.100.{i}")).await, 200, "someone else was refused");
+    }
+}
+
 /// One routed /48 holds 65,536 /64s, each a client of its own, and used to be
 /// able to take every websocket the server allows. Its clients share half.
 #[tokio::test]

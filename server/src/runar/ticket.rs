@@ -42,6 +42,16 @@ pub const MAX_TICKET_LEN: usize = 64 * 1024;
 #[derive(Clone)]
 pub struct RestartKey(pub [u8; 32]);
 
+impl RestartKey {
+    /// A key for another use, the same in every process with this restart key.
+    pub fn derive(&self, label: &[u8]) -> [u8; 32] {
+        use hmac::{Hmac, Mac};
+        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&self.0).expect("HMAC accepts any key length");
+        mac.update(label);
+        mac.finalize().into_bytes().into()
+    }
+}
+
 impl std::fmt::Debug for RestartKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RestartKey(..)")

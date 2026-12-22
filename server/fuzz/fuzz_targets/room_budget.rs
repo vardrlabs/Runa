@@ -78,7 +78,12 @@ fuzz_target!(|data: &[u8]| {
                 // A new connection from one of four addresses.
                 if flows.iter().filter(|f| f.is_some()).count() < MAX_FLOWS {
                     let addr = ["a", "b", "c", "d"][usize::from(input.byte().unwrap_or(0) % 4)];
-                    flows.push(Some((budget.flow(addr), None)));
+                    let mut flow = budget.flow(addr);
+                    // Some are still at the door.
+                    if input.byte().unwrap_or(0) % 4 != 0 {
+                        flow.let_in();
+                    }
+                    flows.push(Some((flow, None)));
                 }
             }
             1 => {
@@ -138,6 +143,7 @@ fuzz_target!(|data: &[u8]| {
     // asks when told to, while the others keep a frame of their own waiting,
     // some leaving after every one and some asking late.
     let mut promised = budget.flow("z");
+    promised.let_in();
     let since = clock;
     let bound = longest_wait(MAX_FLOWS + 1, capacity as usize, rate) + Duration::from_millis(500);
     let mut ask_at = clock;

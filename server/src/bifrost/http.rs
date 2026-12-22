@@ -138,8 +138,10 @@ pub async fn names_resolve(
     headers: HeaderMap,
     Json(body): Json<ResolveBody>,
 ) -> Response {
-    let ip = rate_limit_key(state.cfg.trusted_proxy, &headers, addr);
-    if !state.name_lookup_ip.check(&ip) || !state.name_lookup_global.check(&"__global__".to_string()) {
+    let groups = crate::heimdall::clientip::socket_groups(state.cfg.trusted_proxy, &headers, addr);
+    if !state.name_lookup_ip.check(&groups[0])
+        || !groups[1..].iter().all(|g| state.name_lookup_block.check(g))
+        || !state.name_lookup_global.check(&"__global__".to_string()) {
         return wire_code_response(StatusCode::TOO_MANY_REQUESTS, WireCode::RateLimited);
     }
     if names::validate(&body.name).is_err() {

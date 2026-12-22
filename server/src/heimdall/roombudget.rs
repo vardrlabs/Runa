@@ -72,7 +72,9 @@
 //! room's rate, saved up to four seconds of it), and a frame it covers goes as
 //! soon as the bucket can pay, past every line. It is enough for typing and
 //! votes, and thirty-two connections using all of it take an eighth of the
-//! room. A connection starts with none, so coming back buys nothing.
+//! room. A connection starts with none, and earns none while it waits to be let
+//! in, so neither coming back nor crowding the door buys anything (the room
+//! bounds its members, and nothing bounds how many wait to join).
 //!
 //! The address is the client pseudonym the rate limiters use (an IPv6 client
 //! counts by its /64). A visitor over Tor arrives with a pseudonym per
@@ -214,6 +216,17 @@ pub struct Flow<'a> {
     /// What is left of its own allowance, and since when.
     light: f64,
     light_at: Option<Instant>,
+    /// Whether the connection is in the room. One still waiting for its join
+    /// to be paid for has no allowance of its own: nothing bounds how many of
+    /// those there are.
+    member: bool,
+}
+
+impl Flow<'_> {
+    /// The room has taken this connection in: its own allowance starts now.
+    pub fn let_in(&mut self) {
+        self.member = true;
+    }
 }
 
 impl Drop for Flow<'_> {
@@ -333,7 +346,7 @@ impl RoomBudget {
             .entry(address.to_string())
             .or_insert(Address { connections: 0, finish: 0.0, clock: 0.0 })
             .connections += 1;
-        Flow { budget: self, id, address: address.to_string(), finish: 0.0, light: 0.0, light_at: None }
+        Flow { budget: self, id, address: address.to_string(), finish: 0.0, light: 0.0, light_at: None, member: false }
     }
 
     /// Spend `cost` for one frame from `flow`. `Err` carries how long to hold
@@ -347,7 +360,7 @@ impl RoomBudget {
         s.advance(now, self.rate, self.capacity);
         let saved = flow.light_at.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
         flow.light = (flow.light + saved * self.rate * LIGHT_PART).min(LIGHT_SAVED * self.rate * LIGHT_PART);
-        flow.light_at = Some(now);
+        flow.light_at = flow.member.then_some(now);
 
         let at = s.waiting.iter().position(|w| w.flow == flow.id);
         // On its own allowance: past every line, and out of nobody's share.
@@ -446,7 +459,7 @@ impl RoomBudget {
         }
         // Or when its own allowance will cover it.
         let light = (cost - flow.light) / (self.rate * LIGHT_PART);
-        if cost <= LIGHT_SAVED * self.rate * LIGHT_PART {
+        if flow.member && cost <= LIGHT_SAVED * self.rate * LIGHT_PART {
             wait = wait.min(light.max((cost - s.tokens) / self.rate));
         }
         if let Some(w) = fresh {
@@ -887,6 +900,7 @@ mod tests {
         let mut flood: Vec<(Flow<'_>, Duration)> =
             (0..30).map(|i| (b.flow(&if i < 15 { "office".into() } else { format!("a-{i}") }), Duration::ZERO)).collect();
         let mut typist = b.flow("office");
+        typist.let_in();
         let (mut t, mut asked, mut at) = (Duration::ZERO, None, Duration::from_secs(20));
         let mut longest = Duration::ZERO;
         while t < Duration::from_secs(140) {
@@ -913,5 +927,44 @@ mod tests {
         longest = longest.max(asked.map_or(Duration::ZERO, |s| t - s));
         eprintln!("typing beside fifteen flooding connections: the longest an edit waited was {longest:?}");
         assert!(longest <= Duration::from_secs(12), "an edit waited {longest:?}");
+    }
+
+    /// Final sweep, SN-1. Three hundred sockets waiting at the door ask for
+    /// the price of a join over and over. Each used to earn the allowance
+    /// meant for members and spend it ahead of every line, which held a
+    /// member's paste for minutes.
+    #[test]
+    fn a_crowd_at_the_door_cannot_hold_a_members_frame() {
+        let t0 = Instant::now();
+        let b = RoomBudget::new(MIB as u64, (MIB + 88) as u64, t0);
+        let mut door: Vec<(Flow<'_>, Duration)> = (0..320).map(|i| (b.flow(&format!("d-{}", i % 40)), Duration::ZERO)).collect();
+        let mut flood: Vec<(Flow<'_>, Duration)> = (0..30).map(|i| (b.flow(&format!("m-{i}")), Duration::ZERO)).collect();
+        flood.iter_mut().for_each(|f| f.0.let_in());
+        let mut victim = b.flow("victim");
+        victim.let_in();
+        let start = Duration::from_secs(20);
+        let (mut t, mut at) = (Duration::ZERO, start);
+        let waited = loop {
+            assert!(t < start + longest_wait(32, MIB + 88, MIB as u64), "still waiting");
+            for (f, next) in door.iter_mut() {
+                if t >= *next {
+                    *next = t + b.take(f, 768, t0 + t).err().unwrap_or(Duration::ZERO);
+                }
+            }
+            for (f, next) in flood.iter_mut() {
+                if t >= *next {
+                    *next = t + b.take(f, 64 * 1024, t0 + t).err().unwrap_or(Duration::ZERO);
+                }
+            }
+            if t >= at {
+                match b.take(&mut victim, 512 * 1024, t0 + t) {
+                    Ok(()) => break t - start,
+                    Err(w) => at = t + w,
+                }
+            }
+            t += Duration::from_millis(5);
+        };
+        eprintln!("320 sockets at the door: a 512 KiB frame waited {waited:?}");
+        assert!(waited < Duration::from_secs(20), "waited {waited:?}");
     }
 }

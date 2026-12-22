@@ -60,9 +60,13 @@ pub fn client_groups(trusted_proxy: bool, headers: &HeaderMap, peer: SocketAddr)
 /// the last `X-Forwarded-For` line. `HeaderMap::get` gives the first line,
 /// which is the client's own when the proxy adds a line rather than
 /// appending to it.
+///
+/// Split as bytes: a client can put a byte outside ASCII in its own part of a
+/// line the proxy appends to, and reading the whole line as text then failed
+/// and counted the client as the proxy (final sweep, SN-4).
 fn forwarded_for(headers: &HeaderMap) -> Option<&str> {
-    let line = headers.get_all("x-forwarded-for").iter().next_back()?.to_str().ok()?;
-    line.rsplit(',').map(str::trim).find(|s| !s.is_empty())
+    let line = headers.get_all("x-forwarded-for").iter().next_back()?.as_bytes();
+    line.rsplit(|b| *b == b',').map(|p| std::str::from_utf8(p).unwrap_or("not an address").trim()).find(|s| !s.is_empty())
 }
 
 /// The groups a client's websockets are counted in: `client_groups`, and for a
@@ -324,5 +328,16 @@ mod tests {
         for other in ["2001:db8:77:1::5", "::ffff:192.0.2.7"] {
             assert_eq!(socket_groups(false, &h, p(other)), client_groups(false, &h, p(other)));
         }
+    }
+
+    /// A byte outside ASCII in the part of the line the client wrote must not
+    /// hide the part the proxy wrote.
+    #[test]
+    fn an_odd_byte_from_the_client_does_not_hide_the_proxys_address() {
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", axum::http::HeaderValue::from_bytes(b"\xff\xfe, 9.9.9.9").unwrap());
+        assert_eq!(client_identity(true, &h, peer()), "9.9.9.9");
+        h.insert("x-forwarded-for", axum::http::HeaderValue::from_bytes(b"9.9.9.9, \xff").unwrap());
+        assert_ne!(client_identity(true, &h, peer()), "127.0.0.1", "it would count as the proxy itself");
     }
 }
