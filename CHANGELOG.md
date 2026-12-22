@@ -96,20 +96,25 @@ under the fixed handover.
   32 people, a room where more than that would have to agree can't do either
   until some of them have left. Once everyone has agreed, each member receives
   it sealed to them alone, the server stops accepting the old one, and the
-  room's key starts again from the new one. The removed person's page says they
-  were removed, and their old link or passphrase no longer opens the room. Their
-  tab keeps what it already had on screen, read-only, so they can still read,
-  copy or export it, but nothing written afterwards reaches it. Changing the
-  link with nobody removed is what an everyday room can do about someone who
-  once had the link, and a shared room changes its passphrase the same way. A
-  member's tab applies a change only for a request it saw itself; a tab that was
-  left out of a change says so, stops connecting, and keeps what it had,
-  read-only. Anyone who was away at that moment comes back to the same "this
-  room is gone" page as for an expired room, and needs the new link or
-  passphrase from someone who was there. The room's fingerprint changes, so it's
-  worth comparing again. The limits, including what a dishonest server can still
-  do, are in `docs/THREAT_MODEL.md`, and the design is in `docs/PROTOCOL.md`
-  amendment K.
+  room's key starts again from the new one. The new link opens the whole
+  document: one member's tab saves it under the new key as soon as the change
+  lands, another takes over if that one can't, and someone who gets there first
+  is told that earlier text hasn't reached them yet. The server also closes
+  every connection that wasn't asked, such as one that joined while the vote was
+  open, so the person being removed can't keep a second way in. The removed
+  person's page says they were removed, and their old link or passphrase no
+  longer opens the room. Their tab keeps what it already had on screen,
+  read-only, so they can still read, copy or export it, but nothing written
+  afterwards reaches it. Changing the link with nobody removed is what an
+  everyday room can do about someone who once had the link, and a shared room
+  changes its passphrase the same way. A member's tab applies a change only for
+  a request it saw itself; a tab that was left out of a change says so, stops
+  connecting, and keeps what it had, read-only. Anyone who was away at that
+  moment comes back to the same "this room is gone" page as for an expired room,
+  and needs the new link or passphrase from someone who was there. The room's
+  fingerprint changes, so it's worth comparing again. The limits, including what
+  a dishonest server can still do, are in `docs/THREAT_MODEL.md`, and the design
+  is in `docs/PROTOCOL.md` amendment K.
 
 ### Fixed
 
@@ -223,6 +228,19 @@ under the fixed handover.
   said so. It now logs an error that names the setting. The deploy's own check
   of that file reads it the way the server does, and a test holds the two to
   the same figure.
+- **A room without an expiry no longer ends because nobody typed.** A room set
+  to "No expiry" is meant to last until it is shredded, or until it has been
+  left empty and unedited for twelve hours. The server counted from the last
+  edit alone, so a room that people had open all day without typing ended within
+  a second of the last tab closing, or of one connection dropping. It now lasts
+  twelve hours after the last person leaves, or after the last edit if that is
+  later. This was in every release since 0.2.0-rc.2.
+- **A first deploy with `deploy-docker.sh` works.** It added the example host
+  name from the template to the Caddyfile instead of the one it was given, so
+  the site never answered, and every run after that added the same block again.
+  It now writes your host name, once. If you ran it before, look in
+  `/etc/caddy/Caddyfile` for blocks that start with `runa.example.com` and
+  delete them. This was in every release since 0.2.0-rc.2.
 - **A join could in principle lock up the server.** The server built its reply
   to a join while holding the room log's read lock and asking for it twice
   more in the same statement. Rust's standard lock makes a new reader wait
@@ -302,7 +320,27 @@ under the fixed handover.
   client's, the client chose the address its limits were counted under. This was
   in every release from 0.2.0-rc.2 through 0.5.6. The Caddy and nginx setups in
   the README send a single line and were not affected. The server now reads the
-  last line.
+  last line. A byte in that line that isn't plain ASCII also made the server
+  count the client as the proxy itself, and it no longer does.
+- **One host could stop everyone from opening shared rooms by name.** The server
+  answers at most 200 name lookups a minute, and an address gets 20 of them. An
+  IPv6 client is counted by its /64 and a Tor visitor by their circuit, so one
+  host with a /48, or somebody with ten circuits, could use up all 200, and
+  everyone else was told their passphrase was wrong. People already in a room
+  were not affected. The clients of one /48 or /56 can now use at most half of
+  the lookups between them, and so can everyone coming over Tor. Ten separate
+  IPv4 addresses can still use them all up. This was in every release since
+  0.2.0-rc.2.
+- **A restart told someone holding a room id whether the room was still live.**
+  If a room doesn't exist, the server answers a question about it with a made-up
+  salt, so that a missing room looks like a real one. It drew the key for those
+  salts afresh at every start, while a room that came back after a restart kept
+  its real salt. So somebody with a room id and no key could ask before a
+  restart and after it, and a salt that stayed the same meant a live room. The
+  made-up salts now survive a restart too. It never revealed anything written in
+  a room. This was in every release with restart tickets, from 0.5.0. A salt
+  still changes when a room ends or its link changes, and the threat model says
+  so.
 - **A server could move a tab past edits it had never sent.** A tab counts what
   it holds of the room's history, and an acknowledgement from the server moved
   that count even when it answered nothing the tab had sent. So a server could
