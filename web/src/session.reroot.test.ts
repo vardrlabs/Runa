@@ -579,6 +579,26 @@ describe("when part of a split update from before the change never becomes whole
     expect(n.missing).toEqual([]);
   }, 30_000);
 
+  it("a save the server drops in silence because a key step landed goes out again at once, not in five minutes", async () => {
+    const [a, b] = await changed(2);
+    const clock = hurry();
+    await sender(b)(0, inParts("x".repeat(400))[0]);
+    leave(b);
+    // The server has taken the step the save was sealed before, and says
+    // nothing about a save sealed under the epoch it left.
+    let steps = 0;
+    const epoch = a.session.socket.currentEpoch;
+    vi.spyOn(a.session.socket, "currentEpoch", "get").mockImplementation(() => epoch + steps);
+    const receive = server.receive.bind(server);
+    vi.spyOn(server, "receive").mockImplementation((c, f) => {
+      if (steps === 0 && f[3] === FT.SNAPSHOT && clock() > 50) steps = 1;
+      else receive(c, f);
+    });
+    await waitFor("owed", () => a.owed.at(-1) === "owed", clock, 20);
+    await waitFor("settled", settled, clock, 100);
+    expect(steps).toBe(1);
+  }, 30_000);
+
   it("and with someone sending the same part again all along", async () => {
     const all = await changed(3);
     const send = sender(all[2]);

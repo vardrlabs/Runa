@@ -1685,6 +1685,7 @@ export class Session {
     // Taken now: a rotation that comes later is not answered by this one.
     const asked = this.snapshotAsked;
     void (async () => {
+      const sealedAt = this.socket.currentEpoch;
       try {
         // Someone ahead may have settled it already, and this carries the
         // whole document.
@@ -1700,8 +1701,11 @@ export class Session {
         // The PONG says where the room stands, before this resolves.
         if (!(await this.socket.serverHasRead())) return;
         if (this.rootDebt === d) {
-          // Taken, and not enough: the same again would not be either.
-          if (!this.socket.offerRefused) d.next = performance.now() + ROOT_RETRY_MAX_MS;
+          // Taken, and not enough: the same again would not be either. One
+          // sealed just before a key step landed was not taken: the server
+          // drops it without an answer.
+          const taken = !this.socket.offerRefused && this.socket.currentEpoch === sealedAt;
+          if (taken) d.next = performance.now() + ROOT_RETRY_MAX_MS;
           return;
         }
         this.lastCovered = Math.max(this.lastCovered, covers);
