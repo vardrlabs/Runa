@@ -142,6 +142,37 @@ under the fixed handover.
   now captures the output and matches it without a pipe. The same shape was
   removed from the running-config check and the Tor key check, where it had
   not caused a failure.
+- **A deploy with the onion service on no longer cuts onion visitors off just
+  before the restart.** `deploy-oracle.sh` restarted tor every time, seconds
+  before it restarted RÚNA. That closed every onion visitor's connection, so
+  the server saw nobody connected, stopped without its countdown and handed out
+  no tickets, and a room with only onion visitors in it was gone afterwards.
+  The deploy now leaves tor alone when its configuration hasn't changed, and
+  reloads it, which keeps circuits, when it has. An upgrade of the tor package
+  still restarts it, and after one the deploy waits a few minutes at most for
+  the onion service to answer again before it goes on.
+- **A tab that outlives a deploy can still load the rest of itself.** The page
+  loads some of its files only when they're needed, such as the PDF export,
+  and a deploy deleted the old version's files up to 75 seconds before the
+  restart. A page opened in that time was blank, and a tab that came through
+  the restart could never load what it hadn't loaded yet. The deploy now swaps
+  the files right before the restart and goes on serving the previous version's
+  beside the new ones until the deploy after.
+- **A deploy can be undone.** `deploy-oracle.sh rollback` puts the previous
+  binary, bundle and unit back and restarts. The deploy keeps that copy before
+  it changes anything, and replaces it only once the version after it has
+  answered, so a failed deploy never costs the last version that worked.
+- **The deploy says so when it went wrong.** A server that answered with
+  another commit or bundle was only a warning, and the script still said
+  DEPLOYED. It now fails. Its check for client addresses in Caddy's log warned
+  on every clean box and passed when it couldn't read the log; both are fixed.
+- **A setting the server can't read is no longer ignored in silence.**
+  `RUNA_MAX_CONNECTIONS=168 # was 256` in `runa.env` reaches the server with
+  the comment in it, because that is how systemd reads the file. The server
+  dropped the value and ran with its default of 1024 connections, and nothing
+  said so. It now logs an error that names the setting. The deploy's own check
+  of that file reads it the way the server does, and a test holds the two to
+  the same figure.
 - **A join could in principle lock up the server.** The server built its reply
   to a join while holding the room log's read lock and asking for it twice
   more in the same statement. Rust's standard lock makes a new reader wait
