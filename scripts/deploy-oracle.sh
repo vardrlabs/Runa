@@ -209,7 +209,8 @@ ok "runa-server built"
 # address, rather than twice.
 if [ "$ONION" = "1" ]; then
   bold "5b   Onion service"
-  $SSH "ONION_PORT=$ONION_PORT bash -euo pipefail -s" <<'REMOTE'
+  { cat scripts/oracle-box.sh; cat <<'REMOTE'; } | $SSH "ONION_PORT=$ONION_PORT bash -euo pipefail -s"
+  TOR_WAS=$(tor_start_id)
   # tor comes from the Tor Project's own repository, not Ubuntu's. Ubuntu ships
   # it in universe, which gets no routine security updates: 24.04 was still on
   # 0.4.9.11 in November 2026, open to a remote crash (CVE-2026-87724) and
@@ -248,8 +249,10 @@ if [ "$ONION" = "1" ]; then
   echo "  tor $(tor --version | sed -nE '1s/^Tor version ([0-9.]*[0-9]).*/\1/p') from the Tor Project repository"
   sudo install -d -o debian-tor -g debian-tor -m 700 /var/lib/tor/runa
   sudo mkdir -p /etc/tor/torrc.d
+  CHANGED=0
   if ! sudo grep -q '^%include /etc/tor/torrc.d' /etc/tor/torrc; then
     echo '%include /etc/tor/torrc.d/*.conf' | sudo tee -a /etc/tor/torrc >/dev/null
+    CHANGED=1
   fi
   CONF=/etc/tor/torrc.d/runa.conf
   PREVIOUS=$(mktemp)
@@ -285,15 +288,11 @@ if [ "$ONION" = "1" ]; then
       exit 1
     fi
   fi
+  sudo cmp -s "$CONF" "$PREVIOUS" || CHANGED=1
   sudo systemctl enable tor >/dev/null 2>&1 || true
-  sudo systemctl restart tor@default
-  for _ in $(seq 1 30); do
-    sudo test -s /var/lib/tor/runa/hostname && break
-    sleep 1
-  done
-  sudo test -s /var/lib/tor/runa/hostname \
-    || { echo "  tor did not create the onion address; check: sudo journalctl -u tor@default" >&2; exit 1; }
+  tor_apply "$CHANGED"
   echo "  onion address: $(sudo cat /var/lib/tor/runa/hostname)"
+  let_onion_visitors_back "$TOR_WAS"
 REMOTE
   ok "onion service configured"
 fi
@@ -406,8 +405,7 @@ SETTINGS="MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOM
 
   sudo systemctl daemon-reload
   sudo systemctl enable runa >/dev/null 2>&1 || true
-  PORT=$(grep -oP '^RUNA_BIND=.*:\K[0-9]+' /etc/runa/runa.env || echo 3000)
-  LIVE=$(ss -Htn state established "( sport = :$PORT )" 2>/dev/null | wc -l | tr -d ' ')
+  LIVE=$(open_connections)
   if [ "${LIVE:-0}" -gt 0 ]; then
     echo "$LIVE connection(s) open: each open room gets a restart countdown, the"
     echo "restart waits it out (RUNA_SHUTDOWN_GRACE_SECS, 60 s by default), and the"

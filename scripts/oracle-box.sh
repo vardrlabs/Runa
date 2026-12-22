@@ -17,6 +17,7 @@ APP=${APP:-/opt/runa}
 BIN=${BIN:-/usr/local/bin/runa-server}
 UNIT=${UNIT:-/etc/systemd/system/runa.service}
 ENV_FILE=${ENV_FILE:-/etc/runa/runa.env}
+ONION_HOSTNAME=${ONION_HOSTNAME:-/var/lib/tor/runa/hostname}
 PREV=$APP.previous
 STAGED=$APP.staged
 
@@ -186,4 +187,67 @@ rollback_previous() {
   sudo systemctl enable runa >/dev/null 2>&1 || true
   swap_and_restart "$PREV/runa-server"
   await_build "$build"
+}
+
+# Open connections on the clearnet port, and the onion one if there is one.
+open_connections() {
+  local ports
+  ports=$(sed -nE 's/^RUNA_(ONION_)?BIND=.*:([0-9]+).*$/sport = :\2/p' "$ENV_FILE" | paste -s -d'|' - | sed 's/|/ or /g')
+  ss -Htn state established "( ${ports:-sport = :3000} )" 2>/dev/null | wc -l | tr -d ' '
+}
+
+# When tor was last started, as an id that changes every time.
+tor_start_id() { systemctl show -p InvocationID --value tor@default 2>/dev/null || true; }
+
+await_onion_address() {
+  for _ in $(seq 1 "${AWAIT_SECS:-30}"); do
+    if sudo test -s "$ONION_HOSTNAME"; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+# Bring tor to the configuration on disk; $1 is 1 if that changed. A restart
+# closes every circuit, and with them every onion visitor's connection,
+# seconds before RUNA counts down and hands out its tickets, so a room with
+# only onion visitors in it was lost at every deploy. A reload keeps circuits.
+tor_apply() {
+  if ! sudo systemctl is-active --quiet tor@default; then
+    sudo systemctl restart tor@default
+    echo "  tor started"
+  elif [ "$1" = 1 ]; then
+    sudo systemctl reload tor@default || sudo systemctl restart tor@default
+    echo "  tor's configuration changed; reloaded it, which keeps open circuits"
+  else
+    echo "  tor's configuration has not changed; leaving tor running"
+  fi
+  if await_onion_address; then return 0; fi
+  sudo systemctl restart tor@default
+  if await_onion_address; then return 0; fi
+  echo "  tor did not create the onion address; check: sudo journalctl -u tor@default" >&2
+  return 1
+}
+
+# If tor has been started again since id $1 (an upgrade of its package does
+# that by itself), wait for the onion service to answer through tor, so the
+# pages that lost their connection are back in their rooms before RUNA
+# restarts and hands out tickets.
+let_onion_visitors_back() {
+  local addr
+  if [ -z "$1" ] || [ "$(tor_start_id)" = "$1" ]; then return 0; fi
+  if ! grep -q '^RUNA_ONION_BIND=' "$ENV_FILE" 2>/dev/null || [ -z "$(running_build)" ]; then return 0; fi
+  addr=$(sudo cat "$ONION_HOSTNAME")
+  echo "  tor was restarted, which closed every onion visitor's connection. Waiting a few"
+  echo "  minutes at most for the onion service to answer again before going on"
+  for _ in $(seq 1 18); do
+    if curl -s --max-time 10 --socks5-hostname 127.0.0.1:9050 "http://$addr/version" 2>/dev/null \
+        | grep '"commit"' >/dev/null; then
+      # A page tries again at most every 20 seconds.
+      sleep "${PAGE_RETRY_SECS:-25}"
+      echo "  it answers again"
+      return 0
+    fi
+    sleep "${ONION_POLL_SECS:-5}"
+  done
+  echo "  WARNING: it did not answer in time. Onion visitors may lose the rooms they have open." >&2
 }

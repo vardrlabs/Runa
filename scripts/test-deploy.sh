@@ -25,21 +25,25 @@ has() { grep -qF -- "$2" "$1"; }
 
 # ── The box ──────────────────────────────────────────────────────────────
 export APP=$T/opt/runa BIN=$T/bin/runa-server UNIT=$T/unit/runa.service
-export ENV_FILE=$T/etc/runa.env
-export AWAIT_SECS=1
-mkdir -p "$T/opt" "$T/bin" "$T/unit" "$T/etc"
+export ENV_FILE=$T/etc/runa.env ONION_HOSTNAME=$T/tor/hostname
+export AWAIT_SECS=1 PAGE_RETRY_SECS=0 ONION_POLL_SECS=0
+mkdir -p "$T/opt" "$T/bin" "$T/unit" "$T/etc" "$T/tor"
 # shellcheck source=scripts/oracle-box.sh
 source "$REPO/scripts/oracle-box.sh"
 
 sudo() { "$@"; }
 sleep() { :; }
 systemctl() {
+  echo "$*" >> "$T/systemctl"
   case "$*" in
     "restart runa")
       # The installed binary is a text file naming its build. A broken one
       # starts nothing.
       ls "$APP/dist/assets" > "$T/served-at-restart"
       if grep -q broken "$BIN"; then rm -f "$T/running"; else cp "$BIN" "$T/running"; fi ;;
+    "is-active --quiet tor@default") [ -f "$T/tor/active" ] ;;
+    "restart tor@default") touch "$T/tor/active"; echo x.onion > "$ONION_HOSTNAME" ;;
+    "show -p InvocationID --value tor@default") cat "$T/tor/id" 2>/dev/null || true ;;
   esac
 }
 curl() {
@@ -140,7 +144,28 @@ if (rollback_previous) > "$T/out" 2>&1; then R=0; else R=1; fi
 check "an incomplete copy is refused" test "$R" = 1
 check "before anything is touched" installed a
 
-unset -f sudo sleep systemctl curl journalctl
+echo "── tor ──"
+tor_did() { : > "$T/systemctl"; tor_apply "$1" > /dev/null; grep -E '^(restart|reload)' "$T/systemctl" || true; }
+rm -f "$T/tor/active" "$ONION_HOSTNAME"
+check "a stopped tor is started" test "$(tor_did 1)" = "restart tor@default"
+check "an unchanged configuration leaves tor alone" test -z "$(tor_did 0)"
+check "a changed one is reloaded, not restarted" test "$(tor_did 1)" = "reload tor@default"
+rm -f "$ONION_HOSTNAME"
+check "a restart is the fallback when no address appears" test "$(tor_did 1 | tail -1)" = "restart tor@default"
+
+echo "RUNA_ONION_BIND=127.0.0.1:3080" >> "$ENV_FILE"
+echo id1 > "$T/tor/id"
+check "nothing is waited for when tor kept running" test -z "$(let_onion_visitors_back id1)"
+echo id2 > "$T/tor/id"
+let_onion_visitors_back id1 > "$T/out"
+check "an upgrade that restarted tor is waited out" has "$T/out" "it answers again"
+check "a first install of tor is not" test -z "$(let_onion_visitors_back "")"
+
+ss() { echo "$*" > "$T/ss"; printf 'a\nb\n'; }
+check "onion connections are counted with the others" test "$(open_connections)" = 2
+check "on both ports" has "$T/ss" "( sport = :3000 or sport = :3080 )"
+
+unset -f sudo sleep systemctl curl journalctl ss
 
 # ── The whole script, against a pretend box ──────────────────────────────
 echo "── deploy-oracle.sh ──"
