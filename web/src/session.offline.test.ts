@@ -520,6 +520,30 @@ describe("an idle room's clock (audit A3)", () => {
     expect(seen.wiped).toBe(0);
   });
 
+  it("starts again when the room takes an edit, however long ago it was written", async () => {
+    for (const offline of [false, true]) {
+      FakeWS.all = [];
+      const { session, seen } = await open();
+      let ws = await join(session, [], idle(1));
+      if (offline) ws.serverClose(1006);
+      session.doc.setInitialContent("written here");
+      await session.doc.flush();
+      if (offline) {
+        await waitFor(() => expect(FakeWS.all.length).toBe(2));
+        ws = await join(session, [], idle(1), OTHER);
+      }
+      await waitFor(() => expect(types(ws)).toContain(FT.DOC_UPDATE));
+      await sleep(700);
+      // Stored only now, when everyone else's clock starts again.
+      ws.deliver(server(FT.DOC_ACK, { ok: true, index: 0 }));
+      await sleep(600);
+      expect(types(ws), String(offline)).not.toContain(FT.PING);
+      await waitFor(() => expect(types(ws)).toContain(FT.PING));
+      ws.deliver(pong());
+      await waitFor(() => expect(seen.wiped).toBe(1));
+    }
+  });
+
   it("stops in a tab that was removed or left out, whenever that happens, and an absolute deadline does not", async () => {
     for (const how of ["removedFromRoom", "leftOutOfReRoot"]) {
       const stop = (s: Session) => (s as unknown as Record<string, () => void>)[how]();

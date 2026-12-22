@@ -859,9 +859,11 @@ text, however long the room has been quiet, until it is back in the room or is
 closed, and a tab that was removed or left out keeps it until it is closed. A
 connected tab asks the server for an answer before it clears itself, so a server
 that never answers can keep an idle room's text on that screen, as it can
-already keep a shred from finishing. Through 0.5.6 the idle clock ran everywhere
-without asking, and a laptop that had been asleep or offline wiped text its owner
-had just written while the room was still open.
+already keep a shred from finishing. Activity is what the room has taken: while
+a full room refuses someone's edits only they know that they are writing, so
+another member's quiet tab can run out and clear itself meanwhile. Through 0.5.6
+the idle clock ran everywhere without asking, and a laptop that had been asleep
+or offline wiped text its owner had just written while the room was still open.
 
 The restart warning is server-authored and unauthenticated, like every other
 server event. A hostile server can announce a restart that never comes, or stop

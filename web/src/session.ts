@@ -914,6 +914,9 @@ export class Session {
   /// merged update, and one large edit as several parts.
   noteUpdatesStored(count: number): void {
     this.doc.noteStored(count);
+    // The others' idle clocks start again when the room takes an edit, which
+    // may be long after it was written here.
+    this.refreshActivity();
   }
 
   /// The page's notice, if this tab raised one, is that something it wrote has
