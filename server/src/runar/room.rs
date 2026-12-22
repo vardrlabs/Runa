@@ -1859,6 +1859,8 @@ impl Room {
         for h in epochs.step_holds.values_mut() {
             h.end(now);
         }
+        // Lock order: `epochs`, `peers`, then `log`.
+        self.log.write().unwrap().set_root(epochs.state.root_epoch());
         let generation = epochs.access.generation + 1;
         epochs.access = Access {
             verifier: Some(Secret::new(Box::new(r.verifier))),
@@ -2099,7 +2101,14 @@ impl Room {
 
     /// Apply a SNAPSHOT and relay it, under one `peers` guard with the checks
     /// that its sender is a live member and the one elected to compact (the
-    /// lowest `joined_at_seq` in the room, spec §5.8). None means the sender
+    /// lowest `joined_at_seq` in the room, spec §5.8).
+    ///
+    /// After a re-root any member may send the one that covers everything
+    /// sealed before it (amendment K). Until it lands, the new link opens a
+    /// page with text missing, and the elected member may be on a slow link,
+    /// asleep, or someone who joined with the new link and has none of that
+    /// text. Only that one snapshot: once it is in, or if it would leave any
+    /// of it, the election decides as ever. None means the sender
     /// is not a live member and nothing happened; Some(false) that it was
     /// refused (not elected, or a claim the log cannot take); Some(true)
     /// that it was applied and relayed. Lock order: `peers`, then `log`.
@@ -2107,12 +2116,15 @@ impl Room {
         let mut peers = self.peers.lock().unwrap();
         let me = live(&peers, &sender)?.joined_at_seq;
         let lowest = peers.iter().filter(|p| p.tx.close.get().is_none()).map(|p| p.joined_at_seq).min();
-        if lowest != Some(me) {
-            return Some(false);
-        }
         let entry = crate::runar::log::LogEntry { sender, frame_type: FT_SNAPSHOT, epoch, frame: frame.clone() };
-        if !self.log.write().unwrap().apply_snapshot(covers, entry) {
-            return Some(false);
+        {
+            let mut log = self.log.write().unwrap();
+            if lowest != Some(me) && !log.pays_root(epoch, covers) {
+                return Some(false);
+            }
+            if !log.apply_snapshot(covers, entry) {
+                return Some(false);
+            }
         }
         let outbound = envelop(frame, sender);
         let dead: Vec<[u8; 16]> = peers
@@ -4470,6 +4482,30 @@ mod evict_tests {
         assert_eq!(r.check_auth(&OLD_AUTH), Some(0));
         assert_eq!(t.flag.get(), None);
         assert_eq!(commit(&r, &rr, &frame, a.id), Ok(1));
+    }
+
+    #[tokio::test]
+    async fn after_a_re_root_any_member_may_send_the_snapshot_the_new_link_needs_and_only_that_one() {
+        let r = room();
+        let a = member(&r, 1, true);
+        let mut b = member(&r, 2, true);
+        let edit = Bytes::from(vec![0u8; 40]);
+        let snap = Bytes::from(vec![1u8; 64]);
+        r.append_update(&edit, a.id, 0).unwrap().unwrap();
+        r.append_update(&edit, b.id, 0).unwrap().unwrap();
+        assert_eq!(r.apply_snapshot_from(&snap, b.id, 0, 2), Some(false), "a is elected, and nothing is owed");
+        r.note_evict_request(a.id);
+        assert_eq!(commit(&r, &reroot(0, None, &[(&a, 1), (&b, 2)]), &edit, a.id), Ok(1));
+        // An edit b wrote before it had applied the change.
+        r.append_update(&edit, b.id, 0).unwrap().unwrap();
+        while b.rx.try_recv().is_ok() {}
+        assert_eq!(r.apply_snapshot_from(&snap, b.id, 1, 2), Some(false), "it leaves the last edit out");
+        assert!(r.log.read().unwrap().holds_older_root());
+        assert_eq!(r.apply_snapshot_from(&snap, b.id, 1, 3), Some(true));
+        assert!(!r.log.read().unwrap().holds_older_root());
+        assert_eq!(r.apply_snapshot_from(&snap, b.id, 1, 3), Some(false), "the election decides again");
+        assert_eq!(r.apply_snapshot_from(&snap, a.id, 1, 3), Some(true));
+        assert!(r.log.read().unwrap().has_snapshot());
     }
 
     #[tokio::test]

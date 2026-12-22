@@ -584,11 +584,11 @@ describe("Session.create wiring: forgetting the keys from before a re-root (amen
     expect(keyring.has(0)).toBe(true);
   });
 
-  it("forgets them once a snapshot under the new root has landed and the overlap has passed", async () => {
+  it("forgets them once the server's log holds nothing older and the overlap has passed", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
-    const { session, socket, keyring, evictDeps, a } = await joined();
+    const { session, socket, keyring, evictDeps } = await joined();
     await reRoot(session, keyring, evictDeps);
-    socket.events.onSnapshot(a.peerId, 1n, snapshotBlob(), 1);
+    socket.events.onOlderRoot?.(false);
     await forget(session);
     expect(keyring.has(0)).toBe(true);
     vi.setSystemTime(Date.now() + EPOCH_OVERLAP_MS);

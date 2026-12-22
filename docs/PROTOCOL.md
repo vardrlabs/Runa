@@ -46,7 +46,7 @@ Encrypted body = `counter` (8 B BE) `||` AES-256-GCM output `||` tag (16 B).
 | Value | Name | Dir | Body |
 |---|---|---|---|
 | 0x01 | JOIN | C→S | JSON `{auth_key_b64? (32 B), session_pubkey_b64 (32 B), client_version, acks?, indexed?, heartbeat?, kx_pubkey?, kx_sig?, reload_notice?}`; amendments E, G, H, J; `reload_notice` (from 0.5.6) says the page understands 4016 |
-| 0x02 | JOIN_ACK | S→C | JSON `{peer_id, epoch, log_len, base_index, has_snapshot, ttl, elapsed_secs, ceiling_optout, kdf:{alg,m,t,p,salt_b64}, config_blob?, roster:[{peer_id,pubkey_b64,joined_at_seq,kx_pubkey?,kx_sig?}], acks?, limits?:{max_frame_bytes,frames_per_sec,bytes_per_sec}, indexed?, heartbeat?, log_id, root_epoch}`; amendments E, G, H, I, J |
+| 0x02 | JOIN_ACK | S→C | JSON `{peer_id, epoch, log_len, base_index, has_snapshot, older_root, ttl, elapsed_secs, ceiling_optout, kdf:{alg,m,t,p,salt_b64}, config_blob?, roster:[{peer_id,pubkey_b64,joined_at_seq,kx_pubkey?,kx_sig?}], acks?, limits?:{max_frame_bytes,frames_per_sec,bytes_per_sec}, indexed?, heartbeat?, log_id, root_epoch}`; amendments E, G, H, I, J; `older_root`, amendment K |
 | 0x03 | DOC_UPDATE | both | encrypted Yjs update, or one part of a split one; amendment E |
 | 0x04 | DOC_SYNC_REQ | C→S | JSON `{from_index}` (index form; state vectors leak clocks and are not used) |
 | 0x05 | DOC_SYNC_RESP | S→C | one or more encrypted entries: snapshot blob then tail |
@@ -60,7 +60,7 @@ Encrypted body = `counter` (8 B BE) `||` AES-256-GCM output `||` tag (16 B).
 | 0x15 | **RESTART_NOTICE** | S→C | JSON `{in_secs, handover}`: the process stops in this many seconds; `handover` says whether rooms will carry over; amendments F, I |
 | 0x16 | **RESTART_TICKET** | S→C | JSON `{ticket}`, sent as the process stops; the connection is then closed with 1012; amendment I |
 | 0x17 | **PING** | C→S | JSON `{}`, only on a connection whose JOIN asked for `heartbeat`; amendment G |
-| 0x18 | **PONG** | S→C | JSON `{roster:[{peer_id,pubkey_b64,joined_at_seq,kx_pubkey?,kx_sig?}]}`; amendments G, J |
+| 0x18 | **PONG** | S→C | JSON `{roster:[{peer_id,pubkey_b64,joined_at_seq,kx_pubkey?,kx_sig?}], older_root}`; amendments G, J, K |
 | 0x19 | **HELD** | S→C | JSON `{held_ms}`, only on a connection whose JOIN asked for `heartbeat`: a frame it sent is waiting for the room's budget; amendment G |
 | 0x20 | **EPOCH_KEY** | both | signed canonical-CBOR body holding one wrapped secret per recipient. The server reads only the header epoch; amendment J |
 | 0x23 | **EVICT_COMMIT** | both | a fixed binary clear part the server reads, then a signed CBOR tail it does not; amendment K |
@@ -220,7 +220,10 @@ known limits.
   had it from the live relay.
 - SNAPSHOT: record `covers_up_to_index`, drop log entries it supersedes,
   store the opaque snapshot bytes as the room's current snapshot. It verifies
-  nothing and understands nothing.
+  nothing and understands nothing. It takes one only from the connected peer
+  with the lowest `joined_at_seq`, and answers any other with ERROR 4005, but
+  for the one snapshot a room needs after a re-root, which it takes from any
+  member (amendment K).
 - SHRED_*: relay verbatim to other peers (sender excluded). Count nothing,
   decide nothing.
 - EVICT_REQUEST, EVICT_VOTE, EVICT_CANCEL: relay verbatim to other peers
@@ -1397,14 +1400,16 @@ would accept a passphrase that never opens the room; the way in derives the
 verifier and salt the clear part names and the `confirm` in the tail; and the
 new config opens under the new content key with the same
 expiry and security level. It then starts its keyring again at `root` from the
-new root, keeping the keys of earlier epochs until it has seen a snapshot under
-the new root, its own or one in a sync response, and the overlap has passed; a
-member that neither writes nor is sent one keeps them until it next joins. It
+new root, keeping the keys of earlier epochs until the server says its log holds nothing
+sealed under them (`older_root`, below) and the overlap has passed. If anything
+sealed under the new root reached it while it was still checking the commit,
+which takes seconds where Argon2id runs, it asks for the log again from its
+watermark. It
 uses the new `auth` key for every later JOIN, and shows the new link or
 passphrase once, with the new fingerprint and a prompt to compare it again. An
-everyday private room replaces the key the tab keeps for a refresh. The
-snapshotter writes a snapshot under the new root as soon as it can, as after a
-step. A re-root settles the departures this member has noted (amendment J),
+everyday private room replaces the key the tab keeps for a refresh. It then
+sees to it that the document is saved under the new root, as the next section
+describes. A re-root settles the departures this member has noted (amendment J),
 since nobody who left before it was handed the new way in, with one exception:
 a departure of the commit's sender or of a member the commit carries a wrap
 for. Such a member holds the new root, and its PEER_LEAVE can arrive while the
@@ -1458,6 +1463,43 @@ it lets go of requests it did not open before settled ones, the oldest first,
 never of a request whose vote is open, nor of the proposer's own commit kept
 for a late echo, and of all of them when the root moves. A step leaves that
 record and the open votes as they are.
+
+*The document under the new root.* A re-root starts a new key chain, so someone
+who has only the new link or passphrase can open nothing the log held before
+it. Until a snapshot sealed under the new root covers all of that, they are
+missing text, and if the last member who was there for the change leaves first,
+nobody can give it to them (audit SC-1, December 2026).
+
+- The server keeps track of whether its log holds anything sealed under an
+  epoch below the room's root, a snapshot or an update. An update sealed under
+  the old key can still land inside the overlap, behind a snapshot that does
+  not hold it. It says so as `older_root` in JOIN_ACK and in every PONG. It
+  refuses a snapshot sealed below the root.
+- While `older_root` is true, it takes a snapshot under the new root from any
+  member, not only the elected one, if it covers everything sealed before the
+  root. That ends it, so there is one such snapshot for each time the log comes
+  to hold older entries. A refused snapshot's ERROR 4005 is sent before the
+  PONG for a PING that came after it.
+- Every member that applied the re-root owes the room that snapshot until the
+  server says `older_root: false`. It owes it again whenever it reads an entry
+  sealed below the root, or an ack for one of its own. The first member in join
+  order offers one as soon as it has applied the commit, whether or not
+  anything is new since the last snapshot and however recently it joined, then
+  sends a PING and reads the answer. If older entries are left it offers
+  another as soon as its watermark has moved, looking every second, and
+  otherwise after 1, 2, 4, 8 and then every 15 seconds. Each later member in
+  the order waits 3 seconds more than the one before it, up to 15, and asks
+  with a PING before it offers. So another member takes over when the first
+  has left, is slow, or joined with the new link and has none of the text.
+- While it owes one, a member shows a line that asks the person to keep the
+  tab open, and the page asks before it closes. A document that no longer fits
+  in one frame cannot be saved this way, and the line then says that people
+  with the new link will not see it.
+- A client that is relayed an entry or a snapshot sealed below the root it
+  opened the room with holds no key for it and never will. It does not count
+  the entry as taken in, so it never sends a snapshot that covers it, and it
+  says that earlier text is missing until a snapshot under its root has covered
+  the entry.
 
 *The removed member.* Its client stops reconnecting on 4014 and says it was
 removed. Every connection still open under its signing key gets 4014, the

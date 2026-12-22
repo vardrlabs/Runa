@@ -399,6 +399,17 @@ What that buys, exactly:
 - **They cannot read what is written afterwards**, unless someone gives them
   the new link or passphrase, or a dishonest server helps them (below).
 - **It gives no backward secrecy.** They keep everything they saw.
+- **The new link opens the whole document once a member's tab has saved it
+  under the new key**, which it does as soon as it has applied the change,
+  usually within a second. Until then the members' tabs ask to be kept open,
+  and someone who opens the new link is told that earlier text has not reached
+  them. If every tab that was there for the change closes before that, the
+  earlier text is gone for good, because nobody else holds a key for it. A
+  document too large for one frame (1 MiB unless the server is set otherwise)
+  can't be saved this way, and the page says so. While the saving is due, the
+  server takes it from any member and can't check it, so in those moments a
+  member could save an empty document in its place. The member who has been
+  connected longest can do that at any time.
 - **Anyone not connected at that moment, or who arrived during the vote, is cut
   off too.** Their link stops working, and they need the new one from someone
   who was there. Another member cannot make someone "not connected" by

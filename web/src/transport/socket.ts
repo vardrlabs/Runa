@@ -47,6 +47,9 @@ export interface JoinAck {
   log_len: number;
   base_index: number;
   has_snapshot: boolean;
+  /// The log holds something sealed before the room's latest root, which
+  /// whoever has only the link in use now cannot open (amendment K).
+  older_root?: boolean;
   ttl: { kind: string; secs: number };
   /// How long the room has been alive. For an absolute TTL `ttl.secs` is the
   /// time remaining, so this is what makes the original duration recoverable.
@@ -112,6 +115,16 @@ export interface SocketEvents {
   /// ours and stored, or unreadable. Reported only against a server that
   /// sends indexes.
   onEntriesTaken?(indexes: number[]): void;
+  /// An entry sealed under a root the room has left is in the log: written
+  /// by someone who had not applied the change yet, this tab included.
+  onOlderRootEntry?(): void;
+  /// An entry or a snapshot sealed before the root this tab opened the room
+  /// with, which it will never hold the key for. `end` is one past the last
+  /// log index it covers.
+  onSealedBeforeRoot?(end: number): void;
+  /// Whether the server's log holds anything sealed before the room's latest
+  /// root, as of the last thing this connection sent. With every PONG.
+  onOlderRoot?(held: boolean): void;
   /// The server stops in this many seconds. `handover` says whether it will
   /// hand out tickets that bring the room back on the next process.
   onRestartNotice?(inSecs: number, handover: boolean): void;
@@ -440,7 +453,8 @@ export class RunaSocket {
   /// reads, so the head is always the frame an ack refers to.
   /// `oldestAt` is when the entry became the head, the one an ack would be
   /// for: its HELD allowance runs from then (see `deadlineFrom`).
-  private inflight: { item: Pending; sentAt: number; oldestAt: number }[] = [];
+  /// `epoch` is the one it was sealed under.
+  private inflight: { item: Pending; sentAt: number; oldestAt: number; epoch: number }[] = [];
   private pumping = false;
   private bucket = { frames: 0, bytes: 0, at: 0 };
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
@@ -475,6 +489,9 @@ export class RunaSocket {
   /// answer to a particular one (`serverHasRead`).
   private pings = { sent: 0, answered: 0 };
   private readWaiters: { ping: number; sentAt: number; done: (read: boolean) => void }[] = [];
+  /// The PING whose PONG ends the time a refusal of a snapshot this tab
+  /// offered is expected, or null (`sendSnapshot`).
+  private offerUntilPing: number | null = null;
   /// When the server last sent anything but HELD on this connection. Any
   /// such frame shows the connection is alive, so a PING is only given up on
   /// once nothing else has arrived for the timeout (HELD stretches it only
@@ -798,6 +815,7 @@ export class RunaSocket {
     this.syncProbe = null;
     this.generation += 1;
     this.inflight = [];
+    this.offerUntilPing = null;
     this.stopLiveness();
   }
 
@@ -1140,10 +1158,12 @@ export class RunaSocket {
     if (header.frameType === FT.PONG) {
       this.pingSentAt = null;
       if (this.pings.answered < this.pings.sent) this.pings.answered += 1;
+      if (this.offerUntilPing !== null && this.pings.answered >= this.offerUntilPing) this.offerUntilPing = null;
       this.settleReads(true, (w) => w.ping <= this.pings.answered);
       try {
-        const { roster } = JSON.parse(textDecoder.decode(parsed.body)) as { roster: unknown };
-        if (Array.isArray(roster)) this.events.onRoster?.(roster as WireRoster);
+        const body = JSON.parse(textDecoder.decode(parsed.body)) as { roster: unknown; older_root?: unknown };
+        if (Array.isArray(body.roster)) this.events.onRoster?.(body.roster as WireRoster);
+        if (typeof body.older_root === "boolean") this.events.onOlderRoot?.(body.older_root);
       } catch {
         return;
       }
@@ -1162,6 +1182,9 @@ export class RunaSocket {
         this.abandonConnection();
         return;
       }
+      // The answer to a snapshot this tab offered (`sendSnapshot`), and the
+      // PONG that follows says where that leaves the room.
+      if (code === 4005 && this.offerUntilPing !== null) return;
       // 4001 covers "wrong key" and "no such room": both are terminal. Left
       // to reconnect, a purged room turned every open tab into a client that
       // hammered the server every 15 seconds indefinitely.
@@ -1282,6 +1305,13 @@ export class RunaSocket {
       ) {
         this.missedAhead = true;
       }
+      // Older than the root this tab knows the room by: it opened the room
+      // with a link that came after it, and no key it will be handed opens it.
+      if (header.epoch < this.opts.keyring.rootEpoch && env.body.length >= 8) {
+        const n = Number(snapshotCoversOf(env.body));
+        if (header.frameType === FT.SNAPSHOT) this.events.onSealedBeforeRoot?.(n);
+        else if (header.frameType === FT.DOC_UPDATE && this.indexed) this.events.onSealedBeforeRoot?.(n + 1);
+      }
       return;
     }
 
@@ -1313,6 +1343,7 @@ export class RunaSocket {
           taken = index === null ? [] : [index];
         }
         if (taken.length) this.events.onEntriesTaken?.(taken);
+        if (header.epoch < this.opts.keyring.rootEpoch) this.events.onOlderRootEntry?.();
         return;
       }
       case FT.SNAPSHOT: {
@@ -1403,6 +1434,7 @@ export class RunaSocket {
     // Our own update is in our own document already, so its entry is taken
     // in the moment the server says where it went.
     if (ok && this.indexed && typeof index === "number") this.events.onEntriesTaken?.([index]);
+    if (ok && entry.epoch < this.opts.keyring.rootEpoch) this.events.onOlderRootEntry?.();
     if (this.inflight[0]) this.inflight[0].oldestAt = performance.now();
     const { item } = entry;
     if (item.refused) return;
@@ -1831,6 +1863,15 @@ export class RunaSocket {
     );
   }
 
+  /// Whether this connection can carry a snapshot now. `readyForSnapshot`
+  /// also waits for this tab's own edits to be stored, which someone who
+  /// goes on typing may keep from happening. Against a server sending indexes
+  /// that wait is a courtesy: a snapshot claims only what the watermark says,
+  /// and holding more than it claims loses nothing.
+  canOfferSnapshot(): boolean {
+    return this.indexed && this.canSendDocuments();
+  }
+
   private framesFor(item: Pending): Uint8Array[] {
     if (item.parts) return item.parts;
     if (item.wrapped.length + DOC_FRAME_OVERHEAD <= this.limits.maxFrameBytes) return [item.wrapped];
@@ -1979,6 +2020,7 @@ export class RunaSocket {
         }
         if (gen !== this.generation || item.refused || !this.outbox.includes(item)) continue;
         if (!this.canSendDocuments()) return sentNow;
+        const epoch = this.epoch;
         const header = this.ownHeader(FT.DOC_UPDATE);
         const envelope = await this.cipher.encrypt(header, plaintext);
         if (gen !== this.generation) continue;
@@ -1995,7 +2037,7 @@ export class RunaSocket {
         item.sent += 1;
         if (this.acksEnabled) {
           const now = performance.now();
-          this.inflight.push({ item, sentAt: now, oldestAt: this.inflight.length === 0 ? now : 0 });
+          this.inflight.push({ item, sentAt: now, oldestAt: this.inflight.length === 0 ? now : 0, epoch });
         } else {
           item.acked = item.sent;
           this.events.onUpdatesStored?.(1);
@@ -2135,7 +2177,13 @@ export class RunaSocket {
 
   /// Throws when nothing was sent, so the caller does not move its sync index
   /// past history the server still holds.
-  async sendSnapshot(plaintext: Uint8Array, covers: bigint): Promise<void> {
+  ///
+  /// `offered` for a snapshot after a re-root (amendment K), which several
+  /// members may send at once and the server takes one of. The ERROR 4005
+  /// each of the others is answered with says nothing the page should show,
+  /// so one that comes before the PONG for the next PING is dropped. The
+  /// caller asks for that PONG (`serverHasRead`).
+  async sendSnapshot(plaintext: Uint8Array, covers: bigint, offered = false): Promise<void> {
     if (!this.canSendDocuments()) throw new Error("not joined");
     // The truncation index rides outside the ciphertext but inside the AEAD:
     // a relay that rewrites it breaks authentication (amendment B).
@@ -2154,6 +2202,7 @@ export class RunaSocket {
       throw new Error("snapshot too large");
     }
     if (!this.rawSend(frame)) throw new Error("snapshot not sent");
+    if (offered && this.heartbeat) this.offerUntilPing = this.pings.sent + 1;
   }
 
   sendSyncRequest(fromIndex: number): void {

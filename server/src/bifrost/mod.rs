@@ -169,6 +169,9 @@ struct JoinAck {
     log_len: u64,
     base_index: u64,
     has_snapshot: bool,
+    /// The log holds something sealed before the room's latest root, which
+    /// the link in use now does not open (amendment K).
+    older_root: bool,
     ttl: TtlJson,
     /// How long this room has been alive.
     ///
@@ -785,9 +788,9 @@ async fn run_connection(
         // worker threads would wait on each other for good, and every later
         // write to the room would take another worker with it. It also held
         // the log lock while `roster_json` took the peers lock.
-        let (log_len, base_index, has_snapshot) = {
+        let (log_len, base_index, has_snapshot, older_root) = {
             let log = room.log.read().unwrap();
-            (log.log_len(), log.base_index(), log.has_snapshot())
+            (log.log_len(), log.base_index(), log.has_snapshot(), log.holds_older_root())
         };
         let ack = JoinAck {
             peer_id: B64.encode(peer_id),
@@ -796,6 +799,7 @@ async fn run_connection(
             log_len,
             base_index,
             has_snapshot,
+            older_root,
             ttl: ttl_json(&room),
             elapsed_secs: crate::runar::room::unix_now().saturating_sub(room.created_unix),
             ceiling_optout: room.ceiling_optout,
@@ -1341,7 +1345,10 @@ async fn process_frame(
             match room.apply_snapshot_from(&frame_bytes, sender, header.epoch, covers) {
                 None => {}
                 Some(true) => room.touch(),
-                Some(false) => send_direct(room, sender, error_frame(room.id, WireCode::ProtocolError)),
+                // Straight to this socket, in order with the PONG for a PING
+                // sent behind it: that is how a member that offered the
+                // snapshot a re-root needs knows this error was about it.
+                Some(false) => direct.push(error_frame(room.id, WireCode::ProtocolError)),
             }
             Ok(())
         }
@@ -1569,10 +1576,15 @@ async fn process_frame(
             if !room.is_live(&sender) {
                 return Ok(());
             }
+            // Read before the roster, one lock at a time. Taken after every
+            // frame this connection sent before its PING, so a member that
+            // sent a snapshot under a new root learns here whether it was
+            // taken and left nothing out (amendment K).
+            let older_root = room.log.read().unwrap().holds_older_root();
             direct.push(json_frame(
                 room.id,
                 FT_PONG,
-                &serde_json::json!({ "roster": roster_json(room) }),
+                &serde_json::json!({ "roster": roster_json(room), "older_root": older_root }),
             ));
             Ok(())
         }

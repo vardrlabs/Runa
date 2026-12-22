@@ -82,8 +82,9 @@ function fakeSession(opts: { throwingPage?: boolean; wayKind?: "link" | "pass" }
     securityLevel: "highest",
     sealed: null,
     rerootAt: null,
-    rerootSnapshotSeen: false,
-    rerootGen: 0,
+    rootDebt: null,
+    rootSaid: null,
+    missingBelow: 0,
     removedSaid: false,
     destroyed: false,
     snapshotSoonTimer: null,
@@ -111,6 +112,8 @@ function fakeSession(opts: { throwingPage?: boolean; wayKind?: "link" | "pass" }
 interface SessionPrivates {
   applyReRoot(r: ReRooted): void;
   forgetOldRoot(): Promise<void>;
+  olderRoot(held: boolean): void;
+  payRoot(): void;
   removedFromRoom(): void;
   evictRefused(reason: string): void;
   evictStateChanged(state: string, reason?: string, vote?: { id: string; mine: boolean }): void;
@@ -244,7 +247,7 @@ describe("a re-root this tab applied (fix wave 1)", () => {
       return blocker.then(fn);
     };
     session.applyReRoot(reRooted("link", null).r);
-    s.rerootSnapshotSeen = true;
+    session.olderRoot(false);
     vi.advanceTimersByTime(EPOCH_OVERLAP_MS);
     const runs = [session.forgetOldRoot(), session.forgetOldRoot(), session.forgetOldRoot()];
     expect(queued).toBe(1);
@@ -270,18 +273,18 @@ describe("a re-root this tab applied (fix wave 1)", () => {
 });
 
 describe("the keys from before a re-root", () => {
-  it("are kept until a snapshot under the new root has landed and the overlap has passed", async () => {
+  it("are kept until the server's log holds nothing older and the overlap has passed", async () => {
     vi.useFakeTimers();
-    const { s, session, keyring } = fakeSession();
+    const { session, keyring } = fakeSession();
     session.applyReRoot(reRooted("link", null).r);
     await session.forgetOldRoot();
     expect(keyring.forgot).toBe(0);
-    // The overlap passes, but no snapshot under the new root has landed.
+    // The overlap passes, but the log still holds something from before.
     vi.advanceTimersByTime(EPOCH_OVERLAP_MS);
     await session.forgetOldRoot();
     expect(keyring.forgot).toBe(0);
-    // A snapshot lands.
-    s.rerootSnapshotSeen = true;
+    // A snapshot took its place.
+    session.olderRoot(false);
     await session.forgetOldRoot();
     expect(keyring.forgot).toBe(1);
     // Once is enough.
@@ -289,11 +292,11 @@ describe("the keys from before a re-root", () => {
     expect(keyring.forgot).toBe(1);
   });
 
-  it("are kept while the overlap runs, even once a snapshot has landed", async () => {
+  it("are kept while the overlap runs, even once nothing older is left", async () => {
     vi.useFakeTimers();
-    const { s, session, keyring } = fakeSession();
+    const { session, keyring } = fakeSession();
     session.applyReRoot(reRooted("link", null).r);
-    s.rerootSnapshotSeen = true;
+    session.olderRoot(false);
     vi.advanceTimersByTime(EPOCH_OVERLAP_MS - 1);
     await session.forgetOldRoot();
     expect(keyring.forgot).toBe(0);
@@ -302,11 +305,11 @@ describe("the keys from before a re-root", () => {
     expect(keyring.forgot).toBe(1);
   });
 
-  it("are not forgotten for a snapshot seen before the latest re-root", async () => {
+  it("are not forgotten for what the server said before the latest re-root", async () => {
     vi.useFakeTimers();
-    const { s, session, keyring } = fakeSession();
+    const { session, keyring } = fakeSession();
     session.applyReRoot(reRooted("link", null).r);
-    s.rerootSnapshotSeen = true;
+    session.olderRoot(false);
     // A second re-root starts the wait again.
     session.applyReRoot(reRooted("link", null).r);
     vi.advanceTimersByTime(EPOCH_OVERLAP_MS);
@@ -314,38 +317,32 @@ describe("the keys from before a re-root", () => {
     expect(keyring.forgot).toBe(0);
   });
 
-  it("are not forgotten for this tab's own snapshot when it was begun before the re-root", async () => {
+  it("are not forgotten because this tab sent a snapshot, only once the server says nothing older is left", async () => {
     vi.useFakeTimers();
-    const { s, session } = fakeSession();
+    const { s, session, keyring } = fakeSession();
     const me = new Uint8Array(16).fill(1);
-    let finish: (made: boolean) => void = () => {};
+    const covers: bigint[] = [];
     Object.assign(s, {
-      internals: { roster: new Map([[toB64(me), { peerId: me, joinedAtSeq: 1 }]]), myPeerId: toB64(me), joinPerfMs: performance.now() - 120_000 },
-      indexed: true,
-      lastCovered: 0,
-      doc: {
-        cursor: { watermark: 10 },
-        baseIndex: 0,
-        storedCount: 0,
-        shouldSnapshot: () => true,
-        createSnapshot: () => new Promise<boolean>((res) => (finish = res)),
-      },
+      internals: { roster: new Map([[toB64(me), { peerId: me, joinedAtSeq: 1 }]]), myPeerId: toB64(me), joinPerfMs: 0 },
+      doc: { cursor: { watermark: 10, hasGap: false }, createSnapshot: async (c: bigint) => (covers.push(c), true) },
     });
-    (s.socket as Record<string, unknown>).readyForSnapshot = () => true;
-    const trySnapshot = (force: boolean) => (s as unknown as { trySnapshot(f: boolean): void }).trySnapshot(force);
+    Object.assign(s.socket as object, { canOfferSnapshot: () => true, serverHasRead: async () => true });
     session.applyReRoot(reRooted("link", null).r);
-    // Begun under the first new root, finished after a second re-root.
-    trySnapshot(true);
+    expect(covers).toEqual([10n]);
+    // The server read it, and an old edit is still in the log behind it.
+    session.olderRoot(true);
+    await vi.advanceTimersByTimeAsync(EPOCH_OVERLAP_MS);
+    await session.forgetOldRoot();
+    expect(keyring.forgot).toBe(0);
+    // What the server said before a second change does not count after it.
+    session.olderRoot(false);
     session.applyReRoot(reRooted("link", null).r);
-    finish(true);
-    await Promise.resolve();
-    expect(s.rerootSnapshotSeen).toBe(false);
-    // One begun and finished under the latest root counts.
-    (s.doc as { cursor: { watermark: number } }).cursor.watermark = 20;
-    trySnapshot(true);
-    finish(true);
-    await Promise.resolve();
-    expect(s.rerootSnapshotSeen).toBe(true);
+    await vi.advanceTimersByTimeAsync(EPOCH_OVERLAP_MS);
+    await session.forgetOldRoot();
+    expect(keyring.forgot).toBe(0);
+    session.olderRoot(false);
+    await session.forgetOldRoot();
+    expect(keyring.forgot).toBe(1);
   });
 
   it("are forgotten on the epoch queue, after a task already queued there", async () => {
@@ -361,7 +358,7 @@ describe("the keys from before a re-root", () => {
     };
     const queued = (s.coordinator as { exclusive<T>(fn: () => Promise<T>): Promise<T> }).exclusive(() => blocker);
     session.applyReRoot(reRooted("link", null).r);
-    s.rerootSnapshotSeen = true;
+    session.olderRoot(false);
     vi.advanceTimersByTime(EPOCH_OVERLAP_MS);
     const forgetting = session.forgetOldRoot();
     await Promise.resolve();
@@ -386,7 +383,7 @@ describe("the keys from before a re-root", () => {
     (s.coordinator as { exclusive: unknown }).exclusive = exclusive;
     const queued = exclusive(() => blocker);
     session.applyReRoot(reRooted("link", null).r);
-    s.rerootSnapshotSeen = true;
+    session.olderRoot(false);
     vi.advanceTimersByTime(EPOCH_OVERLAP_MS);
     // The next commit is applied by a task already queued when the timer
     // finds the old keys due.

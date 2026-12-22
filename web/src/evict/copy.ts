@@ -91,6 +91,20 @@ export function fingerprintLine(fp: string): string {
   return `The room's fingerprint is now ${fp}. Compare it again with the others.`;
 }
 
+/// Said to everyone who was here for the change, until the document has been
+/// saved under the new way in. It normally takes a fraction of a second.
+export function rootOwedText(state: "owed" | "too-large", way?: WayKind): string {
+  const word = wayWord(way);
+  return state === "too-large"
+    ? `This document is too large to be handed to anyone who opens the new ${word}, so they will not see what was written before it changed. Copy your work out and split it across rooms.`
+    : `The room's ${word} has changed, and the document is still being saved for people who open the new one. Keep this tab open until this message goes away, or they may not see what was written so far.`;
+}
+
+/// Said to someone who opened the room with the new way in before that.
+export function earlierMissingText(way?: WayKind): string {
+  return `This room's ${wayWord(way)} was changed, and what was written before that has not reached this tab yet, so the page may look empty or incomplete. It will appear once someone who was here when it changed has the room open.`;
+}
+
 /// Said once, in the notice that shows the new way in, when the commit that
 /// moved the room also ended other requests this tab asked or was asked about.
 export function othersEndedLine(way?: WayKind): string {

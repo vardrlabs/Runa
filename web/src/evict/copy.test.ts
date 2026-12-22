@@ -2,12 +2,14 @@ import { describe, expect, it } from "vitest";
 import {
   EVICT_COPY,
   evictCopy,
+  earlierMissingText,
   evictStateText,
   fingerprintLine,
   ignoredText,
   proposeErrorText,
   othersEndedLine,
   removedLine,
+  rootOwedText,
   voteBody,
   voteTitle,
 } from "./copy";
@@ -48,6 +50,7 @@ function everyString(): string[] {
   for (const r of FAIL_REASONS) out.push(evictStateText("FAILED", r));
   for (const c of PROPOSE_CODES) out.push(proposeErrorText(c));
   out.push(evictStateText("EXPIRED", undefined, "link", true), othersEndedLine("link"), othersEndedLine("pass"));
+  for (const way of ["link", "pass"] as const) out.push(rootOwedText("owed", way), rootOwedText("too-large", way), earlierMissingText(way));
   return out;
 }
 

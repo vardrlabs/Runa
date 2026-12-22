@@ -9,11 +9,14 @@ describe("LogCursor", () => {
     expect(c.watermark).toBe(0);
     c.note(0);
     expect(c.watermark).toBe(3);
+    expect(c.hasGap).toBe(false);
     c.note(5);
     expect(c.watermark).toBe(3);
+    expect(c.hasGap).toBe(true);
     c.note(3);
     c.note(4);
     expect(c.watermark).toBe(6);
+    expect(c.hasGap).toBe(false);
   });
 
   it("jumps to a snapshot's cover and keeps what it already had above it", () => {

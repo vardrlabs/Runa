@@ -174,6 +174,53 @@ describe("the fingerprint after the link changed", () => {
   });
 });
 
+describe("a document not saved under the new link yet (audit SC-1)", () => {
+  /// Whether the browser would ask before closing the tab.
+  const asks = () => {
+    const e = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(e);
+    return e.defaultPrevented;
+  };
+
+  it("asks for the tab to be kept open, and warns on closing it, only until it is saved", async () => {
+    await live();
+    expect(asks()).toBe(false);
+    await act(async () => events().onRootOwed?.("owed"));
+    expect(banners().some((b) => b.includes("Keep this tab open"))).toBe(true);
+    expect(asks()).toBe(true);
+    await act(async () => events().onRootOwed?.(null));
+    expect(banners().some((b) => b.includes("Keep this tab open"))).toBe(false);
+    expect(asks()).toBe(false);
+  });
+
+  it("does not hold up a page the session is taking away", async () => {
+    await live();
+    await act(async () => events().onRootOwed?.("owed"));
+    // Before the page has rendered again, as when a wipe ends the session and
+    // leaves for the tombstone in one go.
+    events().onRootOwed?.(null);
+    expect(asks()).toBe(false);
+    await act(async () => {});
+  });
+
+  it("says it in the notice that shows the new link, which covers the banner", async () => {
+    await live();
+    await act(async () => {
+      events().onRootOwed?.("owed");
+      events().onReRooted?.({ fragment: "#k=a&s=b", passphrase: null, fingerprint: "NEW", removed: null, removedAbsent: false });
+    });
+    expect(document.querySelector('[role="dialog"] [data-root-owed]')?.textContent).toContain("Keep this tab open");
+  });
+
+  it("tells someone who opened the new link too early that text is missing, until it arrives", async () => {
+    await live();
+    await act(async () => events().onEarlierMissing?.(true));
+    expect(banners().some((b) => b.includes("may look empty or incomplete"))).toBe(true);
+    await act(async () => events().onEarlierMissing?.(false));
+    expect(banners().some((b) => b.includes("may look empty or incomplete"))).toBe(false);
+  });
+});
+
 describe("a room the server cannot find for the moment", () => {
   it("keeps the editor on screen under a notice, and lets go of it only when the room is given up", async () => {
     await live();

@@ -23,7 +23,7 @@ import { parseSecurityLevel, securityLevelOf, type SecurityLevel } from "./secur
 import { KdfUnavailableError } from "./crypto/kdf";
 import { fingerprintWords } from "./crypto/fingerprint";
 import { estimatePassphrase, phraseEnterable } from "./crypto/passphrase";
-import { EPOCH_OVERLAP_MS } from "./epoch/rotation";
+import { EPOCH_OVERLAP_MS, rankOf, turnHasCome } from "./epoch/rotation";
 import { EvictCoordinator, type EvictPrompt, type ReRooted, type SealedConfig } from "./evict/coordinator";
 import { newLinkWayIn, newPassWayIn, wayFragment, wipeWayIn, type WayIn, type WayKind } from "./evict/reroot";
 import { bytesEqual } from "./evict/statement";
@@ -309,6 +309,29 @@ export function rosterChanges(
   };
 }
 
+/// After a re-root, how long each member waits for the ones ahead of it in the
+/// join order before it offers the room the snapshot the new link needs, and
+/// how many places in that order it waits for at most. The first tries at once.
+export const ROOT_TURN_MS = 3_000;
+const ROOT_TURNS_MAX = 5;
+/// An offer that changed nothing is made again after a second, then two, and
+/// so on up to this. It carries the whole document each time.
+const ROOT_RETRY_MAX_MS = 15_000;
+
+/// What the room still needs after a re-root this tab applied: until a
+/// snapshot under the new root covers everything sealed before it, whoever
+/// holds only the new link is missing text (amendment K).
+interface RootDebt {
+  /// When it was last incurred, on performance.now().
+  since: number;
+  /// What the last offer covered, and when to make one that covers no more.
+  offered: number | null;
+  tries: number;
+  next: number;
+  busy: boolean;
+  tooLarge: boolean;
+}
+
 /// How long a roster entry counts as present before it has to prove itself by
 /// broadcasting. Must exceed the ten-second presence heartbeat.
 const ROSTER_JOIN_GRACE_MS = 15_000;
@@ -405,6 +428,15 @@ export interface SessionEvents {
   /// commit for an epoch this tab has not reached (with that state only if a
   /// vote was open here).
   onLeftOut?(): void;
+  /// The room's way in changed and the document is not saved under the new
+  /// one yet, so whoever opens the new link is missing text, and closing this
+  /// tab may lose it for them ("owed"); or it cannot be, because it no longer
+  /// fits in one frame ("too-large"). Null once it is.
+  onRootOwed?(state: "owed" | "too-large" | null): void;
+  /// Part of what was written before the room's way in changed has not been
+  /// saved under the new one, and this tab, which has only the new one, cannot
+  /// open it (true). False once it has come through.
+  onEarlierMissing?(missing: boolean): void;
 }
 
 /// Why a shred did not happen on this tab (`shredFailureText` has the words):
@@ -485,11 +517,13 @@ export class Session {
   private sealedFromBlob = false;
   /// When the last re-root was applied, until the keys before it are dropped.
   private rerootAt: number | null = null;
-  /// Whether a snapshot under the latest root has been made or received.
-  private rerootSnapshotSeen = false;
-  /// Counts re-roots, so a snapshot started before one is not taken for a
-  /// snapshot under the new root.
-  private rerootGen = 0;
+  /// What the room still needs since then, or null once the server's log
+  /// holds nothing from before it.
+  private rootDebt: RootDebt | null = null;
+  private rootSaid: "owed" | "too-large" | null = null;
+  /// One past the highest log index sealed before the root this tab opened
+  /// the room with, while no snapshot under it has covered that index.
+  private missingBelow = 0;
   /// The room removed this tab (amendment K).
   private removedSaid = false;
   /// This tab was left out of a re-root (amendment K): it has stopped, like a
@@ -665,6 +699,9 @@ export class Session {
         onAwareness: (sender, pt) => sessionRef?.awareness?.receive(sender, pt),
         onOpened: (sender, epoch) => sessionRef?.coordinator?.memberReads(sender, epoch),
         onShredFrame: (ft, sender, pt) => void sessionRef?.handleShredFrame(ft, sender, pt),
+        onOlderRootEntry: () => sessionRef?.owesRoot(),
+        onOlderRoot: (held) => sessionRef?.olderRoot(held),
+        onSealedBeforeRoot: (end) => sessionRef?.sealedBeforeRoot(end),
         onPeerJoin: (entry) => peerJoined(entry),
         onPeerLeave: (peerId, reason) => peerLeft(peerId, reason),
         onPurge: (reason) => {
@@ -700,6 +737,7 @@ export class Session {
             reloadAsked = true;
             socket.stopReconnecting();
             sessionRef?.holdForReload();
+            sessionRef?.rootSettled();
             events.onReloadRequired();
             return;
           }
@@ -726,6 +764,7 @@ export class Session {
         },
         onEpochStale: () => events.onTemper("WATCH"),
         onSnapshotTooLarge: () => {
+          if (sessionRef?.rootTooLarge()) return;
           events.onHistoryPressure(
             "This document has grown too large to compact its edit history. " +
               "Editing still works, but consider splitting it across rooms.",
@@ -741,7 +780,7 @@ export class Session {
           sessionRef?.refreshActivity();
           await socket.sendUpdate(wrapped);
         },
-        sendSnapshot: async (state, covers) => socket.sendSnapshot(state, covers),
+        sendSnapshot: async (state, covers, offered) => socket.sendSnapshot(state, covers, offered),
         sendSyncRequest: (fromIndex) => socket.sendSyncRequest(fromIndex),
       },
     });
@@ -819,6 +858,7 @@ export class Session {
       void session.coordinator.tick();
       void session.evict.tick();
       void session.forgetOldRoot();
+      session.payRoot();
     }, 1_000);
     void socket.connect().catch(() => {
       events.onTemper("COLD");
@@ -933,7 +973,11 @@ export class Session {
         wrapWithLengthAndPad(Y.encodeStateAsUpdate(this.doc.ydoc), 256, this.steady ? STEADY_MIN_BYTES : 0),
       );
       this.events.onRoomCarriedOver?.();
+      this.earlierArrived();
     }
+    // Before any await too: an old edit relayed right behind this one makes
+    // it out of date.
+    if (typeof ack.older_root === "boolean") this.olderRoot(ack.older_root);
     const previousPeerId = this.internals.myPeerId;
     this.internals.myPeerId = ack.peer_id;
     // Joined again under a new peer id: a vote that named the previous one
@@ -1135,8 +1179,13 @@ export class Session {
     // an epoch the room has left, and is built again (amendment K). Called
     // from inside the task that applied the step, so it is only queued.
     void this.evict?.stepped();
-    // Asked for again too when an entry under this key arrived before the
-    // key did: it was dropped unread, and nothing else asks for it.
+    this.syncAfterKeys();
+  }
+
+  /// This tab holds a key it did not a moment ago. The log is asked for again
+  /// when an entry under this key arrived before the key did: it was dropped
+  /// unread, and nothing else asks for it.
+  private syncAfterKeys(): void {
     const missed = this.socket.takeMissedAhead();
     if (this.syncDeferred && !this.socket.isAwaitingKeys) {
       this.syncDeferred = false;
@@ -1258,10 +1307,16 @@ export class Session {
     quietly(() => this.coordinator.reRooted(r.listed, r.handedTo));
     quietly(() => this.machine.reset());
     quietly(() => this.events.onShredState("IDLE"));
-    this.rerootGen += 1;
     this.rerootAt = Date.now();
-    this.rerootSnapshotSeen = false;
-    quietly(() => this.snapshotSoon());
+    // What the others wrote under the new root while this tab was working
+    // the change out (Argon2id takes seconds on a phone) came before the key.
+    quietly(() => this.syncAfterKeys());
+    this.rootDebt = null;
+    quietly(() => this.owesRoot());
+    quietly(() => this.payRoot());
+    // Whose turn it is not yet asks where the room stands: a slower tab may
+    // get here after someone else has seen to it.
+    quietly(() => void this.socket.serverHasRead());
     // What the page shows once. Strings cannot be zeroed: these two are the
     // copies the person is shown, and nothing here keeps them.
     let fragment: string | null = null;
@@ -1291,9 +1346,9 @@ export class Session {
     })();
   }
 
-  /// The keys from before the last re-root are kept until a snapshot under
-  /// the new root has landed and the overlap has passed, so edits written
-  /// just before it can still be read. The keyring is changed on the epoch
+  /// The keys from before the last re-root are kept until nothing in the
+  /// room's log is sealed under them and the overlap has passed, so edits
+  /// written just before it can still be read. The keyring is changed on the epoch
   /// queue, like every other change to it, and the conditions are read again
   /// there.
   ///
@@ -1320,8 +1375,111 @@ export class Session {
   }
 
   private oldRootDue(): boolean {
-    if (this.rerootAt === null || !this.rerootSnapshotSeen) return false;
+    if (this.rerootAt === null || this.rootDebt !== null) return false;
     return Date.now() - this.rerootAt >= EPOCH_OVERLAP_MS;
+  }
+
+  /// The room needs a snapshot under its new root, and this tab, which was
+  /// there for the change, holds the text for one. Called when it applies a
+  /// re-root, and again whenever an entry sealed under an older root is read:
+  /// someone wrote it before their own tab had applied the change, and a
+  /// snapshot already in does not hold it.
+  owesRoot(): void {
+    if (this.rerootAt === null || this.destroyed || this.removedSaid || this.leftOutSaid || this.rootDebt) return;
+    const now = performance.now();
+    this.rootDebt = { since: now, offered: null, tries: 0, next: now, busy: false, tooLarge: false };
+    this.sayRoot();
+  }
+
+  /// The server's word on whether its log still holds anything sealed before
+  /// the room's root. It is the only one who knows: a snapshot sent may have
+  /// been refused, lost, or overtaken by an old edit. A server that lies here
+  /// could as well throw the snapshot away.
+  olderRoot(held: boolean): void {
+    if (held) this.owesRoot();
+    else this.rootSettled();
+  }
+
+  /// Nothing is owed any more, or nothing this tab can do about it is left.
+  private rootSettled(): void {
+    this.rootDebt = null;
+    this.sayRoot();
+  }
+
+  private sayRoot(): void {
+    const say = this.rootDebt ? (this.rootDebt.tooLarge ? "too-large" : "owed") : null;
+    if (say === this.rootSaid) return;
+    this.rootSaid = say;
+    quietly(() => this.events.onRootOwed?.(say));
+  }
+
+  /// The document no longer fits in one frame. While a snapshot is owed the
+  /// page is told so in place of the general warning about compaction.
+  rootTooLarge(): boolean {
+    if (!this.rootDebt) return false;
+    this.rootDebt.tooLarge = true;
+    this.sayRoot();
+    return true;
+  }
+
+  /// While the new root's snapshot is owed: offer one, ask the server whether
+  /// that was enough, and go on until it says so. Called when the debt is
+  /// incurred and then every second, not on the snapshot loop: closed before
+  /// this is done, the last tab that holds the text takes it along.
+  ///
+  /// The members take turns in join order, so in a room that works only the
+  /// first sends anything. Whichever of them can takes over when those ahead
+  /// have left, are slow, or joined with the new link and have no text to
+  /// offer; the server takes this one snapshot from any member.
+  payRoot(): void {
+    const d = this.rootDebt;
+    if (!d || d.busy || this.destroyed || !this.socket.canOfferSnapshot()) return;
+    const now = performance.now();
+    const me = this.internals.myPeerId;
+    const rank = me ? rankOf([...this.internals.roster.values()], fromB64(me)) : -1;
+    if (!turnHasCome(Math.min(rank, ROOT_TURNS_MAX), now - d.since, ROOT_TURN_MS)) return;
+    // From anyone but the elected member the server takes only one that
+    // leaves nothing out, which this copy could not make yet.
+    if (rank > 0 && this.doc.cursor.hasGap) return;
+    const covers = this.doc.cursor.watermark;
+    if (d.offered !== null && covers <= d.offered && now < d.next) return;
+    d.tries = d.offered !== null && covers <= d.offered ? d.tries + 1 : 1;
+    d.next = now + Math.min(1_000 * 2 ** (d.tries - 1), ROOT_RETRY_MAX_MS);
+    d.offered = covers;
+    d.busy = true;
+    // Taken now: a rotation that comes later is not answered by this one.
+    const asked = this.snapshotAsked;
+    void (async () => {
+      try {
+        // Someone ahead may have settled it already, and this carries the
+        // whole document.
+        if (rank > 0 && (!(await this.socket.serverHasRead()) || this.rootDebt !== d)) return;
+        d.tooLarge = false;
+        if (!(await this.doc.createSnapshot(BigInt(covers), true))) return;
+        // The PONG says where the room stands, before this resolves.
+        if (!(await this.socket.serverHasRead()) || this.rootDebt === d) return;
+        this.lastCovered = Math.max(this.lastCovered, covers);
+        this.snapshotPaid = Math.max(this.snapshotPaid, asked);
+      } finally {
+        d.busy = false;
+        this.sayRoot();
+      }
+    })().catch(() => undefined);
+  }
+
+  /// This tab opened the room with a link or passphrase that came after what
+  /// was just relayed to it, and cannot open it. Said until a snapshot under
+  /// the new root has covered it: an empty page would look like an empty room.
+  sealedBeforeRoot(end: number): void {
+    if (!Number.isSafeInteger(end) || end <= this.doc.cursor.watermark || end <= this.missingBelow) return;
+    if (this.missingBelow === 0) quietly(() => this.events.onEarlierMissing?.(true));
+    this.missingBelow = end;
+  }
+
+  private earlierArrived(): void {
+    if (this.missingBelow === 0) return;
+    this.missingBelow = 0;
+    quietly(() => this.events.onEarlierMissing?.(false));
   }
 
   /// The room removed this tab (amendment K), by ERROR or close 4014, or by
@@ -1333,6 +1491,7 @@ export class Session {
   private removedFromRoom(): void {
     if (this.removedSaid) return;
     this.removedSaid = true;
+    this.rootSettled();
     quietly(() => this.socket.stopReconnecting());
     quietly(() => this.events.onRemoved?.());
   }
@@ -1372,6 +1531,7 @@ export class Session {
   private leftOutOfReRoot(): void {
     if (this.leftOutSaid) return;
     this.leftOutSaid = true;
+    this.rootSettled();
     quietly(() => this.socket.stopReconnecting());
     quietly(() => this.events.onLeftOut?.());
   }
@@ -1612,12 +1772,14 @@ export class Session {
     }
     const c = Number(covers);
     this.doc.cursor.noteBelow(c);
-    // Only a snapshot sealed under the current root lets the keys before it
-    // go (amendment K). One sealed under the old root, sent just before the
-    // commit and delivered after it, may cover less than the old-root entries
-    // this tab still has to read. One that lands before any re-root is
-    // forgotten by the next, which starts the wait again.
-    if (epoch !== undefined && epoch >= this.keyring.rootEpoch) this.rerootSnapshotSeen = true;
+    // Only one sealed under the current root is any use to someone who has
+    // only the new way in (amendment K). One sealed under the old root, sent
+    // just before the commit and delivered after it, is not.
+    if (epoch !== undefined && epoch >= this.keyring.rootEpoch) {
+      if (c >= this.missingBelow) this.earlierArrived();
+      // Someone else's may have been all the room needed: ask.
+      if (this.rootDebt) void this.socket.serverHasRead();
+    }
     if (Number.isSafeInteger(c)) this.lastCovered = Math.max(this.lastCovered, c);
     void this.refreshOwnHash();
   }
@@ -1630,6 +1792,8 @@ export class Session {
   }
 
   private trySnapshot(force: boolean): void {
+    // `payRoot` sends the one a re-root needs, and this would only repeat it.
+    if (this.rootDebt) return;
     if (performance.now() - this.internals.joinPerfMs < 60_000) return;
     // A snapshot claims to cover the log up to an index. Taken while this
     // client still has updates the room has not stored, or parts of one it is
@@ -1656,11 +1820,8 @@ export class Session {
     // Taken now, so only a rotation that came before this snapshot counts as
     // answered by it.
     const asked = this.snapshotAsked;
-    const gen = this.rerootGen;
     void this.doc.createSnapshot(BigInt(covers)).then((made) => {
       if (!made) return;
-      // Sealed under the latest root only if no re-root came since it began.
-      if (gen === this.rerootGen && this.rerootAt !== null) this.rerootSnapshotSeen = true;
       this.lastCovered = Math.max(this.lastCovered, covers);
       this.snapshotPaid = Math.max(this.snapshotPaid, asked);
     });
@@ -2163,6 +2324,8 @@ export class Session {
   destroySession(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    // Before the page is taken elsewhere: nothing is left to warn about.
+    this.rootSettled();
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     if (this.snapshotTimer) clearInterval(this.snapshotTimer);
     this.steady?.stop();
