@@ -1283,3 +1283,61 @@ async fn a_commit_in_a_room_never_carried_over_hands_out_no_ticket() {
     next_ft(&mut b.ws, 0x23).await;
     assert!(frames_of(&mut b.ws, 0x16, 300).await.is_empty());
 }
+
+/// Mythos audit MR-2. At a handover each member's writer threw away what was
+/// queued and sent the ticket. A link change applied moments before was in a
+/// slow member's queue: the member got a ticket for the room under the new
+/// link, never got the link, and was refused by the very room its ticket
+/// brought back. The commit is now sent ahead of the ticket.
+#[tokio::test]
+async fn a_member_behind_a_backlog_at_a_handover_still_gets_the_link_change_before_its_ticket() {
+    let (s, state) = spawn_with_state(keyed()).await;
+    let k = create(&s).await;
+    let mut a = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::ed()).await;
+    a.ws.send(frame(&k.hex, 0x24, 0, b"sealed request")).await.unwrap();
+    next_ft(&mut b.ws, 0x24).await;
+    b.ws.send(frame(&k.hex, 0x25, 0, b"sealed approval")).await.unwrap();
+    next_ft(&mut a.ws, 0x25).await;
+    // B stops reading. About 3 MiB of edits queue up for it, at the pace the
+    // room's budget allows, and then the commit.
+    for _ in 0..15 {
+        a.ws.send(frame(&k.hex, 0x03, 0, &[7u8; 200 * 1024])).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let c = Commit::new(0, None);
+    let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
+    a.ws.send(frame(&k.hex, 0x23, 0, &body)).await.unwrap();
+    next_ft(&mut a.ws, 0x23).await;
+
+    let handing = tokio::spawn(async move { state.hand_over().await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut seen = Vec::new();
+    let mut ticket = String::new();
+    let closed = loop {
+        match tokio::time::timeout(Duration::from_secs(10), b.ws.next()).await.expect("B was not closed") {
+            Some(Ok(Message::Binary(f))) => {
+                if f[3] == 0x16 {
+                    ticket = ticket_of(&f);
+                }
+                if f[3] == 0x23 {
+                    assert_eq!(&f[48..], &body[..], "the commit arrives whole");
+                }
+                seen.push(f[3]);
+            }
+            Some(Ok(Message::Close(c))) => break c.map(|c| u16::from(c.code)),
+            Some(Ok(_)) => {}
+            _ => break None,
+        }
+    };
+    assert_eq!(closed, Some(1012));
+    assert_eq!(handing.await.unwrap(), 1);
+    let edits = seen.iter().filter(|f| **f == 0x03).count();
+    assert!(edits < 15, "B had no backlog, so nothing was tested");
+    let last_two = &seen[seen.len() - 2..];
+    assert_eq!(last_two, [0x23, 0x16], "B was sent the commit and then its ticket, and nothing else of its backlog");
+
+    let next = spawn(keyed()).await;
+    assert_eq!(restore(&next, &ticket).await, 201);
+    assert_eq!(try_join(&next, &k.hex, c.new_auth).await.unwrap()["root_epoch"], 1, "the link B was sent opens the room");
+}

@@ -178,8 +178,9 @@ impl DropFlag {
 /// process exited, and never got it. At a handover the backlog is worthless:
 /// the room on the next process starts empty and every page sends its whole
 /// copy again. So the connection's writer takes the ticket ahead of anything
-/// queued, throws the queue away, and says once the ticket is written, which
-/// is what the handover counts. Shared between the room's `PeerTx` and the
+/// queued but an EVICT_COMMIT, which carries the link the ticket's room opens
+/// with, throws the rest of the queue away, and says once the ticket is
+/// written, which is what the handover counts. Shared between the room's `PeerTx` and the
 /// connection, like `CloseFlag`.
 #[derive(Clone, Default)]
 pub struct TicketSlot(std::sync::Arc<TicketSlotState>);

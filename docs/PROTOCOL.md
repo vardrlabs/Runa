@@ -710,7 +710,12 @@ members had shredded.
   ticket does not join the back of its member's outbound queue: the
   connection's writer takes it next, ahead of everything queued, and throws
   the queue away, since the room on the next process starts empty and every
-  page sends its whole copy again. A frame the socket has already begun to
+  page sends its whole copy again. The exception is an EVICT_COMMIT
+  (amendment K) still in the queue, which is sent first: the ticket is for the
+  room after that change, and the commit holds the member's only copy of the
+  new link or passphrase. Before the audit of December 2026 (MR-2) it was
+  thrown away with the rest, and that member was then refused by the room
+  their own ticket brought back. A frame the socket has already begun to
   take is finished first, so no frame is cut, and what the operating system
   has already buffered for the socket still arrives ahead of the ticket. The
   process waits up to 2 s for the writers to write the tickets, all members at

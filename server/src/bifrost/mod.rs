@@ -374,7 +374,8 @@ enum Wrote {
     /// The write took longer than the write limit.
     Stalled,
     /// The process is stopping and the connection's restart ticket has
-    /// arrived: it goes next, and this frame is given up (audit T2). What is
+    /// arrived: it goes next, and this frame is given up (audit T2), unless
+    /// it is an EVICT_COMMIT, which is finished first. What is
     /// left of a frame the socket had begun to take stays in the websocket
     /// layer's buffer and goes out ahead of the ticket, so no frame is cut.
     Preempted,
@@ -384,6 +385,12 @@ enum Wrote {
 /// this connection with no final error queued: what is queued for it then
 /// is thrown away rather than drained (review r5 I1), and the member
 /// resyncs when it rejoins.
+///
+/// An EVICT_COMMIT is not given up for a restart ticket. It carries this
+/// member's only copy of the room's new link, which nobody sends again, and
+/// it goes ahead of the ticket anyway (`run_connection`). Given up here it
+/// was lost whenever the ticket was already in: the socket had then never
+/// been offered the frame (Mythos audit, MR-2).
 async fn write_frame<S>(
     sink: &mut S,
     frame: Bytes,
@@ -395,6 +402,7 @@ async fn write_frame<S>(
 where
     S: futures_util::Sink<Message> + Unpin,
 {
+    let keep = frame.get(3) == Some(&FT_EVICT_COMMIT);
     let send = timeout(limit, sink.send(Message::Binary(frame)));
     let result = if closing {
         send.await
@@ -402,7 +410,7 @@ where
         tokio::select! {
             biased;
             () = dropped.dropped() => return Wrote::Ended,
-            () = ticket.handed() => return Wrote::Preempted,
+            () = ticket.handed(), if !keep => return Wrote::Preempted,
             r = send => r,
         }
     };
@@ -832,12 +840,35 @@ async fn run_connection(
             // which is thrown away: the room on the next process starts
             // empty and the member's page sends its whole copy again. Then
             // the connection closes as a restart.
+            //
+            // Except for a removal or link change still queued: the ticket
+            // is for the room after it, and without the commit the member
+            // never gets the new link and is refused by the room its own
+            // ticket brings back (Mythos audit, MR-2). Those go first, in
+            // order. There are few: a commit needs the vote of every member
+            // who was there when it was asked for, so all but one of those
+            // queued here are ones this member approved. A key step is not
+            // kept. One before a commit has been read by a member who voted,
+            // since the request came after it and holds further steps, and
+            // one after it can be handed over again in the next process. All
+            // of it shares the one write limit the ticket had.
             () = ticket_slot.handed() => {
-                while let Ok(stale) = rx.try_recv() {
-                    queue_meter.release(stale.len());
+                let mut last_frames = Vec::new();
+                while let Ok(queued) = rx.try_recv() {
+                    queue_meter.release(queued.len());
+                    if queued.get(3) == Some(&FT_EVICT_COMMIT) {
+                        last_frames.push(queued);
+                    }
                 }
-                if let Some(frame) = ticket_slot.take() {
-                    match timeout(write_limit, sink.send(Message::Binary(frame))).await {
+                if let Some(ticket) = ticket_slot.take() {
+                    last_frames.push(ticket);
+                    let send_all = async {
+                        for frame in last_frames {
+                            sink.send(Message::Binary(frame)).await?;
+                        }
+                        Ok::<_, axum::Error>(())
+                    };
+                    match timeout(write_limit, send_all).await {
                         Ok(Ok(())) => {
                             ticket_slot.mark_written();
                             conn_ok = Err(WireCode::ServiceRestart);
@@ -1979,6 +2010,36 @@ mod closing_sender_tests {
         assert!(!r.roster().iter().any(|p| p.peer_id == k.id), "a peer closed with 4005 is out of the roster at once");
         assert_eq!(r.peer_count(), 2);
         assert_nothing_lands(&s, &r, k.id, &mut [&mut a, &mut b]).await;
+    }
+}
+
+/// What `write_frame` does with the frame in its hand when the restart ticket
+/// arrives (audit T2, and Mythos audit MR-2).
+#[cfg(test)]
+mod preempted_write_tests {
+    use super::*;
+    use crate::runar::room::PeerTx;
+
+    /// The ticket was already in when the writer took the frame off the
+    /// queue: the write was given up before the socket had been offered the
+    /// frame, so the frame was gone. An edit may go that way, since the
+    /// member sends its whole copy again. A commit may not.
+    #[tokio::test]
+    async fn a_commit_taken_off_the_queue_as_the_ticket_arrives_is_still_written() {
+        let (tx, _rx) = mpsc::channel(4);
+        let peer = PeerTx::new(tx, 1 << 20);
+        assert!(!peer.hand_ticket(Bytes::from_static(b"ticket"), Duration::ZERO).await);
+        for (ft, kept) in [(FT_DOC_UPDATE, false), (FT_EVICT_COMMIT, true)] {
+            let mut written = Vec::new();
+            let mut sink = std::pin::pin!(futures_util::sink::unfold(&mut written, |w, m: Message| async move {
+                w.push(m);
+                Ok::<_, std::convert::Infallible>(w)
+            }));
+            let frame = Bytes::from(Header::new(ft, [1; 16], 0, [0; 4], 0).encode());
+            let wrote = write_frame(&mut sink, frame, Duration::from_secs(1), &peer.drop_flag(), &peer.ticket_slot(), false).await;
+            assert_eq!(matches!(wrote, Wrote::Ok), kept, "frame {ft:#x}");
+            assert_eq!(written.len(), usize::from(kept), "frame {ft:#x}");
+        }
     }
 }
 
