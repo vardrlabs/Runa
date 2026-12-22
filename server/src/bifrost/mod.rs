@@ -2173,6 +2173,7 @@ mod closing_sender_tests {
                 request_id: [9; 16],
                 target: None,
                 new_verifier,
+                opening: [4; 32],
                 new_salt: [3; 16],
                 config_blob: b"",
                 votes: vec![evict::Vote { voter: a.id, sig: [0; 64] }, evict::Vote { voter: b.id, sig: [0; 64] }],
