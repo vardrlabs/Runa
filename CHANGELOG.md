@@ -10,11 +10,14 @@ section, so this file is not documentation of the release, it is part of it.
 rooms that are open may not carry over this one time.** A room that is open
 at a restart normally comes back on the new process empty, and the tabs of
 the people in it fill it again from their own copies. At this upgrade that
-can't happen. 0.6.0 turns away every tab that was opened before it, because
-such a page doesn't understand how the new server tells it its edit is
+can't happen. 0.6.0 turns away every tab that was opened on 0.5.0 to 0.5.6,
+because such a page doesn't understand how the new server tells it its edit is
 waiting its turn, and would give up on the connection and lose its place in
 a vote. Those tabs hold the only copy of each open document, so a room that
-carries over comes back empty. And the restart that installs 0.6.0 is still
+carries over comes back empty. (A tab still open from 0.2.0 to 0.4.0, so from
+before 8 October, is let in, because nothing in the way it joins tells the
+server its age. It can't vote on a removal or be handed a new key, so reload
+it too.) And the restart that installs 0.6.0 is still
 run by the 0.5.6 server, which has the restart flaws this release fixes: a
 tab that reconnects at the wrong moment loses its restart ticket and is told
 the room is gone, which takes the text off its screen. So at this one
@@ -26,14 +29,14 @@ not only what you typed recently. If a tab is still open afterwards, do the
 same as soon as it shows its notice. A tab opened since 0.5.6 says "RÚNA was
 updated while this tab was open, so this tab can no longer send your edits.
 Copy anything you need from it, and the room's link, then reload this tab."
-A tab from 0.5.5 or earlier says "This room is full and your latest edits
+A tab from 0.5.0 to 0.5.5 says "This room is full and your latest edits
 did not reach anyone. Copy your work out and start a new room." instead;
 the room isn't full, but copying everything out is still the right thing to
 do. Then reload the tab, and have one person paste the document back into
 the room. Every paste is kept, so if several people paste it, it appears
 several times. If the reloaded tab says the room is gone, make a new room and
 paste it there. Do this before the room's idle time runs out: a tab from
-0.5.5 or earlier keeps counting the room's idle time while it is turned away,
+0.5.0 to 0.5.5 keeps counting the room's idle time while it is turned away,
 and when the time is up it clears itself, and the last copy with it. In a
 Highest-security room keep the link before you reload, because the tab is
 the only place that holds the room's key.
@@ -63,8 +66,10 @@ under the fixed handover.
   doesn't open. Everyday rooms keep their promise that the link opens them
   later, so they do not rotate on a departure. The design and its limits are in
   `docs/THREAT_MODEL.md` and `docs/PROTOCOL.md` amendment J. A tab still running
-  an earlier version can't be handed the new key; this server turns such tabs
-  away in any case, as the note at the top of this release says.
+  an earlier version can't be handed the new key. This server turns tabs from
+  0.5.0 to 0.5.6 away in any case, as the note at the top of this release says;
+  one from before 0.5.0 has to be reloaded to read what is written after a key
+  change.
 - **People can be removed from a room, and a room's link can be changed.**
   Everyone else in the room has to agree, and any one of them can refuse; the
   server checks that everyone agreed too. The person being removed isn't asked.
@@ -477,8 +482,9 @@ under the fixed handover.
   parts sent by the same connection. A tab from 0.5.6 or earlier sent only
   the parts it had left after a reconnect, which this version can't piece
   together, but this server turns such tabs away (see the note at the top of
-  this release), so every tab in a room sends every part again when it
-  reconnects, and its pastes arrive.
+  this release). Tabs from before 0.5.0 never sent an update in parts. So every
+  tab that does sends every part again when it reconnects, and its pastes
+  arrive.
 - **Requests to the API are held to a size and a deadline.** A request body
   can now be at most 80 KiB, which still fits the largest restart ticket, and
   once its headers are in, every `/api` request has ten seconds for its body to

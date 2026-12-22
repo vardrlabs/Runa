@@ -50,8 +50,9 @@ from anywhere else.
 It is offered as a convenience and it is not special: it runs the same code in
 this repository, and you can confirm which commit by visiting
 [`/version`](https://runa.vardrlabs.com/version). Rooms there are subject to
-the same rules as anywhere else — they live in RAM, they die on restart, and
-nobody including us can read them.
+the same rules as anywhere else. They live in RAM and nowhere else, a planned
+restart hands them over from their members' own copies while a crash ends them,
+and nobody can read them without the link, me included.
 
 If what you are writing genuinely matters, run your own. That is the entire
 point of the project, and the next section takes about five minutes.
@@ -821,7 +822,17 @@ runa.example.com {
     tls {
         protocols tls1.3 tls1.3
     }
-    reverse_proxy 127.0.0.1:3000
+    # RÚNA takes at most 80 KiB, so Caddy can refuse anything larger.
+    request_body /api/* {
+        max_size 96KB
+    }
+    reverse_proxy 127.0.0.1:3000 {
+        transport http {
+            # RÚNA closes an idle connection after 10 seconds. Caddy has to
+            # let go of it first, or a visitor's request can get a 502.
+            keepalive 5s
+        }
+    }
 }
 ```
 

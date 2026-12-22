@@ -71,10 +71,13 @@ Re-run it to ship an update; it is idempotent. Other knobs:
 | `RUNA_SKIP_WEB_BUILD` | `0` | `1` ships the `web/dist` you already built instead of rebuilding it |
 | `RUNA_ONION` | `0` | `1` also serves RÚNA as a Tor onion service — see [Onion service](#onion-service) |
 
-The memory knobs move together: the script writes the `RUNA_MAX_*` values
-into `/etc/runa/runa.env` and patches `MemoryMax`/`MemoryHigh` in the unit
-from the same invocation, so the cgroup cap and the application ceilings
-cannot drift apart.
+The memory knobs have to move together, and on a first deploy they do: the
+script writes the `RUNA_MAX_*` values into `/etc/runa/runa.env` and
+`MemoryMax`/`MemoryHigh` into the unit from the same invocation. After that it
+rewrites only the unit and leaves `runa.env` as you have it, so
+`RUNA_LOG_MB`, `RUNA_ROOMS`, `RUNA_PEERS`, `RUNA_CONNS` and `RUNA_QUEUE_KB` do
+nothing on a redeploy and the two can drift apart. The script adds up what the
+kept file allows and warns if that is over `MemoryHigh`.
 
 It refuses to run on a dirty working tree. `git archive` ships the committed
 tree, so uncommitted work would be silently left behind — the script makes
@@ -88,10 +91,10 @@ that a hard error rather than a surprise in production.
 | 2 | `npm ci && npm run build` locally |
 | 3 | Bundle digest, computed the way `release.yml` computes it |
 | 4 | `git archive` the commit; tar the bundle; `scp` both |
-| 5 | Build on the box with `--locked`, niced, stamping commit + digest into the binary |
-| 6 | Install binary, swap assets atomically, install unit, cap the kernel's TCP buffer autotuning at 1 MB box-wide (`/etc/sysctl.d/60-runa-tcp.conf`, see Sizing), restart |
+| 5 | Build on the box with `--locked`, niced, stamping commit + digest into the binary. With `RUNA_ONION=1`, set up tor |
+| 6 | Keep a copy of the installed version, stage the new bundle beside the live one, install the unit, cap the kernel's TCP buffer autotuning at 1 MB box-wide (`/etc/sysctl.d/60-runa-tcp.conf`, see Sizing), then swap the binary and the bundle in and restart, and wait until the server reports the new build |
 | 7 | Append the Caddy vhost if it is not there yet (built and validated beside the live Caddyfile, then renamed over it); an existing vhost is left alone, with a notice if it differs from the shipped copy; if Caddy comes from its official apt repository, add that origin to unattended-upgrades (`/etc/apt/apt.conf.d/52runa-caddy`) |
-| 8 | Verify: loopback bind, HTTPS 200, `/version` matches, no client IPs in logs, other sites still healthy |
+| 8 | Verify: loopback bind, HTTPS 200, `/version` names this commit and bundle (the script fails if not), no client IPs in Caddy's log for this host, other sites still healthy |
 
 Step 7 never edits another site's configuration, and never edits a RÚNA
 vhost that is already there. On the first deploy it builds the new Caddyfile
@@ -100,13 +103,41 @@ failure leaves the live file as it was, because a broken Caddyfile would take
 TLS down for every site on the box. It keeps a backup in case the reload
 goes wrong.
 
+The old server goes on serving its page for as long as the restart countdown
+lasts, and tabs that come through the restart keep running the old page. Both
+still ask for that version's files, so the deploy serves the previous version's
+hashed files beside the new ones, and drops them at the deploy after.
+
+### Going back a version
+
+```sh
+RUNA_HOST=runa.example.com RUNA_BOX_IP=203.0.113.10 ./scripts/deploy-oracle.sh rollback
+```
+
+Before a deploy changes anything it keeps the installed binary, bundle and unit
+in `/opt/runa.previous`, with a copy of `runa.env` for reference. `rollback`
+puts the first three back and restarts, which takes as long as the restart
+countdown. It is a restart like any other, so rooms are handed over if both
+versions can do that.
+
+- One version is kept, the last one that is known to have worked. If a deploy
+  fails to come up, the copy from before it stays, whatever you deploy next.
+  Deploying the same commit again doesn't replace it either.
+- `runa.env`, `restart.env`, tor's configuration, the Caddy vhost and the TCP
+  sysctls stay as they are. The unit comes back with its old `MemoryHigh` and
+  `MemoryMax`, so if you had raised them for the new version, check
+  `worst_case_mib` against them afterwards.
+- Running it twice is harmless. To go forward again, deploy.
+- The first deploy that keeps a copy is the one that installs 0.6.0, and what
+  it keeps is the version you had before.
+
 ## Upgrading from 0.5.x to 0.6.0
 
 Rooms that are open when you install 0.6.0 may not carry over, this one
 time, and their documents survive only in the tabs that were open in them.
 Two things cause it:
 
-- 0.6.0 turns away every page from before it (PROTOCOL.md, 4016 and 4004),
+- 0.6.0 turns away every page of 0.5.0 to 0.5.6 (PROTOCOL.md, 4016 and 4004),
   and a room brought back by a restart ticket comes back empty, to be filled
   again from its members' own copies. Those copies are in the pages it turns
   away, so a room that carries over comes back empty.
@@ -120,12 +151,20 @@ So deploy at a quiet hour, and tell the people who use the server
 beforehand to copy each open document out (the whole document, and the
 room's link), then after the upgrade reload, and have one person paste it
 back into the room, or into a new room if the old one is gone. One person:
-every paste is kept, so two pastes show the text twice. Tabs from 0.5.5 or
-earlier keep counting an idle room's time while they are turned away and
+every paste is kept, so two pastes show the text twice. A tab still open from
+0.2.0 to 0.4.0 is not turned away, since nothing in the way it joins tells the
+server its age, but it can't vote on a removal or take a new key, so reload it
+too. Tabs from 0.5.0 to 0.5.5 keep counting an idle room's time while they are turned away and
 clear themselves when it runs out, so this should not wait. The changelog's
 upgrade note says the same for the people using the rooms. From 0.6.0 on, a
 restart runs under the fixed handover and rooms carry over as described in
 "After it is live" below.
+
+A settings file kept from 0.5.x needs three lines changed before this deploy
+(see [Sizing](#sizing)). If 0.6.0 misbehaves on the box, `deploy-oracle.sh
+rollback` puts 0.5.6 back (see [Going back a version](#going-back-a-version)).
+Rooms opened on 0.6.0 may not survive that, and tabs opened on it need a
+reload.
 
 ## Sizing
 
@@ -251,7 +290,8 @@ sudo rm /etc/sysctl.d/60-runa-tcp.conf
 sudo sysctl -q -p /etc/runa/sysctl-tcp.before
 ```
 
-(Rebooting after the `rm` also works.) Stock Ubuntu's values are `tcp_rmem
+(Rebooting after the `rm` also works.) The next deploy puts the cap back, and
+the script has no switch to leave it out. Stock Ubuntu's values are `tcp_rmem
 4096 131072 6291456`, `tcp_wmem 4096 16384 4194304`, `rmem_max 212992` and
 `wmem_max 212992`; the box's own may differ, which is why the file is saved.
 
@@ -549,6 +589,13 @@ What the option does, and nothing else:
   which bounds one circuit's HTTP connections and websockets together. A Tor
   Browser opens at most six HTTP connections to one site and a websocket for
   each open room, so an honest visitor is far below it.
+- tor keeps running through a deploy when its configuration has not changed, and
+  is reloaded, which keeps open circuits, when it has. An upgrade of the tor
+  package restarts it, whether the deploy or unattended-upgrades installs it,
+  and that closes every onion visitor's connection. When it happens in a
+  deploy, the script waits a few minutes at most for the onion service to answer
+  again before it restarts RÚNA. A room with only onion visitors in it can still
+  be lost on such a day, because a room nobody is in ends after a minute.
 - `RUNA_ONION_URL` makes the clearnet pages send `Onion-Location`, so Tor
   Browser offers the onion address on its own.
 
@@ -563,6 +610,9 @@ The onion service is for the systemd path; the Docker path does not set it up.
 ```sh
 # Did a limit bind?
 sudo journalctl -u runa | grep -E 'room budget exhausted|connection ceiling'
+
+# Did the server ignore a setting, or is its ceiling over the unit's caps?
+sudo journalctl -u runa | grep -E 'is set but|lower than worst_case_mib'
 
 # Is the served bundle the one you built?
 curl -s https://runa.example.com/version
@@ -603,6 +653,9 @@ curl -s https://runa.example.com/version
 ./scripts/rollback-oracle.sh          # stop the service, leave Caddy alone
 ./scripts/rollback-oracle.sh --full   # also remove the Caddy vhost
 ```
+
+This takes RÚNA off the box. To put the previous version back instead, see
+[Going back a version](#going-back-a-version).
 
 The `--full` form removes exactly the RÚNA vhost block, validates, and
 restores its backup if validation fails. Other sites are untouched.

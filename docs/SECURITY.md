@@ -43,9 +43,11 @@ The highest-value targets, in order:
 
 ## Published advisories
 
-Every vulnerability that reached a release is published as a GitHub security
-advisory, with its affected and fixed versions. These five were found in the
-maintainer's own review and fixed in 0.5.0; all affect 0.2.0-rc.3 through 0.4.0.
+I publish vulnerabilities that reached a release as GitHub security advisories,
+with their affected and fixed versions. The changelog describes a fix on the
+day it ships, and its advisory can follow later, so read both. These five came
+out of my own review and were fixed in 0.5.0; all affect 0.2.0-rc.3 through
+0.4.0.
 
 | Advisory | Flaw | Severity (CVSS 3.1) |
 | --- | --- | --- |
@@ -55,7 +57,7 @@ maintainer's own review and fixed in 0.5.0; all affect 0.2.0-rc.3 through 0.4.0.
 | [GHSA-6w2w-5f9x-j7r8](https://github.com/vardrlabs/Runa/security/advisories/GHSA-6w2w-5f9x-j7r8) | Any room member could cancel another member's shred vote | Low, 3.1 |
 | [GHSA-gqrj-3v47-c9h2](https://github.com/vardrlabs/Runa/security/advisories/GHSA-gqrj-3v47-c9h2) | Passphrase rooms silently used PBKDF2 instead of Argon2id | Low, 2.2 |
 
-The full list stays current at
+Everything published so far is listed under
 [Security advisories](https://github.com/vardrlabs/Runa/security/advisories).
 
 ## Release integrity

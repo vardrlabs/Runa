@@ -72,14 +72,14 @@ Error codes: 4001 AUTH_FAILED · 4002 RATE_LIMITED · 4003 ROOM_FULL ·
 4014 EVICTED · 4015 IDLE · 4016 RELOAD_REQUIRED.
 
 A JOIN that asks for `heartbeat` but carries no key-agreement key (amendment
-J) comes from a page from before 0.6.0, still open across the upgrade. Such a
+J) comes from a page of 0.5.0 to 0.5.6, still open across the upgrade. Such a
 page does not understand HELD (amendment G), so it would give up a connection
 that is only waiting its turn and come back as a newcomer to any running
 vote, and it cannot be handed a rotated key or vote on a removal. After its
 key has been checked, the server turns it away, with one of two codes:
 
 - 4016 RELOAD_REQUIRED, as an ERROR and then as the close code, when the JOIN
-  says `reload_notice: true` (every page from 0.5.6 on). The page stops
+  says `reload_notice: true` (0.5.6, and every page from 0.6.0 on). The page stops
   reconnecting, keeps the editor and its text on screen (read-only), keeps
   the room's key, and asks the person to copy what they need and the room's
   link, then reload the tab; a Highest-security room adds that the tab alone
@@ -91,8 +91,8 @@ key has been checked, the server turns it away, with one of two codes:
   unlisted room, since its key is then in the tab's memory only. 0.6.0 pages
   send `reload_notice` too and handle 4016 exactly as 0.5.6 pages do, with
   the same words, for later upgrades.
-- 4004, as an ERROR and then as the close code, when it does not (0.5.5 and
-  earlier). Those pages know no answer that asks for a reload, and an unknown
+- 4004, as an ERROR and then as the close code, when it does not (0.5.0 to
+  0.5.5). Those pages know no answer that asks for a reload, and an unknown
   code makes them retry in silence. With 4004 they say "This room is full and
   your latest edits did not reach anyone. Copy your work out and start a new
   room.", keep their text on screen and keep trying, which is the safest answer
@@ -101,6 +101,12 @@ key has been checked, the server turns it away, with one of two codes:
   room's tab clears itself when the room's idle time is up.
 
 Every page from 0.6.0 sends a key-agreement key, so neither reaches it.
+
+A page of 0.2.0 to 0.4.0 asks for no heartbeat, so the server cannot tell it
+by this rule and lets it in. It has no deadline on what it sends, so a held
+frame does not make it give up its connection. It cannot vote on a removal,
+so none can pass while it is open (amendment K), and it cannot be handed a
+rotated key, so after a rotation it has to be reloaded.
 
 At the upgrade to 0.6.0 itself this costs open rooms their contents. A room
 brought back by a restart ticket starts empty and is filled from its members'
@@ -518,8 +524,9 @@ window were lost, and nothing noticed.
   named a message. A 0.5.6 or earlier sender that reconnects mid-message
   sends only its unacknowledged parts, from a new peer id, which a receiver
   keying by sender cannot complete; a 0.6.0 server turns such clients away
-  at JOIN (see 4016 and the version refusal above), so they never share a
-  room with receivers that key by sender.
+  at JOIN (see 4016 and the version refusal above), and those before 0.5.0
+  never split a message, so none shares a room with receivers that key by
+  sender and sends parts this way.
 
 The server writes DOC_ACK straight to the sender's socket rather than through
 its outbound queue, so a queue full of log replay cannot cost a client its
@@ -588,7 +595,8 @@ nowhere.
   A client that predates HELD ignores it:
   released clients up to and including 0.5.6 read an unknown frame type,
   find nothing to do with it and drop it, as they do any frame they cannot
-  place. The server turns those clients away (4016 or 4004, above).
+  place. The server turns those of them that ask for `heartbeat` away (4016 or
+  4004, above), and tells the older ones nothing.
 
 **H · Log indexes on relayed updates.** A snapshot tells the server which log
 index it covers, and the server discards everything below it. The client could
