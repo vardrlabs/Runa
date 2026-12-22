@@ -157,6 +157,8 @@ function JoinableRoom(props: RoomProps) {
   const [restartHandover, setRestartHandover] = useState(false);
   const [clock, setClock] = useState(() => performance.now());
   const [connRefused, setConnRefused] = useState<string | null>(null);
+  // The server does not know this room, and the tab is asking again for a while.
+  const [awaitingRoom, setAwaitingRoom] = useState(false);
   const [evictOpen, setEvictOpen] = useState<null | { relink: boolean }>(null);
   const [evictCandidates, setEvictCandidates] = useState<EvictCandidate[]>([]);
   // Where this tab's own request stands, for the ask dialog.
@@ -452,6 +454,7 @@ function JoinableRoom(props: RoomProps) {
             if (strandedRef.current) return;
             setPhase({ kind: "unavailable" });
           },
+          onRoomAwaited: (waiting) => setAwaitingRoom(waiting),
           onServerRestart: (inSecs, handover) => {
             restartAnnouncedRef.current = true;
             setRestartHandover(handover);
@@ -1028,6 +1031,12 @@ function JoinableRoom(props: RoomProps) {
           <button onClick={() => setExportOpen(true)}>Export</button>
         </div>
       )}
+      {awaitingRoom && (
+        <div className="banner" role="alert">
+          <span>{ROOM_AWAITED}</span>
+          <button onClick={() => setExportOpen(true)}>Export</button>
+        </div>
+      )}
       {connRefused && (
         <div className="banner" role="status">
           <span>{connRefused}</span>
@@ -1506,6 +1515,12 @@ function ShredVotePrompt({ onDecide }: { onDecide(choice: "APPROVE" | "REJECT"):
     </div>
   );
 }
+
+/// Said while a tab that was in this room waits for the server to know it
+/// again (`Session.awaitRoom`). It cannot tell a restart from a room that
+/// ended, so it promises nothing.
+const ROOM_AWAITED =
+  "The server can't find this room right now. If it has just restarted, someone else here may still bring the room back, so this tab keeps your text and goes on trying for about a minute. If the room doesn't come back, the text goes with it, so export it now if you need it.";
 
 /// What a removed or left-out tab can still do with what it holds.
 const STRANDED_KEEP =

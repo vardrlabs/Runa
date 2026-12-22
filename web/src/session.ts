@@ -347,6 +347,10 @@ export interface SessionEvents {
   /// indistinguishable from one that is always on.
   onDivergence(diverged: boolean): void;
   onRoomUnavailable(code: number): void;
+  /// The server does not know this room any more, though this tab was in it a
+  /// moment ago (true): the tab keeps its text and tries again for about a
+  /// minute, then says `onRoomUnavailable`. False once it is back in.
+  onRoomAwaited?(waiting: boolean): void;
   /// The server stops in this many seconds. With `handover`, the room comes
   /// back on the new process for anyone who keeps it open; without, it ends.
   onServerRestart(inSecs: number, handover: boolean): void;
@@ -432,6 +436,16 @@ export interface SessionConfig {
 /// take, a new process still starting, say. The server stops honouring one
 /// after ten minutes anyway.
 const TICKET_PATIENCE_MS = 9 * 60_000;
+
+/// How long a tab that was in a room, and is told on its way back that there
+/// is no such room, keeps its text and goes on asking. After a restart the
+/// room comes back when a member who was handed a ticket presents it, and a
+/// tab that was not handed one (its connection was down, or its own ticket
+/// did not get through) can get there seconds before them.
+const ROOM_GRACE_MS = 60_000;
+/// How often it asks meanwhile. The server takes five tries a minute at one
+/// room and thirty from one address, and a try that finds no room counts.
+const ROOM_RETRY_MS = 15_000;
 
 /// How long a departed peer is still shown as "away" rather than gone. A
 /// phone that locks its screen drops the websocket within seconds, so without
@@ -658,6 +672,7 @@ export class Session {
           // This tab's own shred, answered by the room's end: the wipe that
           // follows leads to the same page, and clears the tab first.
           if (sessionRef?.finishing) return;
+          if (sessionRef) sessionRef.roomEnded = true;
           events.onPurge(reason);
         },
         onTtlExtended: (remaining, added, addedBy, kind) =>
@@ -685,6 +700,7 @@ export class Session {
           // key is wrong. Discarding the code left the UI on "connecting"
           // while the socket retried forever.
           if (code === 4001 && sessionRef?.carryOver()) return;
+          if (code === 4001 && sessionRef?.awaitRoom()) return;
           if (action === "unavailable") {
             socket.stopReconnecting();
             events.onRoomUnavailable(code);
@@ -856,8 +872,42 @@ export class Session {
     return true;
   }
 
+  /// When the first of a run of refusals came (`awaitRoom`), on
+  /// performance.now().
+  private missingSince: number | null = null;
+  /// The server said the room is over.
+  private roomEnded = false;
+  /// This tab's PURGE_ACK went out, and no join has succeeded since.
+  private ackSent = false;
+
+  /// A join refused with 4001, with no ticket to present, by a server whose
+  /// room this tab was in. The same code answers a shredded room, an expired
+  /// one and one whose link changed, and the tab cannot tell them from one
+  /// that is about to be brought back, so it keeps its text and asks again
+  /// for ROOM_GRACE_MS. Through 0.5.6 it dropped the text at once. False when
+  /// there is nothing to wait for, or no longer.
+  awaitRoom(): boolean {
+    if (this.destroyed || this.removedSaid || this.leftOutSaid) return false;
+    // Never joined: a wrong key or a room that is not there. Ended, or
+    // shredded from here with only the answer lost: it is not coming back.
+    if (!this.internals.myPeerId || this.roomEnded || this.ackSent) return false;
+    const now = performance.now();
+    this.missingSince ??= now;
+    if (now - this.missingSince >= ROOM_GRACE_MS) return false;
+    // Spread a little, so tabs that were refused together do not all ask at
+    // once, and never sooner.
+    this.socket.retryIn(ROOM_RETRY_MS + (crypto.getRandomValues(new Uint32Array(1))[0] % 1_000));
+    this.events.onRoomAwaited?.(true);
+    return true;
+  }
+
   private async handleJoinAck(ack: JoinAck): Promise<void> {
     this.events.onConnectionRefused(null);
+    this.ackSent = false;
+    if (this.missingSince !== null) {
+      this.missingSince = null;
+      this.events.onRoomAwaited?.(false);
+    }
     this.indexed = ack.indexed === true;
     // A new log under the same room id is a room brought back after a
     // restart (amendment I). It holds nothing yet (the server never had
@@ -1977,7 +2027,8 @@ export class Session {
     this.machine.beginPurge();
     let told = false;
     try {
-      told = this.socket.sendPurgeAck("consensus") && (await this.socket.serverHasRead());
+      this.ackSent = this.socket.sendPurgeAck("consensus");
+      told = this.ackSent && (await this.socket.serverHasRead());
     } finally {
       this.finishing = false;
     }

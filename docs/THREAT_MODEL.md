@@ -177,6 +177,13 @@ acknowledging. The others' pages wipe and the server's copy stays. That copy
 is readable only with the link the person already holds, but it outlives the
 promise that the room is gone.
 
+A tab that was offline while the others shredded the room comes back to a
+refusal that does not say why: a room that was shredded, one that expired, one
+whose link changed and one a restart has not brought back yet all look the
+same to it. So that a restart does not cost anyone their text, it keeps what
+it holds on screen for about a minute while it asks again, and only then lets
+it go.
+
 Those rules ask who is present, so they hold only if one member cannot push
 another out of the room. From 0.2.0-rc.2 through 0.5.6 one could. The server
 drops a member whose outgoing queue is full, each connection had its own

@@ -682,6 +682,14 @@ members had shredded.
   zero. Yjs merges every member's copy and drops what repeats. A member that
   was offline at the restart and has no ticket catches up the same way once
   anyone has restored the room.
+- Such a member can get to the new process before anyone holding a ticket, and
+  is then refused with 4001. A client that has been in the room, holds no
+  ticket and was not told that the room ended keeps its text and tries to join
+  again every 15 to 16 seconds until a minute has passed since the first
+  refusal, then takes the room as gone. That is at most five JOINs a minute,
+  the room's own limit. Through 0.5.6 it took the first refusal as final and
+  dropped the text seconds before the room was back. A first JOIN refused with
+  4001 is final as before.
 - A restored room's idle clocks start at the restore: its last edit and its
   last departure count from then. So a room that ends after a stretch with no
   edits, with someone connected at every restart, lives past that stretch if

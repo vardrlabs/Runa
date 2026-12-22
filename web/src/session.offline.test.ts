@@ -1,7 +1,8 @@
 // The real Session and the real RunaSocket behind a stand-in WebSocket: what
 // a tab claims when its connection is down, or dies halfway. A shred is only
 // ever claimed (the wipe and its tombstone) once the server has read this
-// tab's PURGE_ACK. `purgeNow`, which wipes the
+// tab's PURGE_ACK, and a tab that finds its room missing after it had joined
+// it waits a while before it lets go of the text. `purgeNow`, which wipes the
 // tab and navigates, is replaced by a recorder, since there is no page here.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as cbor2 from "cbor2";
@@ -86,6 +87,7 @@ async function open(extra: Partial<SessionConfig> = {}) {
     prompts: [] as ShredRequest[],
     unavailable: [] as number[],
     purges: [] as string[],
+    awaited: [] as boolean[],
   };
   const events: SessionEvents = {
     onJoinAck: () => {},
@@ -101,6 +103,7 @@ async function open(extra: Partial<SessionConfig> = {}) {
     onHistoryPressure: () => {},
     onDivergence: () => {},
     onRoomUnavailable: (c) => void seen.unavailable.push(c),
+    onRoomAwaited: (w) => void seen.awaited.push(w),
     onReloadRequired: () => {},
     onServerRestart: () => {},
     onConnectionRefused: () => {},
@@ -335,5 +338,115 @@ describe("a shred the server was not told about is never claimed", () => {
     await waitFor(() => expect(types(back)).toContain(FT.PURGE_ACK));
     back.deliver(pong());
     await waitFor(() => expect(seen.wiped).toBe(1));
+  });
+});
+
+describe("a room the server does not know when a tab that was in it comes back", () => {
+  /// Joined once, disconnected, and refused on the way back in. Time is the
+  /// test's own from the first refusal on.
+  async function refusedOnReturn(code = 4001) {
+    const opened = await open();
+    const ws = await join(opened.session);
+    opened.session.doc.ydoc.transact(() => opened.session.doc.text.insert(0, "the only copy"), "local");
+    ws.serverClose(1006);
+    await waitFor(() => expect(FakeWS.all).toHaveLength(2));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "performance"] });
+    refuse(code);
+    return opened;
+  }
+  /// The server's answer to the newest socket's JOIN, and its close.
+  function refuse(code = 4001) {
+    const ws = lastWS();
+    ws.open();
+    ws.deliver(server(FT.ERROR, { code }));
+    ws.serverClose(1006);
+  }
+
+  it("keeps its text and says it is waiting, asks again every 15 seconds and no more often, and gives up after a minute", async () => {
+    const { session, seen } = await refusedOnReturn();
+    expect(seen.unavailable).toEqual([]);
+    expect(seen.awaited).toEqual([true]);
+    for (let retry = 1; retry <= 4; retry++) {
+      const before = FakeWS.all.length;
+      await vi.advanceTimersByTimeAsync(14_900);
+      expect(FakeWS.all).toHaveLength(before);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(FakeWS.all).toHaveLength(before + 1);
+      expect(seen.unavailable).toEqual([]);
+      expect(session.doc.value).toBe("the only copy");
+      refuse();
+    }
+    expect(seen.unavailable).toEqual([4001]);
+    const total = FakeWS.all.length;
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(FakeWS.all).toHaveLength(total);
+  });
+
+  it("joins the room once someone has brought it back, with what was typed meanwhile, and starts a fresh minute another time", async () => {
+    const { session, seen } = await refusedOnReturn();
+    session.doc.ydoc.transact(() => session.doc.text.insert(0, "still typing, "), "local");
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(FakeWS.all).toHaveLength(3);
+    vi.useRealTimers();
+    const ws = await join(session, [], { log_id: "log-2" });
+    expect(seen.awaited).toEqual([true, false]);
+    expect(seen.unavailable).toEqual([]);
+    await waitFor(() => expect(types(ws)).toContain(FT.DOC_UPDATE));
+    expect(session.doc.value).toBe("still typing, the only copy");
+    ws.serverClose(1006);
+    await waitFor(() => expect(FakeWS.all).toHaveLength(4));
+    refuse();
+    expect(seen.awaited).toEqual([true, false, true]);
+    expect(seen.unavailable).toEqual([]);
+  });
+
+  it("does not wait on the very first JOIN", async () => {
+    const { seen } = await open();
+    refuse();
+    expect(seen.unavailable).toEqual([4001]);
+    expect(seen.awaited).toEqual([]);
+  });
+
+  it("does not wait on any other refusal", async () => {
+    for (const [code, unavailable] of [[4010, [4010]], [4011, [4011]], [4014, []], [4016, []]] as const) {
+      FakeWS.all = [];
+      const { seen } = await refusedOnReturn(code);
+      expect(seen.awaited).toEqual([]);
+      expect(seen.unavailable).toEqual(unavailable);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(FakeWS.all).toHaveLength(2);
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not wait once it has been told the room was purged", async () => {
+    const { session, seen } = await open();
+    const ws = await join(session);
+    ws.deliver(server(FT.PURGE, { reason: "shred-consensus" }));
+    ws.deliver(server(FT.ERROR, { code: 4001 }));
+    ws.serverClose(1006);
+    expect(seen.purges).toEqual(["shred-consensus"]);
+    expect(seen.awaited).toEqual([]);
+  });
+
+  it("does not wait for a room this tab has just shredded, when only the answer was lost", async () => {
+    const { session, seen } = await open();
+    const ws = await join(session);
+    void session.requestShred();
+    await waitFor(() => expect(types(ws)).toContain(FT.PING));
+    ws.serverClose(1006);
+    await waitFor(() => expect(seen.failed).toEqual(["unconfirmed"]));
+    await waitFor(() => expect(FakeWS.all).toHaveLength(2));
+    refuse();
+    expect(seen.awaited).toEqual([]);
+    expect(seen.unavailable).toEqual([4001]);
+  });
+
+  it("makes no further attempt once the page is closed", async () => {
+    const { session } = await refusedOnReturn();
+    session.destroySession();
+    const total = FakeWS.all.length;
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(FakeWS.all).toHaveLength(total);
   });
 });

@@ -867,6 +867,21 @@ export class RunaSocket {
     void this.connect().catch(() => this.scheduleReconnect());
   }
 
+  /// Join again after `ms`, although the last join was refused for good: the
+  /// room may come back (`Session.awaitRoom`). Unlike a socket stopped for
+  /// good, this one goes on queueing what is typed meanwhile.
+  retryIn(ms: number): void {
+    if (this.removed) return;
+    this.closedByUs = false;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    // Holding the timer's place is also what keeps the close that follows
+    // the refusal from starting the usual, faster reconnects.
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.closedByUs) this.resume();
+    }, ms);
+  }
+
   /// Replace everything queued with one update: this client's whole document,
   /// for a room whose log is new. It contains every queued update already, and
   /// the new log has none of what was sent to the old one.
