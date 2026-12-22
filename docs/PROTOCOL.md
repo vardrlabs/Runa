@@ -166,6 +166,12 @@ assigned by the server for the same reason: a creation endpoint that answered
 409 for a live id and 201 for an unused one is the same oracle by another
 route.
 
+Someone turned away with the right key before the room's budget has been
+charged for them (4003 from a full room, and the 4016 or 4004 an old page gets,
+above) waits out the same floor. They learn nothing from it that the code does
+not say. It is there because an answer at once let a hundred sockets ask 20,000
+times a second.
+
 Wrong passphrase and missing room are deliberately the same code (4001) with
 identical timing (250 ms floor on the auth path).
 

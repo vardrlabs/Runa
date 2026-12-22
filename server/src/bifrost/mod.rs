@@ -752,6 +752,9 @@ async fn run_connection(
     drop(join);
     if caps.heartbeat && kx.is_none() {
         let code = if reload_notice { WireCode::ReloadRequired } else { WireCode::FrameTooLarge };
+        // At the floor, like a refusal at a full room below, and for its
+        // reason: nothing has been paid for this one either.
+        tokio::time::sleep_until(answer_at).await;
         let _ = sink.send(Message::Binary(error_frame(room_id, code))).await;
         let _ = sink
             .send(Message::Close(Some(axum::extract::ws::CloseFrame { code: u16::from(code), reason: "".into() })))
@@ -795,7 +798,12 @@ async fn run_connection(
     let generation = auth.expect("checked above");
     let (entry, view) = match room.join(generation, session_pubkey.clone(), kx, peer_tx) {
         Ok(joined) => joined,
+        // Not before a wrong key would be answered. A refusal here costs the
+        // room's budget nothing, so without the floor someone with the key
+        // could ask again the moment they were refused, 20,000 times a second
+        // (review C, RC-3). The sockets that wait are counted like any other.
         Err(JoinError::Full) => {
+            tokio::time::sleep_until(answer_at).await;
             let _ = sink.send(Message::Binary(error_frame(room_id, WireCode::RoomFull))).await;
             return Err(WireCode::RoomFull);
         }

@@ -387,3 +387,55 @@ async fn a_frame_held_by_the_rooms_budget_is_not_idleness() {
     assert!(t0.elapsed() > Duration::from_secs(2), "held for only {:?}, too close to the idle limit", t0.elapsed());
     assert_eq!(closed_within(&mut ws, 4).await, Some(Some(IDLE)), "quiet after its hold, and not closed as idle");
 }
+
+/// Joins with the room's own key and returns the ERROR's code and when it
+/// came after the JOIN was sent, or None once let in.
+async fn refused_after(server: &str, room: &str, auth: &[u8; 32], caps: Value) -> Option<(u64, Duration)> {
+    let url = format!("{}/socket/{room}", server.replacen("http://", "ws://", 1));
+    let (mut ws, _) = tokio_tungstenite::connect_async(url.into_client_request().unwrap()).await.unwrap();
+    let mut body = json!({ "auth_key": B64.encode(auth), "pubkey": B64.encode(rand_bytes::<32>()) });
+    body.as_object_mut().unwrap().extend(caps.as_object().unwrap().clone());
+    let mut join = header(room, FT_JOIN);
+    join.extend_from_slice(body.to_string().as_bytes());
+    let sent = std::time::Instant::now();
+    ws.send(Message::Binary(join.into())).await.unwrap();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("no answer").expect("closed").unwrap() {
+            Message::Binary(b) if b[3] == 0x30 => {
+                let code = serde_json::from_slice::<Value>(&b[32..]).unwrap()["code"].as_u64().unwrap();
+                return Some((code, sent.elapsed()));
+            }
+            Message::Binary(b) if b[3] == FT_JOIN_ACK => return None,
+            _ => {}
+        }
+    }
+}
+
+/// Review C, RC-3. A refusal at a full room costs the room's budget nothing,
+/// and it was answered at once, so a hundred sockets that came straight back
+/// were refused 20,000 times a second for three cores. Everyone turned away
+/// with the right key before anything was paid now waits as long as someone
+/// with a wrong one.
+#[tokio::test]
+async fn a_refusal_with_the_right_key_waits_out_the_floor_too() {
+    let floor = Duration::from_millis(400);
+    let cfg = runa_server::config::Config {
+        auth_floor: floor,
+        max_peers_per_room: 1,
+        dist_dir: "/nonexistent".into(),
+        ..Default::default()
+    };
+    let server = spawn(cfg).await;
+    let (room, auth) = new_room(&server).await;
+    let _alone = join_room(&server, &room, &auth).await;
+    // The room is full, and then two pages from before 0.6.0.
+    for (caps, want) in [
+        (json!({}), 4003),
+        (json!({ "heartbeat": true }), 4004),
+        (json!({ "heartbeat": true, "reload_notice": true }), 4016),
+    ] {
+        let (code, took) = refused_after(&server, &room, &auth, caps).await.expect("let into a full room");
+        assert_eq!(code, want);
+        assert!(took >= floor, "{code} came {took:?} after the JOIN, before the floor");
+    }
+}
