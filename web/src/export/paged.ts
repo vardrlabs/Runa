@@ -62,12 +62,22 @@ interface PagedModule {
 
 async function loadPaged(): Promise<PagedModule> {
   pagedLoader ??= import("pagedjs").then((m) => m as unknown as PagedModule);
-  return pagedLoader;
+  try {
+    return await pagedLoader;
+  } catch (e) {
+    // Not kept, or one failed download would fail every later export.
+    pagedLoader = null;
+    throw e;
+  }
 }
 
 /// Said instead of printing when the text in the editor could not be drawn.
 export const PDF_REFUSED_COPY =
   "This version of the document couldn't be drawn, so there is no PDF of it. Markdown export writes what is in the editor now.";
+
+/// Said instead of printing when the pages could not be laid out.
+export const LAYOUT_FAILED_PDF_COPY =
+  "The pages of the PDF couldn't be laid out, so nothing was printed. Markdown export writes what is in the editor now.";
 
 /// Said while the export draws and lays out the pages.
 export const PREPARING_PDF_COPY = "Preparing the PDF...";
@@ -129,18 +139,23 @@ export async function exportPdf(
     } else {
       host = pagesHost();
       document.body.append(host);
+      let laidOut = false;
       try {
         const { Previewer } = await loadPaged();
         if (!Previewer) throw new Error("pagedjs Previewer unavailable");
         await new Previewer().preview(outcome.html, [{ textContent: printCss(density) }], host);
         await new Promise((r) => setTimeout(r, 250));
+        laidOut = true;
       } catch {
-        // The layout failed part way: what this export's own pages hold is
-        // still printed, never the page, which stays hidden.
+        // Whatever pages there are may be missing the end of the document,
+        // or all of it, and a PDF would not say so.
+        refusal = LAYOUT_FAILED_PDF_COPY;
       }
-      status.remove();
-      window.print();
-      await new Promise((r) => setTimeout(r, 400));
+      if (laidOut) {
+        status.remove();
+        window.print();
+        await new Promise((r) => setTimeout(r, 400));
+      }
     }
   } catch {
     refusal = PDF_REFUSED_COPY;
