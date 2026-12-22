@@ -56,7 +56,7 @@ vi.mock("../session", async (importOriginal) => {
   };
 });
 
-const { Room } = await import("./Room");
+const { MONACO_OPTIONS, Room } = await import("./Room");
 
 let root: Root | null = null;
 
@@ -301,5 +301,30 @@ describe("what the page says it did", () => {
     await act(async () => events().onRoomUnavailable(4001));
     expect(page()).toContain("THIS ROOM IS GONE");
     expect(page()).not.toContain("could not be brought back");
+  });
+});
+
+describe("the countdown", () => {
+  it("gives the editor and the status back when it ends early", async () => {
+    await live();
+    await act(async () => events().onCountdown({ kind: "burn", remainingMs: 9_000 }));
+    expect(editor()!.dataset.readonly).toBe("true");
+    expect(page()).toContain("BURN");
+    await act(async () => events().onCountdown({ kind: "normal", remainingMs: 3_600_000 }));
+    expect(editor()!.dataset.readonly).toBe("false");
+    expect(page()).not.toContain("BURN");
+    // Monaco changes only what it is given: left out, the editor would stay
+    // as the countdown set it.
+    expect(MONACO_OPTIONS.readOnly).toBe(false);
+  });
+
+  it("still shows in a removed tab, which its deadline clears too, with nothing it cannot do", async () => {
+    await live();
+    await act(async () => {
+      events().onRemoved?.();
+      events().onCountdown({ kind: "watch", remainingMs: 200_000 });
+    });
+    expect(banners().some((b) => b.includes("This room expires in"))).toBe(true);
+    for (const label of ["Extend +30m", "Shred now"]) expect(buttons()).not.toContain(label);
   });
 });

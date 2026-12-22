@@ -138,6 +138,8 @@ function JoinableRoom(props: RoomProps) {
   const [fingerprint, setFingerprint] = useState<string>("");
   const [mode, setMode] = useState<"split" | "editor" | "preview">("split");
   const [ladder, setLadder] = useState<LadderPhase>({ kind: "normal", remainingMs: 0 });
+  /// The countdown has set the status, which goes back when it ends early.
+  const ladderTemperRef = useRef(false);
   const [ttlMismatch, setTtlMismatch] = useState(false);
   // A highest-security room keeps its key in this tab's memory only, so a
   // refresh forgets it. Said once, so nobody refreshes and is locked out.
@@ -431,6 +433,9 @@ function JoinableRoom(props: RoomProps) {
           },
           onCountdown: (phase) => {
             setLadder(phase);
+            const counting = phase.kind !== "normal" && phase.kind !== "none";
+            if (ladderTemperRef.current && !counting) setTemper(sessionTemperRef.current);
+            ladderTemperRef.current = counting;
             if (phase.kind === "burn") {
               editorRef.current?.updateOptions({ readOnly: true });
               setTemper("BURN");
@@ -1041,7 +1046,9 @@ function JoinableRoom(props: RoomProps) {
           </button>
         </div>
       )}
-      {showLadderBanner && !stranded && (
+      {/* A stranded tab counts down only to an absolute deadline, which
+          clears it like any other. */}
+      {showLadderBanner && (
         <div className="banner" role="status">
           <span className="mono">
             {ladder.kind === "burn"
@@ -1730,6 +1737,10 @@ const MODE_TABS: ReadonlyArray<{ value: ViewMode; label: string; title: string }
 
 export const MONACO_OPTIONS = {
   ...(COARSE_POINTER ? { fontSize: TOUCH_FONT_SIZE } : {}),
+  // Said, not left to the default: updateOptions changes only what it is
+  // given, so an editor made read-only by a countdown that then ended (someone
+  // wrote, or extended the room) stayed read-only for good.
+  readOnly: false,
   language: "markdown",
   wordWrap: "on",
   tabSize: 2,

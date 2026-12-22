@@ -89,7 +89,8 @@ key has been checked, the server turns it away, with one of two codes:
   link, then reload the tab; a Highest-security room adds that the tab alone
   holds the room's key. It does not navigate away and does not wipe on the
   notice. An idle room's expiry clock stops, since the tab can no longer see
-  the room's activity; an absolute deadline still runs. A 4016 that answers
+  the room's activity; an absolute deadline still runs. (The same holds for a
+  tab that was removed or left out, 4014 and 4017.) A 4016 that answers
   the first JOIN shows the same notice in place of "connecting"; before the
   room has said its level, a 0.6.0 page uses the Highest wording for an
   unlisted room, since its key is then in the tab's memory only. 0.6.0 pages

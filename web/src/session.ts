@@ -489,6 +489,10 @@ const ROOM_GRACE_MS = 60_000;
 /// room and thirty from one address, and a try that finds no room counts.
 const ROOM_RETRY_MS = 15_000;
 
+/// How long an idle room's end waits, after the server's answer, for edits
+/// that arrived ahead of that answer to be decrypted.
+const IDLE_OPENING_MS = 500;
+
 /// How long a departed peer is still shown as "away" rather than gone. A
 /// phone that locks its screen drops the websocket within seconds, so without
 /// this the person simply vanishes and the rest of the room can reach quorum
@@ -628,6 +632,11 @@ export class Session {
       // before this line existed.
       void sessionRef?.announcePresence();
       events.onPeersChanged(roster.size);
+      // Someone arriving is activity for everyone here. Without this a quiet
+      // tab's idle clock ran from the last edit it saw and the newcomer's
+      // from its own join, so the first tab said the room was destroyed while
+      // the second was still in it.
+      sessionRef?.refreshActivity();
     };
 
     const peerLeft = (peerId: Uint8Array, reason?: number): void => {
@@ -1534,6 +1543,7 @@ export class Session {
     if (this.removedSaid) return;
     this.removedSaid = true;
     this.rootSettled();
+    quietly(() => this.holdIdleClock());
     quietly(() => this.socket.stopReconnecting());
     quietly(() => this.events.onRemoved?.());
   }
@@ -1574,6 +1584,7 @@ export class Session {
     if (this.leftOutSaid) return;
     this.leftOutSaid = true;
     this.rootSettled();
+    quietly(() => this.holdIdleClock());
     quietly(() => this.socket.stopReconnecting());
     quietly(() => this.events.onLeftOut?.());
   }
@@ -1650,33 +1661,48 @@ export class Session {
 
   /// Absolute TTL anchors at join against the AEAD-protected config value
   /// when present. Idle TTL is an activity-driven window: any local edit,
-  /// remote update or peer change refreshes it, so a tab never
-  /// self-destructs mid-session while the server still considers the room
-  /// alive.
+  /// remote update or arrival refreshes it, it does not run while this tab is
+  /// out of the room, and at its end the server is asked first, so a tab
+  /// never self-destructs mid-session while others are active in the room.
   private visibilityHandler: (() => void) | null = null;
 
   private armExpiryClock(model: ExpiryModel): void {
     this.expiry = model;
-    if (this.expiryTimer) clearInterval(this.expiryTimer);
-    this.expiryTimer = null;
     // Re-armed on every JOIN_ACK, so every reconnect used to add another
     // listener that was never removed.
-    if (this.visibilityHandler) {
-      document.removeEventListener("visibilitychange", this.visibilityHandler);
-      this.visibilityHandler = null;
-    }
-    if (model.kind === "none") return;
+    this.stopExpiryClock();
+    if (model.kind === "none" || this.destroyed) return;
+    // Stopped for good while its last JOIN_ACK was still being worked through.
+    if (this.idleHeld && model.kind === "idle") return;
     this.expiryTimer = setInterval(() => this.tickExpiry(), 250);
     this.visibilityHandler = () => this.tickExpiry();
     document.addEventListener("visibilitychange", this.visibilityHandler);
     this.tickExpiry();
   }
 
-  /// The server can no longer take this tab's edits (4016). An idle room's
-  /// clock stops, so the tab does not wipe itself on activity it can no
-  /// longer see; an absolute deadline keeps running.
+  /// The server can no longer take this tab's edits (4016).
   holdForReload(): void {
+    this.holdIdleClock();
+  }
+
+  /// This tab has stopped for good and an idle room's clock with it.
+  private idleHeld = false;
+
+  /// Stops an idle room's clock in a tab that will not be in the room again:
+  /// one that has to be reloaded, was removed, or was left out. The clock runs
+  /// on activity such a tab can no longer see. Left running, it wiped the
+  /// text the page had just said it would keep, and said that the room was
+  /// destroyed while others were writing in it. An absolute deadline is the
+  /// same for everyone and keeps running.
+  private holdIdleClock(): void {
+    this.idleHeld = true;
     if (!stopsOnReloadNotice(this.expiry.kind)) return;
+    this.stopExpiryClock();
+    // Or the last countdown would stay on the page, never moving.
+    this.events.onCountdown({ kind: "none" });
+  }
+
+  private stopExpiryClock(): void {
     if (this.expiryTimer) clearInterval(this.expiryTimer);
     this.expiryTimer = null;
     if (this.visibilityHandler) {
@@ -1692,7 +1718,13 @@ export class Session {
   }
 
   private tickExpiry(): void {
-    if (this.wiped) return;
+    if (this.wiped || this.confirmingIdle) return;
+    // Out of the room this tab cannot see whether anyone is active in it. The
+    // next JOIN_ACK starts the clock again, or says that the room is gone.
+    if (this.expiry.kind === "idle" && !this.socket.isConnected) {
+      this.events.onCountdown({ kind: "normal", remainingMs: this.expiry.windowMs });
+      return;
+    }
     let remaining: number;
     switch (this.expiry.kind) {
       case "none":
@@ -1704,6 +1736,10 @@ export class Session {
         remaining =
           this.expiry.lastActivityPerfMs + this.expiry.windowMs - performance.now();
         break;
+    }
+    if (remaining <= 0 && this.expiry.kind === "idle") {
+      void this.endIdleRoom();
+      return;
     }
     if (remaining <= 0) {
       this.wiped = true;
@@ -1720,6 +1756,28 @@ export class Session {
     } else {
       this.events.onCountdown({ kind: "normal", remainingMs: remaining });
     }
+  }
+
+  private confirmingIdle = false;
+
+  /// The idle window ran out here. A connection can be dead without the
+  /// browser knowing (a laptop that just woke), and others may have been
+  /// writing all along, so the server has to answer first. Whatever it relayed
+  /// before its answer has arrived by then, and counts once it is opened.
+  private async endIdleRoom(): Promise<void> {
+    this.confirmingIdle = true;
+    let alive = false;
+    try {
+      alive = await this.socket.serverHasRead();
+      if (alive) await new Promise((r) => setTimeout(r, IDLE_OPENING_MS));
+    } finally {
+      this.confirmingIdle = false;
+    }
+    if (!alive || this.destroyed || this.wiped || this.idleHeld || this.expiry.kind !== "idle") return;
+    if (this.expiry.lastActivityPerfMs + this.expiry.windowMs > performance.now()) return;
+    this.wiped = true;
+    if (this.expiryTimer) clearInterval(this.expiryTimer);
+    await this.purgeNow();
   }
 
   /// `remainingSecs` is what the server says is left, not what we asked for.
@@ -2368,6 +2426,9 @@ export class Session {
     this.destroyed = true;
     // Before the page is taken elsewhere: nothing is left to warn about.
     this.rootSettled();
+    // Left running, a deadline reached after this page had moved on to another
+    // room took that one away.
+    this.stopExpiryClock();
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     if (this.snapshotTimer) clearInterval(this.snapshotTimer);
     this.steady?.stop();

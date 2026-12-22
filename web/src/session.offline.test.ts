@@ -6,9 +6,11 @@
 // tab and navigates, is replaced by a recorder, since there is no page here.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as cbor2 from "cbor2";
+import * as Y from "yjs";
 import { Session, type SessionConfig, type SessionEvents } from "./session";
 import { FrameCipher } from "./crypto/aead";
 import { generateIdentity } from "./crypto/identity";
+import { wrapWithLengthAndPad } from "./doc/ydoc";
 import { ShredMachine, type ShredRequest } from "./shred/machine";
 import type { RosterEntry } from "./shred/roster";
 import { FT, PROTOCOL_VERSION, buildJsonFrame, concatBytes, encodeHeader } from "./transport/frame";
@@ -88,25 +90,30 @@ async function open(extra: Partial<SessionConfig> = {}) {
     unavailable: [] as number[],
     purges: [] as string[],
     awaited: [] as boolean[],
+    refused: [] as (string | null)[],
+    pressure: [] as (string | null)[],
+    diverged: [] as boolean[],
+    tempers: [] as string[],
+    counting: [] as string[],
   };
   const events: SessionEvents = {
     onJoinAck: () => {},
     onPeersChanged: () => {},
-    onTemper: () => {},
+    onTemper: (t) => void seen.tempers.push(t),
     onShredPrompt: (r) => void seen.prompts.push(r),
     onShredState: () => {},
     onShredFailed: (why) => void seen.failed.push(why),
     onPurge: (r) => void seen.purges.push(r),
-    onCountdown: () => {},
+    onCountdown: (p) => void seen.counting.push(p.kind),
     onTtlMismatch: () => {},
     onShredRejected: () => {},
-    onHistoryPressure: () => {},
-    onDivergence: () => {},
+    onHistoryPressure: (m) => void seen.pressure.push(m),
+    onDivergence: (d) => void seen.diverged.push(d),
     onRoomUnavailable: (c) => void seen.unavailable.push(c),
     onRoomAwaited: (w) => void seen.awaited.push(w),
     onReloadRequired: () => {},
     onServerRestart: () => {},
-    onConnectionRefused: () => {},
+    onConnectionRefused: (m) => void seen.refused.push(m),
   };
   const session = await Session.create(
     { url: "wss://relay.invalid/socket", roomIdHex: ROOM_HEX, authKey: new Uint8Array(32).fill(1), contentKey, chainKey, wayKind: "link", ...extra },
@@ -460,5 +467,96 @@ describe("a room the server does not know when a tab that was in it comes back",
     const total = FakeWS.all.length;
     await vi.advanceTimersByTimeAsync(120_000);
     expect(FakeWS.all).toHaveLength(total);
+  });
+});
+
+describe("an idle room's clock (audit A3)", () => {
+  const idle = (secs: number) => ({ ttl: { kind: "idle-peers", secs } });
+  /// A frame of `value` from the other member, as the relay delivers it.
+  const edit = async (key: CryptoKey, index: number) => {
+    const d = new Y.Doc();
+    d.getText("content").insert(0, "still writing");
+    const cipher = new FrameCipher(key, OTHER);
+    const header = encodeHeader({ version: PROTOCOL_VERSION, frameType: FT.DOC_UPDATE, roomId: ROOM, epoch: 0, nonceSess: cipher.sess, flags: 0 });
+    const at = new Uint8Array(8);
+    new DataView(at.buffer).setBigUint64(0, BigInt(index));
+    return concatBytes(header, OTHER, at, await cipher.encrypt(header, wrapWithLengthAndPad(Y.encodeStateAsUpdate(d))));
+  };
+
+  it("does not run while the tab is out of the room, and starts again when it is back", async () => {
+    const { session, seen } = await open();
+    await join(session, [], idle(1));
+    lastWS().serverClose(1006);
+    await sleep(1_700);
+    expect(seen.wiped).toBe(0);
+    await waitFor(() => expect(FakeWS.all.length).toBe(2));
+    const ws = await join(session, [], idle(1), OTHER);
+    await sleep(500);
+    expect(types(ws)).not.toContain(FT.PING);
+    await waitFor(() => expect(types(ws)).toContain(FT.PING));
+    ws.deliver(pong());
+    await waitFor(() => expect(seen.wiped).toBe(1));
+  });
+
+  it("keeps the text when the server does not answer the question it asks first", async () => {
+    const { session, seen } = await open();
+    const ws = await join(session, [], idle(1));
+    await waitFor(() => expect(types(ws)).toContain(FT.PING));
+    expect(seen.wiped).toBe(0);
+    ws.serverClose(1006);
+    await sleep(700);
+    expect(seen.wiped).toBe(0);
+  });
+
+  it("keeps the text when an edit arrived just ahead of the answer", async () => {
+    const { session, seen, contentKey } = await open();
+    const ws = await join(session, [], idle(1));
+    const f = await edit(contentKey, 0);
+    await waitFor(() => expect(types(ws)).toContain(FT.PING));
+    ws.deliver(f);
+    ws.deliver(pong());
+    await sleep(700);
+    expect(session.doc.value).toBe("still writing");
+    expect(seen.wiped).toBe(0);
+  });
+
+  it("stops in a tab that was removed or left out, whenever that happens, and an absolute deadline does not", async () => {
+    for (const how of ["removedFromRoom", "leftOutOfReRoot"]) {
+      const stop = (s: Session) => (s as unknown as Record<string, () => void>)[how]();
+      const { session, seen } = await open();
+      await join(session, [], idle(1));
+      stop(session);
+      expect(seen.counting.at(-1), how).toBe("none");
+      // While the join is still being worked through.
+      const early = await open();
+      const joining = join(early.session, [], idle(1)).catch(() => {});
+      stop(early.session);
+      const fixed = await open();
+      await join(fixed.session, [], { ttl: { kind: "absolute", secs: 1 }, elapsed_secs: 1 });
+      stop(fixed.session);
+      await sleep(1_800);
+      expect(seen.wiped, how).toBe(0);
+      expect(early.seen.wiped, how).toBe(0);
+      expect(fixed.seen.wiped, how).toBe(1);
+      await joining;
+    }
+  }, 15_000);
+
+  it("counts someone arriving, so two quiet tabs end together", async () => {
+    const { session, seen, contentKey } = await open();
+    const ws = await join(session, [], idle(1));
+    await sleep(700);
+    ws.deliver(server(FT.PEER_JOIN, (await other(session, contentKey)).entry));
+    await sleep(600);
+    expect(types(ws)).not.toContain(FT.PING);
+    expect(seen.wiped).toBe(0);
+  });
+
+  it("ends with the session, so a deadline cannot take away the page that came after it", async () => {
+    const { session, seen } = await open();
+    await join(session, [], { ttl: { kind: "absolute", secs: 1 }, elapsed_secs: 1 });
+    session.destroySession();
+    await sleep(1_300);
+    expect(seen.wiped).toBe(0);
   });
 });
