@@ -20,7 +20,8 @@ interesting in themselves.
 
 `evict_commit` has a seed for the same reason: its input has to get through a
 length-prefixed config and a vote count before the votes are read. The seed is
-a well-formed two-vote commit with a short tail.
+a well-formed two-vote commit with a short tail, in the layout that carries an
+opening after the verifier.
 
 The five targets added for 0.6.0 (`replay_step`, `room_budget`,
 `purge_cohort`, `check_commit`, `restart_ticket`) read their input as a

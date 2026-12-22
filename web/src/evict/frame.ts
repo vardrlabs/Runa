@@ -32,7 +32,9 @@ export interface EvictRequest {
   target: Uint8Array | null;
   /// The target's signing key as the proposer's roster shows it.
   targetKey: Uint8Array | null;
-  verifier: Uint8Array;
+  /// `wayCommitment` to the new verifier. The person being removed can read
+  /// this frame, so nothing in it lets anyone test a guess at the new way in.
+  commitment: Uint8Array;
   /// SHA-256 of the proposer's canonical roster.
   roster: Uint8Array;
   policy: Policy;
@@ -63,6 +65,8 @@ export interface CommitClear {
   /// `keyDigest`). Null exactly when `target` is.
   targetKeyDigest: Uint8Array | null;
   verifier: Uint8Array;
+  /// The random bytes that open the commitment the votes signed.
+  opening: Uint8Array;
   salt: Uint8Array;
   config: Uint8Array;
   votes: Ballot[];
@@ -115,7 +119,7 @@ function requestShape(r: EvictRequest) {
     epoch: r.root,
     target: r.target ?? ZERO_PEER,
     targetKey: r.targetKey ?? EMPTY,
-    verifier: r.verifier,
+    commitment: r.commitment,
     roster: r.roster,
     policy: r.policy,
     deadline: r.deadline,
@@ -133,7 +137,7 @@ export function decodeRequest(bytes: Uint8Array): EvictRequest | null {
   const o = decodeMap(bytes);
   if (!o || o.type !== "EVICT_REQUEST") return null;
   if (!isBytes(o.id, 16) || !isU32(o.epoch) || !isBytes(o.target, 16) || !isBytes(o.targetKey, 0, 65)) return null;
-  if (!isBytes(o.verifier, 32) || !isBytes(o.roster, 32) || !isBytes(o.sig, SIG_LEN)) return null;
+  if (!isBytes(o.commitment, 32) || !isBytes(o.roster, 32) || !isBytes(o.sig, SIG_LEN)) return null;
   if (o.policy !== "UNANIMOUS") return null;
   if (!isU32(o.deadline) || o.deadline > MAX_DEADLINE_MS) return null;
   const target = isZero(o.target) ? null : o.target;
@@ -144,7 +148,7 @@ export function decodeRequest(bytes: Uint8Array): EvictRequest | null {
     root: o.epoch,
     target,
     targetKey: target ? o.targetKey : null,
-    verifier: o.verifier,
+    commitment: o.commitment,
     roster: o.roster,
     policy: o.policy,
     deadline: o.deadline,
@@ -182,8 +186,8 @@ export function decodeCancel(bytes: Uint8Array): EvictCancel | null {
   return sameBytes(encodeCancel(c), bytes) ? c : null;
 }
 
-/// `id || target || target key digest || verifier || salt || config_len
-/// (u32 BE) || config || n || n * (voter || 64 || sig)`, exactly as the server
+/// `id || target || target key digest || verifier || opening || salt
+/// || config_len (u32 BE) || config || n || n * (voter || 64 || sig)`, exactly as the server
 /// parses it.
 export function encodeClear(c: CommitClear): Uint8Array {
   if (c.votes.length < 1 || c.votes.length > MAX_VOTES) throw new Error("a commit carries 1 to 32 votes");
@@ -191,7 +195,9 @@ export function encodeClear(c: CommitClear): Uint8Array {
   if ((c.target === null) !== (c.targetKeyDigest === null)) throw new Error("a target is named by its peer id and its key");
   if (c.target && (c.target.length !== 16 || isZero(c.target))) throw new Error("malformed target");
   if (c.targetKeyDigest && (c.targetKeyDigest.length !== 32 || isZero(c.targetKeyDigest))) throw new Error("malformed key digest");
-  if (c.requestId.length !== 16 || c.verifier.length !== 32 || c.salt.length !== 16) throw new Error("malformed request id, verifier or salt");
+  if (c.requestId.length !== 16 || c.verifier.length !== 32 || c.opening.length !== 32 || c.salt.length !== 16) {
+    throw new Error("malformed request id, verifier, opening or salt");
+  }
   const len = new Uint8Array(4);
   new DataView(len.buffer).setUint32(0, c.config.length, false);
   const parts: Uint8Array[] = [
@@ -199,6 +205,7 @@ export function encodeClear(c: CommitClear): Uint8Array {
     c.target ?? ZERO_PEER,
     c.targetKeyDigest ?? ZERO_KEY_DIGEST,
     c.verifier,
+    c.opening,
     c.salt,
     len,
     c.config,
@@ -256,9 +263,10 @@ export function decodeCommit(body: Uint8Array): DecodedCommit | null {
   const target = take(16);
   const targetKeyDigest = take(32);
   const verifier = take(32);
+  const opening = take(32);
   const salt = take(16);
   const lenBytes = take(4);
-  if (!requestId || !target || !targetKeyDigest || !verifier || !salt || !lenBytes) return null;
+  if (!requestId || !target || !targetKeyDigest || !verifier || !opening || !salt || !lenBytes) return null;
   // Both zero for a link change, neither otherwise, as the server holds it.
   const named = !isZero(target);
   if (named === isZero(targetKeyDigest)) return null;
@@ -290,6 +298,7 @@ export function decodeCommit(body: Uint8Array): DecodedCommit | null {
       target: named ? target : null,
       targetKeyDigest: named ? targetKeyDigest : null,
       verifier,
+      opening,
       salt,
       config,
       votes,

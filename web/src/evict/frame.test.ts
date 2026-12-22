@@ -31,7 +31,7 @@ function request(over: Partial<EvictRequest> = {}): EvictRequest {
     root: 3,
     target: new Uint8Array(16).fill(2),
     targetKey: new Uint8Array(32).fill(3),
-    verifier: new Uint8Array(32).fill(4),
+    commitment: new Uint8Array(32).fill(4),
     roster: new Uint8Array(32).fill(5),
     policy: "UNANIMOUS",
     deadline: 60_000,
@@ -46,6 +46,7 @@ function clear(over: Partial<CommitClear> = {}): CommitClear {
     target: new Uint8Array(16).fill(2),
     targetKeyDigest: new Uint8Array(32).fill(3),
     verifier: new Uint8Array(32).fill(4),
+    opening: new Uint8Array(32).fill(5),
     salt: new Uint8Array(16).fill(8),
     config: new Uint8Array([9, 9, 9]),
     votes: [{ voter: new Uint8Array(16).fill(10), sig: new Uint8Array(64).fill(11) }],
@@ -77,7 +78,7 @@ describe("EVICT_REQUEST", () => {
   it("refuses what amendment K does not allow", () => {
     for (const bad of [
       request({ id: new Uint8Array(15) }),
-      request({ verifier: new Uint8Array(31) }),
+      request({ commitment: new Uint8Array(31) }),
       request({ roster: new Uint8Array(33) }),
       request({ sig: new Uint8Array(63) }),
       request({ deadline: 120_001 }),
@@ -93,7 +94,7 @@ describe("EVICT_REQUEST", () => {
       const r = request();
       const raw = cbor2.encode({
         type: "EVICT_REQUEST", id: r.id, epoch: r.root, target: r.target, targetKey: r.targetKey,
-        verifier: r.verifier, roster: r.roster, policy, deadline: r.deadline, sig: r.sig,
+        commitment: r.commitment, roster: r.roster, policy, deadline: r.deadline, sig: r.sig,
       });
       expect(decodeRequest(raw)).toBeNull();
       expect(decodeRequest(cbor2.encode({ ...cbor2.decode(raw) as object, policy: "UNANIMOUS" }))).not.toBeNull();
@@ -110,7 +111,7 @@ describe("EVICT_REQUEST", () => {
     const r = request();
     const reordered = cbor2.encode({
       id: r.id, type: "EVICT_REQUEST", epoch: r.root, target: r.target, targetKey: r.targetKey,
-      verifier: r.verifier, roster: r.roster, policy: r.policy, deadline: r.deadline, sig: r.sig,
+      commitment: r.commitment, roster: r.roster, policy: r.policy, deadline: r.deadline, sig: r.sig,
     });
     expect(decodeRequest(reordered)).toBeNull();
   });
@@ -142,14 +143,16 @@ describe("EVICT_COMMIT", () => {
   it("lays out the clear part exactly as the server parses it", () => {
     const c = clear();
     const b = encodeClear(c);
-    expect(b.length).toBe(16 + 16 + 32 + 32 + 16 + 4 + 3 + 1 + 16 + 1 + 64);
+    expect(b.length).toBe(16 + 16 + 32 + 32 + 32 + 16 + 4 + 3 + 1 + 16 + 1 + 64);
     expect(b.slice(0, 16)).toEqual(c.requestId);
     expect(b.slice(16, 32)).toEqual(c.target);
     expect(b.slice(32, 64)).toEqual(c.targetKeyDigest);
     expect(b.slice(64, 96)).toEqual(c.verifier);
-    expect(new DataView(b.buffer).getUint32(112, false)).toBe(3);
-    expect(b[119]).toBe(1);
-    expect(b[119 + 1 + 16]).toBe(64);
+    expect(b.slice(96, 128)).toEqual(c.opening);
+    expect(b.slice(128, 144)).toEqual(c.salt);
+    expect(new DataView(b.buffer).getUint32(144, false)).toBe(3);
+    expect(b[151]).toBe(1);
+    expect(b[151 + 1 + 16]).toBe(64);
     expect(encodeClear(clear({ target: null, targetKeyDigest: null })).slice(16, 64)).toEqual(new Uint8Array(48));
   });
 
@@ -215,14 +218,15 @@ describe("EVICT_COMMIT", () => {
     const body = await encodeCommit(header(0), clear(), tail(), id);
     expect(decodeCommit(body)).not.toBeNull();
     const bad = body.slice();
-    expect(bad[119 + 1 + 16]).toBe(64);
-    bad[119 + 1 + 16] = 63;
+    expect(bad[151 + 1 + 16]).toBe(64);
+    bad[151 + 1 + 16] = 63;
     expect(decodeCommit(bad)).toBeNull();
   });
 
-  it("encodeClear checks the request id, the verifier and the salt", () => {
+  it("encodeClear checks the request id, the verifier, the opening and the salt", () => {
     expect(() => encodeClear(clear({ requestId: new Uint8Array(15) }))).toThrow();
     expect(() => encodeClear(clear({ verifier: new Uint8Array(33) }))).toThrow();
+    expect(() => encodeClear(clear({ opening: new Uint8Array(31) }))).toThrow();
     expect(() => encodeClear(clear({ salt: new Uint8Array(17) }))).toThrow();
   });
 

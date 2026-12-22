@@ -301,6 +301,8 @@ struct Commit {
     root: u32,
     target: Option<evict::Target>,
     verifier: [u8; 32],
+    /// Opens the commitment to `verifier` that the votes sign.
+    opening: [u8; 32],
     salt: [u8; 16],
     config: Vec<u8>,
     new_auth: [u8; 32],
@@ -314,6 +316,7 @@ impl Commit {
             root,
             target,
             verifier: verifier(&new_auth),
+            opening: rand32(),
             salt: rand16(),
             config: b"sealed-again".to_vec(),
             new_auth,
@@ -326,12 +329,14 @@ impl Commit {
         b.extend_from_slice(&self.target.map_or([0; 16], |t| t.peer_id));
         b.extend_from_slice(&self.target.map_or([0; 32], |t| t.key_digest));
         b.extend_from_slice(&self.verifier);
+        b.extend_from_slice(&self.opening);
         b.extend_from_slice(&self.salt);
         b.extend_from_slice(&(self.config.len() as u32).to_be_bytes());
         b.extend_from_slice(&self.config);
         b.push(voters.len() as u8);
+        let commitment = evict::way_commitment(room, &self.verifier, &self.opening);
         for (key, voter) in voters {
-            let msg = evict::statement(room, &self.request_id, self.root, self.target.as_ref(), voter, &self.verifier);
+            let msg = evict::statement(room, &self.request_id, self.root, self.target.as_ref(), voter, &commitment);
             b.extend_from_slice(voter);
             b.push(64);
             b.extend_from_slice(&key.sign(&msg, high_s));
@@ -340,11 +345,11 @@ impl Commit {
         b
     }
 
-    /// Where the first vote's signature starts in `body`: 116 bytes of ids,
-    /// the target's key digest, verifier, salt and config length, then the
+    /// Where the first vote's signature starts in `body`: 148 bytes of ids,
+    /// the target's key digest, verifier, opening, salt and config length, then the
     /// config, the count, the voter and the signature's length.
     fn first_sig_at(&self) -> usize {
-        116 + self.config.len() + 1 + 16 + 1
+        148 + self.config.len() + 1 + 16 + 1
     }
 }
 
@@ -476,6 +481,28 @@ async fn a_bad_signature_is_refused() {
     body[c.first_sig_at()] ^= 1;
     propose_and_commit(&k, &mut a, &mut [&mut b], 0, &body).await;
     assert_refused(&s, &k, &mut a).await;
+}
+
+/// second audit SC-4. The votes sign a commitment to the new verifier, and
+/// the commit opens it. One that names another verifier, or another opening,
+/// than the one people approved is refused.
+#[tokio::test]
+async fn a_commit_that_opens_to_another_way_in_than_the_votes_signed_is_refused() {
+    let s = spawn(cfg()).await;
+    let k = create(&s).await;
+    let mut a = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::ed()).await;
+    let c = Commit::new(0, None);
+    let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
+    vote(&k, &mut a, &mut [&mut b], 0).await;
+    for at in [64, 96] {
+        let mut swapped = body.clone();
+        swapped[at..at + 32].copy_from_slice(&rand32());
+        a.ws.send(frame(&k.hex, 0x23, 0, &swapped)).await.unwrap();
+        assert_refused(&s, &k, &mut a).await;
+    }
+    a.ws.send(frame(&k.hex, 0x23, 0, &body)).await.unwrap();
+    next_ft(&mut b.ws, 0x23).await;
 }
 
 #[tokio::test]

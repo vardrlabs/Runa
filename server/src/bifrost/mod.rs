@@ -1450,6 +1450,10 @@ async fn process_frame(
             if !vote_budget.check_n(&(), voters.len() as u32) {
                 return Ok(());
             }
+            // The votes signed a commitment to the new way in, which the
+            // clear part opens: any other verifier or opening gives another
+            // commitment, and every signature fails.
+            let commitment = evict::way_commitment(&room.id, &clear.new_verifier, &clear.opening);
             // Signatures are checked outside the room's locks, against the
             // keys the voters joined with. `commit_eviction` then checks
             // everything again under the locks, the root among it, and that
@@ -1467,7 +1471,7 @@ async fn process_frame(
                     root,
                     clear.target.as_ref(),
                     &v.voter,
-                    &clear.new_verifier,
+                    &commitment,
                 );
                 room.count_vote_check();
                 if !evict::verify_vote(key, &msg, &v.sig) {
@@ -1874,6 +1878,7 @@ mod closing_sender_tests {
             request_id: [9; 16],
             target: None,
             new_verifier: hash_auth_key(&[0x44; 32]),
+            opening: [0x66; 32],
             new_salt: [0x55; 16],
             config_blob: &[],
             votes: vec![evict::Vote { voter: sender, sig: [0; 64] }],
@@ -2094,6 +2099,7 @@ mod closing_sender_tests {
             request_id: [9; 16],
             target: None,
             new_verifier,
+            opening: [4; 32],
             new_salt: [3; 16],
             config_blob: b"",
             votes: vec![evict::Vote { voter: a.id, sig: [0; 64] }, evict::Vote { voter: b.id, sig: [0; 64] }],
@@ -2140,13 +2146,15 @@ mod closing_sender_tests {
             r.note_evict_vote(*v);
         }
         let new_verifier = hash_auth_key(&[0x22; 32]);
+        let opening = [0x66; 32];
+        let commitment = evict::way_commitment(&ROOM, &new_verifier, &opening);
         let votes = keys
             .iter()
             .zip(&voters)
-            .map(|(k, v)| evict::Vote { voter: *v, sig: k.sign(&evict::statement(&ROOM, &[9; 16], 0, None, v, &new_verifier)).to_bytes() })
+            .map(|(k, v)| evict::Vote { voter: *v, sig: k.sign(&evict::statement(&ROOM, &[9; 16], 0, None, v, &commitment)).to_bytes() })
             .collect();
         let clear =
-            evict::CommitClear { request_id: [9; 16], target: None, new_verifier, new_salt: [3; 16], config_blob: b"", votes, tail: &[] };
+            evict::CommitClear { request_id: [9; 16], target: None, new_verifier, opening, new_salt: [3; 16], config_blob: b"", votes, tail: &[] };
         let mut body = evict::encode_clear(&clear);
         body.extend_from_slice(b"tail");
 

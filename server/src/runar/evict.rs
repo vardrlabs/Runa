@@ -12,13 +12,14 @@ use std::collections::HashSet;
 use sha2::{Digest, Sha256};
 
 pub const STATEMENT_DOMAIN: &[u8] = b"runa/v1/evict";
+pub const WAY_DOMAIN: &[u8] = b"runa/v1/evict-way";
 pub const MAX_VOTES: usize = 32;
 pub const SIG_LEN: usize = 64;
 const NO_PEER: [u8; 16] = [0; 16];
 const NO_KEY: [u8; 32] = [0; 32];
 /// The clear part's fixed fields: ids, the target's key digest, verifier,
-/// salt, the config length and the vote count.
-const FIXED_LEN: usize = 16 + 16 + 32 + 32 + 16 + 4 + 1;
+/// opening, salt, the config length and the vote count.
+const FIXED_LEN: usize = 16 + 16 + 32 + 32 + 32 + 16 + 4 + 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vote {
@@ -57,6 +58,9 @@ pub struct CommitClear<'a> {
     /// None when the commit only changes the link.
     pub target: Option<Target>,
     pub new_verifier: [u8; 32],
+    /// The random bytes that open the commitment the votes signed
+    /// (`way_commitment`).
+    pub opening: [u8; 32],
     pub new_salt: [u8; 16],
     pub config_blob: &'a [u8],
     pub votes: Vec<Vote>,
@@ -159,7 +163,7 @@ impl<'a> Reader<'a> {
 }
 
 /// `id (16) || target (16) || target key digest (32) || verifier (32)
-/// || salt (16) || config_len (u32 BE) || config || n (u8)
+/// || opening (32) || salt (16) || config_len (u32 BE) || config || n (u8)
 /// || n * (voter (16) || sig_len (u8) || sig) || tail`.
 pub fn parse_commit(body: &[u8]) -> Result<CommitClear<'_>, ParseError> {
     let mut r = Reader(body);
@@ -172,6 +176,7 @@ pub fn parse_commit(body: &[u8]) -> Result<CommitClear<'_>, ParseError> {
         _ => return Err(ParseError::MalformedTarget),
     };
     let new_verifier = r.array::<32>()?;
+    let opening = r.array::<32>()?;
     let new_salt = r.array::<16>()?;
     let config_len = u32::from_be_bytes(r.array::<4>()?) as usize;
     let config_blob = r.take(config_len)?;
@@ -196,7 +201,7 @@ pub fn parse_commit(body: &[u8]) -> Result<CommitClear<'_>, ParseError> {
     if r.0.is_empty() {
         return Err(ParseError::NoTail);
     }
-    Ok(CommitClear { request_id, target, new_verifier, new_salt, config_blob, votes, tail: r.0 })
+    Ok(CommitClear { request_id, target, new_verifier, opening, new_salt, config_blob, votes, tail: r.0 })
 }
 
 /// The clear part's bytes exactly as `parse_commit` reads them, without the
@@ -210,6 +215,7 @@ pub fn encode_clear(c: &CommitClear<'_>) -> Vec<u8> {
     out.extend_from_slice(c.target.as_ref().map_or(&NO_PEER, |t| &t.peer_id));
     out.extend_from_slice(c.target.as_ref().map_or(&NO_KEY, |t| &t.key_digest));
     out.extend_from_slice(&c.new_verifier);
+    out.extend_from_slice(&c.opening);
     out.extend_from_slice(&c.new_salt);
     out.extend_from_slice(&(c.config_blob.len() as u32).to_be_bytes());
     out.extend_from_slice(c.config_blob);
@@ -222,13 +228,30 @@ pub fn encode_clear(c: &CommitClear<'_>) -> Vec<u8> {
     out
 }
 
+/// What a request and every vote on it carry in place of the new verifier:
+/// `SHA-256("runa/v1/evict-way" || room_id || new_verifier || opening)`.
+///
+/// The person being removed reads the request like any member, and the new
+/// salt is public once the change lands. For a shared room the verifier is all
+/// they would then need to try passphrases offline. The opening is 32 random
+/// bytes only the commit names, and the commit goes to the voters alone, so
+/// the commitment tells nobody else anything (second audit, SC-4).
+pub fn way_commitment(room_id: &[u8; 16], new_verifier: &[u8; 32], opening: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(WAY_DOMAIN);
+    h.update(room_id);
+    h.update(new_verifier);
+    h.update(opening);
+    h.finalize().into()
+}
+
 /// What every vote signs:
 /// `"runa/v1/evict" || room_id || request_id || root (u32 BE) || target
-/// peer id || target key digest || voter || new_verifier`, with the target's
+/// peer id || target key digest || voter || commitment`, with the target's
 /// two fields all zero for a link change.
 ///
-/// The new verifier is inside it, so a commit cannot swap in a different way
-/// into the room after people voted. The room's root epoch is, so a vote
+/// The commitment to the new verifier (`way_commitment`) is inside it, so a
+/// commit cannot swap in a different way into the room after people voted. The room's root epoch is, so a vote
 /// cannot be replayed after any re-root; a step does not move the root, so a
 /// step during a vote does not end it. The target's key digest is, so the
 /// server can recognise every connection the target holds.
@@ -238,7 +261,7 @@ pub fn statement(
     root: u32,
     target: Option<&Target>,
     voter: &[u8; 16],
-    new_verifier: &[u8; 32],
+    commitment: &[u8; 32],
 ) -> Vec<u8> {
     let mut m = Vec::with_capacity(STATEMENT_DOMAIN.len() + 132);
     m.extend_from_slice(STATEMENT_DOMAIN);
@@ -248,7 +271,7 @@ pub fn statement(
     m.extend_from_slice(target.map_or(&NO_PEER, |t| &t.peer_id));
     m.extend_from_slice(target.map_or(&NO_KEY, |t| &t.key_digest));
     m.extend_from_slice(voter);
-    m.extend_from_slice(new_verifier);
+    m.extend_from_slice(commitment);
     m
 }
 
@@ -377,21 +400,36 @@ mod tests {
     const TARGET_KEY_DIGEST: &str = "deb0e38ced1e41de6f92e70e80c418d2d356afaaa99e26f5939dbc7d3ef4772a";
     /// SHA-256 of `P256_PUB`, the 65-byte form a P-256 key is digested in.
     const P256_PUB_DIGEST: &str = "f6140efc538823718229c03b61bdac222543e69b5d0cba12d9dcf917284fa5a6";
-    const STATEMENT: &str = "72756e612f76312f6576696374b0b1b2b3b4b5b6b7b8b9babbbcbdbebf606162636465666768696a6b6c6d6e6f0000000733333333333333333333333333333333deb0e38ced1e41de6f92e70e80c418d2d356afaaa99e26f5939dbc7d3ef4772a11111111111111111111111111111111808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f";
-    const LINK_STATEMENT: &str = "72756e612f76312f6576696374b0b1b2b3b4b5b6b7b8b9babbbcbdbebf606162636465666768696a6b6c6d6e6f0000000700000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000011111111111111111111111111111111808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f";
+    const COMMITMENT: &str = "14df250276f9ee304bbd07d4f55e98083f7d301eb613e8bb1a11c7f3763ae608";
+    const STATEMENT: &str = "72756e612f76312f6576696374b0b1b2b3b4b5b6b7b8b9babbbcbdbebf606162636465666768696a6b6c6d6e6f0000000733333333333333333333333333333333deb0e38ced1e41de6f92e70e80c418d2d356afaaa99e26f5939dbc7d3ef4772a1111111111111111111111111111111114df250276f9ee304bbd07d4f55e98083f7d301eb613e8bb1a11c7f3763ae608";
+    const LINK_STATEMENT: &str = "72756e612f76312f6576696374b0b1b2b3b4b5b6b7b8b9babbbcbdbebf606162636465666768696a6b6c6d6e6f000000070000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001111111111111111111111111111111114df250276f9ee304bbd07d4f55e98083f7d301eb613e8bb1a11c7f3763ae608";
     const ED_PUB: &str = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664";
-    const ED_SIG: &str = "1cc9f86534d1255a8df79323d67a68df723a4279c2240f8a7f7b6155d24fd5f3ba59b38c9665af59cd4444b9b89929cf58634bff02b722ceae49a3c205a42009";
+    const ED_SIG: &str = "533030613753c18125234df59ff55d23407e4bd129e49a5139ea94b325d3b23734d7c6bba1e3db93f84c9309744e0c4f8277096a9c9e92006f03f2c767dba904";
     const P256_PUB: &str = "041f140146bfb1b251f84f4ddbe0d4cdcfd77afd984a9520e35794021f8312bb9eec995a08b1fa7704df3dcc0b50a9665263fb7711f95f9f8a449c5096e47c892b";
-    const P256_SIG_LOW_S: &str = "e84ef5f1c8cd99840b9c8864c5e0ac0e10b232cdc9b49abf20ffd5d11205b51307f48ce4e9de0b948dadcfe582ea3a049347428a59f0303dd3713ffc978a57e1";
+    const P256_SIG_LOW_S: &str = "fe33a71d3c3c272b17beb6e3ac85f9f20eadf231b1bb8bdc8e3f89a303355b5030f6334e0d68af3053309ae69ad2fd8f14eac207d7a70ec13a16cb75d4a5402b";
     /// The same signature with s replaced by n - s.
-    const P256_SIG_HIGH_S: &str = "e84ef5f1c8cd99840b9c8864c5e0ac0e10b232cdc9b49abf20ffd5d11205b513f80b731a1621f46c7252301a7d15c5fb299fb8234d276e4720488ac664d8cd70";
+    const P256_SIG_HIGH_S: &str = "fe33a71d3c3c272b17beb6e3ac85f9f20eadf231b1bb8bdc8e3f89a303355b50cf09ccb0f29750d0accf6519652d0270a7fc38a5cf708fc3b9a2ff4d27bde526";
 
     fn kat_target() -> Target {
         Target { peer_id: [0x33; 16], key_digest: key_digest(&[0x33; 32]) }
     }
 
+    /// The verifier 80..9f committed to under the opening c0..df.
+    fn kat_commitment() -> [u8; 32] {
+        way_commitment(&seq::<16>(0xb0), &seq::<32>(0x80), &seq::<32>(0xc0))
+    }
+
     fn kat_statement() -> Vec<u8> {
-        statement(&seq::<16>(0xb0), &seq::<16>(0x60), 7, Some(&kat_target()), &[0x11; 16], &seq::<32>(0x80))
+        statement(&seq::<16>(0xb0), &seq::<16>(0x60), 7, Some(&kat_target()), &[0x11; 16], &kat_commitment())
+    }
+
+    #[test]
+    fn the_commitment_is_the_fixed_layout_and_binds_every_input() {
+        assert_eq!(hex::encode(kat_commitment()), COMMITMENT);
+        let c = kat_commitment();
+        assert_ne!(way_commitment(&seq::<16>(0xb1), &seq::<32>(0x80), &seq::<32>(0xc0)), c);
+        assert_ne!(way_commitment(&seq::<16>(0xb0), &seq::<32>(0x81), &seq::<32>(0xc0)), c);
+        assert_ne!(way_commitment(&seq::<16>(0xb0), &seq::<32>(0x80), &seq::<32>(0xc1)), c);
     }
 
     #[test]
@@ -408,7 +446,7 @@ mod tests {
 
     #[test]
     fn a_link_change_names_no_peer_and_no_key() {
-        let s = statement(&seq::<16>(0xb0), &seq::<16>(0x60), 7, None, &[0x11; 16], &seq::<32>(0x80));
+        let s = statement(&seq::<16>(0xb0), &seq::<16>(0x60), 7, None, &[0x11; 16], &kat_commitment());
         assert_eq!(hex::encode(&s), LINK_STATEMENT);
         assert_eq!(&s[49..97], &[0u8; 48]);
         assert_eq!(s.len(), 145);
@@ -455,6 +493,7 @@ mod tests {
             request_id: [1; 16],
             target: Some(Target { peer_id: [2; 16], key_digest: [9; 32] }),
             new_verifier: [3; 32],
+            opening: [10; 32],
             new_salt: [4; 16],
             config_blob: b"cfg",
             votes: vec![Vote { voter: [5; 16], sig: [6; 64] }, Vote { voter: [7; 16], sig: [8; 64] }],
@@ -465,11 +504,11 @@ mod tests {
         b
     }
 
-    /// Offsets in `sample`: 112 bytes of ids, the target's key digest,
-    /// verifier and salt, then the 4-byte length, 3 bytes of config, and the
-    /// vote count.
-    const CONFIG_LEN_AT: usize = 112;
-    const COUNT_AT: usize = 119;
+    /// Offsets in `sample`: 144 bytes of ids, the target's key digest,
+    /// verifier, opening and salt, then the 4-byte length, 3 bytes of config,
+    /// and the vote count.
+    const CONFIG_LEN_AT: usize = 144;
+    const COUNT_AT: usize = 151;
 
     #[test]
     fn a_commit_round_trips_and_its_tail_is_left_alone() {
@@ -478,6 +517,7 @@ mod tests {
         assert_eq!(c.request_id, [1; 16]);
         assert_eq!(c.target, Some(Target { peer_id: [2; 16], key_digest: [9; 32] }));
         assert_eq!(c.new_verifier, [3; 32]);
+        assert_eq!(c.opening, [10; 32]);
         assert_eq!(c.new_salt, [4; 16]);
         assert_eq!(c.config_blob, b"cfg");
         assert_eq!(c.votes.len(), 2);

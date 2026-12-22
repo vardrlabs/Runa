@@ -5,18 +5,35 @@ import { canonicalRosterBytes, type RosterEntry } from "../shred/roster";
 /// (PROTOCOL.md amendment K). The server checks these signatures itself, so
 /// the layout is binary and fixed rather than CBOR:
 /// `"runa/v1/evict" || room_id || request_id || root (u32 BE) || target
-/// || target key digest || voter || verifier`. The u32 is the room's root
+/// || target key digest || voter || commitment`. The u32 is the room's root
 /// epoch when the request was made: it moves only on a re-root, so a vote
 /// survives the room's ordinary key steps and is never good after a re-root.
 /// The digest is SHA-256 of the target's signing key (`keyDigest`); the
 /// server knows the target's other connections by it. A link change names
 /// neither, and both are all zero.
 export const EVICT_DOMAIN = new TextEncoder().encode("runa/v1/evict");
+const WAY_DOMAIN = new TextEncoder().encode("runa/v1/evict-way");
 export const ZERO_PEER = new Uint8Array(16);
 export const ZERO_KEY_DIGEST = new Uint8Array(32);
 const ID_LEN = 16;
 const DIGEST_LEN = 32;
 const VERIFIER_LEN = 32;
+const COMMITMENT_LEN = 32;
+export const OPENING_LEN = 32;
+
+/// What a request and every vote on it carry in place of the new verifier:
+/// `SHA-256("runa/v1/evict-way" || room_id || verifier || opening)`, with 32
+/// random bytes for the opening, which only the commit names. The person
+/// being removed reads the request like any member, and the new salt is public
+/// once the change lands: with the verifier as well they could try
+/// passphrases for a shared room offline (second audit, SC-4).
+export async function wayCommitment(roomId: Uint8Array, verifier: Uint8Array, opening: Uint8Array): Promise<Uint8Array> {
+  if (roomId.length !== ID_LEN || verifier.length !== VERIFIER_LEN || opening.length !== OPENING_LEN) {
+    throw new Error("a commitment covers a room id, a verifier and 32 random bytes");
+  }
+  const bytes = concatBytes(WAY_DOMAIN, roomId, verifier, opening);
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as BufferSource));
+}
 
 export function voteStatement(
   roomId: Uint8Array,
@@ -25,7 +42,7 @@ export function voteStatement(
   target: Uint8Array | null,
   targetKeyDigest: Uint8Array | null,
   voter: Uint8Array,
-  newVerifier: Uint8Array,
+  commitment: Uint8Array,
 ): Uint8Array {
   if (roomId.length !== ID_LEN || requestId.length !== ID_LEN || voter.length !== ID_LEN) {
     throw new Error("room, request and peer ids are 16 bytes");
@@ -35,11 +52,11 @@ export function voteStatement(
   if (targetKeyDigest && (targetKeyDigest.length !== DIGEST_LEN || bytesEqual(targetKeyDigest, ZERO_KEY_DIGEST))) {
     throw new Error("a key digest is 32 bytes, not all zero");
   }
-  if (newVerifier.length !== VERIFIER_LEN) throw new Error("a verifier is 32 bytes");
+  if (commitment.length !== COMMITMENT_LEN) throw new Error("a commitment is 32 bytes");
   if (!Number.isInteger(root) || root < 0 || root > 0xffffffff) throw new Error("a root epoch is a u32");
   const r = new Uint8Array(4);
   new DataView(r.buffer).setUint32(0, root, false);
-  return concatBytes(EVICT_DOMAIN, roomId, requestId, r, target ?? ZERO_PEER, targetKeyDigest ?? ZERO_KEY_DIGEST, voter, newVerifier);
+  return concatBytes(EVICT_DOMAIN, roomId, requestId, r, target ?? ZERO_PEER, targetKeyDigest ?? ZERO_KEY_DIGEST, voter, commitment);
 }
 
 /// SHA-256 of a signing key's raw bytes (32 for Ed25519, the 65-byte

@@ -54,14 +54,15 @@ export interface Statement {
   root: number;
   target: Uint8Array | null;
   targetKeyDigest: Uint8Array | null;
-  verifier: Uint8Array;
+  /// `wayCommitment` to the new verifier.
+  commitment: Uint8Array;
 }
 
 /// The statement fields of a request: its `targetKey` is the whole key, and
 /// a vote signs its digest.
 export async function requestStatement(req: EvictRequest): Promise<Statement> {
   const targetKeyDigest = req.target && req.targetKey ? await keyDigest(req.targetKey) : null;
-  return { id: req.id, root: req.root, target: req.target, targetKeyDigest, verifier: req.verifier };
+  return { id: req.id, root: req.root, target: req.target, targetKeyDigest, commitment: req.commitment };
 }
 
 export interface MachineDeps {
@@ -205,7 +206,7 @@ export class EvictMachine {
   private statementFor(s: Statement, voter: Uint8Array): Uint8Array {
     return this.d.statement
       ? this.d.statement(s, voter)
-      : voteStatement(this.d.roomId, s.id, s.root, s.target, s.targetKeyDigest, voter, s.verifier);
+      : voteStatement(this.d.roomId, s.id, s.root, s.target, s.targetKeyDigest, voter, s.commitment);
   }
 
   current(): Proposal | null {
@@ -462,7 +463,7 @@ export class EvictMachine {
     const sameTarget = p.request.target === null ? c.target === null : c.target !== null && eq(p.request.target, c.target);
     const sameKey =
       p.targetKeyDigest === null ? c.targetKeyDigest === null : c.targetKeyDigest !== null && eq(p.targetKeyDigest, c.targetKeyDigest);
-    if (!sameTarget || !sameKey || !eq(p.request.verifier, c.verifier) || p.request.root !== c.root) return false;
+    if (!sameTarget || !sameKey || !eq(p.request.commitment, c.commitment) || p.request.root !== c.root) return false;
     const set = p.policySet;
     if (set.length === 0 || c.votes.length !== set.length) return false;
     const seen = new Set<string>();

@@ -463,6 +463,7 @@ describe("Session.create wiring: a left-out tab stops (amendment K)", () => {
         target: null,
         targetKeyDigest: null,
         verifier: new Uint8Array(32).fill(0x42),
+        opening: new Uint8Array(32).fill(0x44),
         salt: new Uint8Array(16).fill(0x43),
         config: new Uint8Array(40),
         votes: [{ voter: a.peerId, sig: new Uint8Array(64).fill(1) }],

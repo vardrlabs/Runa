@@ -1,13 +1,14 @@
 // Known-answer vectors for amendment K: the fixed vote statement (with the
-// target's key digest bound in), the re-root derivation, and one signature
-// of each kind for the server's own test. Run with `node scripts/kat-evict.mjs`.
+// target's key digest and a commitment to the new verifier bound in), the
+// re-root derivation, and one signature of each kind for the server's own
+// test. Run with `node scripts/kat-evict.mjs`.
 //
 // Computed with node:crypto primitives only, and with HKDF-SHA-256 written
 // out by hand over HMAC (RFC 5869), so the vectors do not depend on the
 // WebCrypto HKDF the app uses or on the Rust crates the server verifies with.
 // src/evict/statement.test.ts, src/evict/reroot.kat.test.ts and
 // server/src/runar/evict.rs hardcode what this prints, and must agree with
-// it: statement, linkStatement, targetKeyDigest, p256PubDigest, edPub, edSig
+// it: commitment, statement, linkStatement, targetKeyDigest, p256PubDigest, edPub, edSig
 // and p256Pub are deterministic. The P-256 signature uses a random nonce, so
 // it differs on every run; any run's output is a valid vector, and the one
 // in evict.rs came from an earlier run.
@@ -40,14 +41,19 @@ const TARGET_KEY = new Uint8Array(32).fill(0x33);
 const TARGET_KEY_DIGEST = createHash("sha256").update(TARGET_KEY).digest();
 const VOTER = new Uint8Array(16).fill(0x11);
 const NEW_VERIFIER = seq(0x80, 32);
+const OPENING = seq(0xc0, 32);
+// What the statement carries in place of the verifier.
+const COMMITMENT = createHash("sha256")
+  .update(Buffer.concat([utf8("runa/v1/evict-way"), ROOM_ID, NEW_VERIFIER, OPENING]))
+  .digest();
 const epochBytes = Buffer.alloc(4);
 epochBytes.writeUInt32BE(EPOCH);
 const statement = Buffer.concat([
-  utf8("runa/v1/evict"), ROOM_ID, REQUEST_ID, epochBytes, TARGET, TARGET_KEY_DIGEST, VOTER, NEW_VERIFIER,
+  utf8("runa/v1/evict"), ROOM_ID, REQUEST_ID, epochBytes, TARGET, TARGET_KEY_DIGEST, VOTER, COMMITMENT,
 ]);
 // A link change names no peer and no key: both fields all zero.
 const linkStatement = Buffer.concat([
-  utf8("runa/v1/evict"), ROOM_ID, REQUEST_ID, epochBytes, Buffer.alloc(16), Buffer.alloc(32), VOTER, NEW_VERIFIER,
+  utf8("runa/v1/evict"), ROOM_ID, REQUEST_ID, epochBytes, Buffer.alloc(16), Buffer.alloc(32), VOTER, COMMITMENT,
 ]);
 
 // The re-root: a link and a passphrase's Argon2id output stand in as fixed
@@ -94,6 +100,7 @@ const r = hex(p256Sig.subarray(0, 32));
 console.log(
   JSON.stringify(
     {
+      commitment: hex(COMMITMENT),
       statement: hex(statement),
       linkStatement: hex(linkStatement),
       targetKeyDigest: hex(TARGET_KEY_DIGEST),

@@ -22,7 +22,7 @@ import {
 import { decodeCommit, decodeRequest, decodeVote, encodeCancel, encodeCommit, encodeRequest, encodeVote, MAX_VOTES, type EvictRequest } from "./frame";
 import { COMMIT_WAIT_MS, MAX_SEEN_REQUESTS, type EvictState } from "./machine";
 import { deriveReRoot, encodeWayIn, newLinkWayIn, newPassWayIn, wayInHolds, type WayIn, type WayKind } from "./reroot";
-import { bytesEqual, hexOf, keyDigest, rosterDigest, voteStatement } from "./statement";
+import { bytesEqual, hexOf, keyDigest, rosterDigest, voteStatement, wayCommitment } from "./statement";
 
 // `wayInHolds` runs Argon2id, which one test needs to fail.
 vi.mock("./reroot", async (importOriginal) => {
@@ -144,6 +144,14 @@ class Hub {
 
 let nextSeq = 1;
 
+/// A peer id of its own for every peer these tests make, and never all zero,
+/// however many there are: 256 of them in one byte came back round to zero.
+function idOf(seq: number): Uint8Array {
+  const id = new Uint8Array(16).fill(0xa1);
+  new DataView(id.buffer).setUint32(12, seq, false);
+  return id;
+}
+
 class Peer {
   ev!: EvictCoordinator;
   removed = false;
@@ -264,7 +272,7 @@ async function room(n: number): Promise<{ hub: Hub; peers: Peer[] }> {
   const chain = await deriveChainKey(new Uint8Array(32).fill(43), new Uint8Array(16).fill(44));
   for (let i = 0; i < n; i++) {
     const seq = nextSeq++;
-    const p = new Peer(hub, new Uint8Array(16).fill(seq), seq, await generateIdentity(), await generateKx(), await Keyring.fromRoot(0, content, chain));
+    const p = new Peer(hub, idOf(seq), seq, await generateIdentity(), await generateKx(), await Keyring.fromRoot(0, content, chain));
     p.keyHex = hexOf(await keyDigest(p.identity.publicKeyRaw));
     hub.peers.push(p);
   }
@@ -384,6 +392,58 @@ describe("EvictCoordinator (amendment K)", () => {
     const forged = await encodeCommit(h, real.clear, { ...real.tail, wraps: [{ p: b.id, iv, ct }] }, a.identity);
     await b.ev.receiveCommit(h, 0, a.id, forged);
     expect(b.refusals).toContain("commit-keys");
+    expect(b.keyring.rootEpoch).toBe(0);
+  });
+
+  // The person being removed reads every sealed frame of the vote, and the
+  // new salt is public once the change lands. With the verifier too, or with
+  // what opens the commitment to it, they could try passphrases offline.
+  it("shows the person being removed nothing a guess at the new way in could be tested on (audit SC-4)", async () => {
+    const { hub, peers } = await room(3);
+    const [a, b, c] = peers;
+    const way = newLinkWayIn();
+    const keys = await deriveReRoot(keep(way));
+    const salt = way.salt.slice();
+    await a.ev.propose(c.view(), way);
+    const opening = openingOf(a).slice();
+    await hub.flush();
+    await answer(b, "APPROVE");
+    await hub.flush();
+    expect(b.keyring.rootEpoch).toBe(1);
+    const sealed = hub.sent.map((f) => hexOf(f.pt));
+    expect(sealed.length).toBeGreaterThanOrEqual(2);
+    for (const secret of [keys.verifier, keys.authKey, keys.confirm, opening, salt]) {
+      for (const pt of sealed) expect(pt).not.toContain(hexOf(secret));
+    }
+    // What it does show is a commitment the commit then opens.
+    const req = decodeRequest(hub.sent[0].pt)!;
+    expect(req.commitment).toEqual(await wayCommitment(ROOM, keys.verifier, opening));
+  });
+
+  it("refuses a commit for another way in than the one its votes committed to, whoever let it through", async () => {
+    const { hub, peers } = await room(3);
+    const [a, b, c] = peers;
+    hub.dropCommits = true;
+    await a.ev.propose(c.view(), newLinkWayIn());
+    await hub.flush();
+    await answer(b, "APPROVE");
+    await hub.flush();
+    const { h, body } = hub.captured[0];
+    const real = decodeCommit(body)!;
+    // Everything about it is of one piece, only not what was voted for.
+    const other = newLinkWayIn();
+    const keys = await deriveReRoot(keep(other));
+    const config = await encryptRoomConfig(keys.contentKey, a.config.ttl, a.config.ceilingOptout, a.config.level);
+    const wk = await wrapKey(a.kx, b.kx.publicKeyRaw, ROOM, 1, a.id, b.id);
+    const wraps = [{ p: b.id, ...(await sealWrap(wk, h, encodeWayIn(other))) }];
+    const forged = await encodeCommit(
+      h,
+      { ...real.clear, verifier: keys.verifier, salt: other.salt, config },
+      { ...real.tail, confirm: keys.confirm, wraps },
+      a.identity,
+    );
+    await b.ev.receiveCommit(h, 0, a.id, forged);
+    expect(b.refusals).toEqual(["commit-policy"]);
     expect(b.keyring.rootEpoch).toBe(0);
   });
 
@@ -824,7 +884,7 @@ describe("EvictCoordinator (amendment K)", () => {
     // frame's own layout since encodeRequest refuses to write it.
     const majority = cbor2.encode({
       type: "EVICT_REQUEST", id: req.id, epoch: req.root, target: req.target, targetKey: req.targetKey,
-      verifier: req.verifier, roster: req.roster, policy: "MAJORITY", deadline: req.deadline, sig: req.sig,
+      commitment: req.commitment, roster: req.roster, policy: "MAJORITY", deadline: req.deadline, sig: req.sig,
     });
     await b.ev.receiveFrame(FT.EVICT_REQUEST, a.id, majority);
     expect(b.refusals).toEqual(["malformed"]);
@@ -1018,6 +1078,7 @@ describe("a member that refused is never made to apply the commit (fix wave 1, A
     const w1 = newLinkWayIn();
     const copy = keep(w1);
     await a.ev.propose(t.view(), w1, 5_000);
+    const opening = openingOf(a).slice();
     const r1 = held[0];
     for (const p of [b, c]) await p.ev.receiveFrame(r1.ft, a.id, r1.pt);
     await answer(c, "APPROVE");
@@ -1065,7 +1126,8 @@ describe("a member that refused is never made to apply the commit (fix wave 1, A
         requestId: req.id,
         target: req.target,
         targetKeyDigest: await keyDigest(req.targetKey!),
-        verifier: req.verifier,
+        verifier: keys.verifier,
+        opening,
         salt: copy.salt,
         config,
         votes: [
@@ -1349,7 +1411,7 @@ describe("checks that a test pins (fix wave 1, B9)", () => {
 
 /// A commit built by hand from a request and the way in it named, with the
 /// votes and wraps a test chooses: what a proposer that deviates can send.
-async function forgeCommit(from: Peer, req: EvictRequest, way: WayIn, votes: { voter: Uint8Array; sig: Uint8Array }[], wrapFor: Peer[]) {
+async function forgeCommit(from: Peer, req: EvictRequest, way: WayIn, votes: { voter: Uint8Array; sig: Uint8Array }[], wrapFor: Peer[], opening = openingOf(from)) {
   const keys = await deriveReRoot(keep(way));
   const config = await encryptRoomConfig(keys.contentKey, from.config.ttl, from.config.ceilingOptout, from.config.level);
   const h = header(FT.EVICT_COMMIT, req.root);
@@ -1364,7 +1426,8 @@ async function forgeCommit(from: Peer, req: EvictRequest, way: WayIn, votes: { v
       requestId: req.id,
       target: req.target,
       targetKeyDigest: req.targetKey ? await keyDigest(req.targetKey) : null,
-      verifier: req.verifier,
+      verifier: keys.verifier,
+      opening,
       salt: way.salt,
       config,
       votes,
@@ -1375,6 +1438,10 @@ async function forgeCommit(from: Peer, req: EvictRequest, way: WayIn, votes: { v
   return { h, body };
 }
 
+/// What opens the commitment in `p`'s own open request, for a test that
+/// builds the commit by hand. Only `p`'s tab holds it until then.
+const openingOf = (p: Peer): Uint8Array => (p.ev as unknown as { pending: { opening: Uint8Array } }).pending.opening;
+
 /// A well-formed request nobody signed, with a fresh id.
 const junkRequest = (): Uint8Array =>
   encodeRequest({
@@ -1382,7 +1449,7 @@ const junkRequest = (): Uint8Array =>
     root: 0,
     target: null,
     targetKey: null,
-    verifier: crypto.getRandomValues(new Uint8Array(32)),
+    commitment: crypto.getRandomValues(new Uint8Array(32)),
     roster: crypto.getRandomValues(new Uint8Array(32)),
     policy: "UNANIMOUS",
     deadline: 60_000,
@@ -1644,7 +1711,7 @@ describe("a member only follows a re-root from a roster that lists itself under 
       ({ a, b, c, t }) => [a.view(), { ...b.view(), pubkey: forger.publicKeyRaw }, c.view(), t.view()],
       async ({ a, b, c, req, cSig }) => {
         const digest = await keyDigest(req.targetKey!);
-        const forged = await signPayload(forger, voteStatement(ROOM, req.id, req.root, req.target, digest, b.id, req.verifier));
+        const forged = await signPayload(forger, voteStatement(ROOM, req.id, req.root, req.target, digest, b.id, req.commitment));
         return [
           { voter: a.id, sig: req.sig },
           { voter: b.id, sig: forged },
@@ -1849,7 +1916,8 @@ describe("a key step during a vote does not end it (amendment K, votes bind the 
         requestId: req.id,
         target: req.target,
         targetKeyDigest: await keyDigest(req.targetKey!),
-        verifier: req.verifier,
+        verifier: keys.verifier,
+        opening: openingOf(a),
         salt: copy.salt,
         config,
         votes: [
@@ -1879,7 +1947,7 @@ describe("a key step during a vote does not end it (amendment K, votes bind the 
     // The same request, signed by a, naming root 1, which nobody holds.
     const digest = await keyDigest(req.targetKey!);
     const other = { ...req, id: new Uint8Array(16).fill(0x5a), root: 1 };
-    other.sig = await signPayload(a.identity, voteStatement(ROOM, other.id, 1, other.target, digest, a.id, other.verifier));
+    other.sig = await signPayload(a.identity, voteStatement(ROOM, other.id, 1, other.target, digest, a.id, other.commitment));
     await b.ev.receiveFrame(FT.EVICT_REQUEST, a.id, encodeRequest(other));
     expect(b.refusals).toEqual(["wrong-root"]);
     expect(b.prompts).toHaveLength(0);
@@ -1957,8 +2025,8 @@ describe("a commit for a request this member cannot place (amendment K, the neve
   it("refuses a commit counting this member, or the target's key, among its voters", async () => {
     const { a, t, h, real, newcomers } = await joinedDuringVote(1);
     const [d] = newcomers;
-    const req = { id: real.clear.requestId, target: real.clear.target, digest: real.clear.targetKeyDigest!, verifier: real.clear.verifier };
-    const sign = (who: Peer) => signPayload(who.identity, voteStatement(ROOM, req.id, 0, req.target, req.digest, who.id, req.verifier));
+    const req = { id: real.clear.requestId, target: real.clear.target, digest: real.clear.targetKeyDigest!, commitment: await wayCommitment(ROOM, real.clear.verifier, real.clear.opening) };
+    const sign = (who: Peer) => signPayload(who.identity, voteStatement(ROOM, req.id, 0, req.target, req.digest, who.id, req.commitment));
     for (const who of [d, t]) {
       const votes = [...real.clear.votes, { voter: who.id, sig: await sign(who) }];
       const forged = await encodeCommit(h, { ...real.clear, votes }, real.tail, a.identity);
@@ -2218,7 +2286,7 @@ describe("one open request from each signing key (fourth final wave, I1)", () =>
   const twin = async (hub: Hub, of: Peer): Promise<Peer> => {
     const seq = nextSeq++;
     const { content, chain } = await rootKeys();
-    const p = new Peer(hub, new Uint8Array(16).fill(seq), seq, of.identity, await generateKx(), await Keyring.fromRoot(0, content, chain));
+    const p = new Peer(hub, idOf(seq), seq, of.identity, await generateKx(), await Keyring.fromRoot(0, content, chain));
     p.keyHex = of.keyHex;
     hub.peers.push(p);
     return p;
@@ -2609,16 +2677,18 @@ describe("a request naming a key nobody here holds says so (audit V4, review M1)
     const id = crypto.getRandomValues(new Uint8Array(16));
     const target = crypto.getRandomValues(new Uint8Array(16));
     const digest = await keyDigest(stranger.publicKeyRaw);
+    const opening = crypto.getRandomValues(new Uint8Array(32));
+    const commitment = await wayCommitment(ROOM, keys.verifier, opening);
     const req: EvictRequest = {
       id,
       root: 0,
       target,
       targetKey: stranger.publicKeyRaw,
-      verifier: keys.verifier,
+      commitment,
       roster: await rosterDigest(hub.members()),
       policy: "UNANIMOUS",
       deadline: 60_000,
-      sig: await signPayload(a.identity, voteStatement(ROOM, id, 0, target, digest, a.id, keys.verifier)),
+      sig: await signPayload(a.identity, voteStatement(ROOM, id, 0, target, digest, a.id, commitment)),
     };
     for (const p of [b, c]) await p.ev.receiveFrame(FT.EVICT_REQUEST, a.id, encodeRequest(req));
     for (const p of [b, c]) {
@@ -2631,7 +2701,7 @@ describe("a request naming a key nobody here holds says so (audit V4, review M1)
     await answer(c, "APPROVE");
     await hub.flush();
     const votes = hub.sent.slice(at).map((f) => ({ voter: f.from.id, sig: decodeVote(f.pt)!.sig! }));
-    const { h, body } = await forgeCommit(a, req, way, [{ voter: a.id, sig: req.sig }, ...votes], [b, c]);
+    const { h, body } = await forgeCommit(a, req, way, [{ voter: a.id, sig: req.sig }, ...votes], [b, c], opening);
     hub.deliver(a, h, body);
     await hub.flush();
     for (const p of [b, c]) {

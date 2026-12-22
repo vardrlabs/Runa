@@ -22,7 +22,8 @@ export interface WayIn {
 export interface ReRootKeys {
   /// The new JOIN key. Raw: whoever ends up holding it zeroes it.
   authKey: Uint8Array;
-  /// SHA-256 of `authKey`: what the votes sign and the server stores.
+  /// SHA-256 of `authKey`: what the server stores, and what the votes sign a
+  /// commitment to.
   verifier: Uint8Array;
   contentKey: CryptoKey;
   chainKey: CryptoKey;

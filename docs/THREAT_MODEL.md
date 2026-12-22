@@ -431,7 +431,8 @@ What that buys, exactly:
   They can see that a vote has started, because the kind of each frame is
   visible to everyone in the room. They read everything written until the
   change, and they can vote on other things. Nobody asks for their approval,
-  and it would not count if they gave it. They cannot change the room's key
+  and it would not count if they gave it. Nothing they can read about the vote
+  lets them test a guess at the new passphrase. They cannot change the room's key
   while the vote is open, because the server holds key changes while a request
   to remove someone is open, within the limits below. What they can still do is change the key
   just before a vote starts and leave someone out of the new key on purpose.
@@ -706,7 +707,10 @@ rooms for people at risk with Highest security.
 
 A shared room's passphrase is what stands between someone holding the room's
 salt and verifier (A2, A6) and its keys, since they can guess offline at
-whatever rate they can afford. The page holds a new passphrase to an estimate
+whatever rate they can afford. Someone being removed from the room does not
+get to be one of those people: the vote shows them a commitment with random
+bytes in it, and the new verifier goes out only with the change itself, to the
+people who approved it. The new salt is public, like any shared room's. The page holds a new passphrase to an estimate
 of 50 bits, when a room is made and when a removal or a passphrase change
 chooses a new one, and every member's tab checks a new passphrase it receives
 in a removal commit against the same estimate (`web/src/crypto/passphrase.ts`).

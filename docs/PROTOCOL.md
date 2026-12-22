@@ -846,11 +846,10 @@ members had shredded.
   skew (the one it was restored from, or one issued since), the server sends
   every member who approved it a RESTART_TICKET for the room's new state
   right behind it (audit T1, December 2026). A connection that arrived during
-  the vote gets the commit and no ticket: it was not given the new link, and
-  the ticket holds the new verifier and salt, which are enough to guess a
-  passphrase offline (audit MR-3). The handover leaves it out in the same way. This is not a handover: the
-  connection stays open, and the room keeps moving. A client takes it like
-  any other ticket, keeps it across a JOIN_ACK with the same `log_id`, and
+  the vote gets neither the commit nor the ticket and is closed (amendment K):
+  both hold the new verifier and salt, which are enough to guess a passphrase
+  offline (audit MR-3). This is not a handover: the voters' connections stay
+  open, and the room keeps moving. A client takes it like any other ticket, keeps it across a JOIN_ACK with the same `log_id`, and
   presents it before its next JOIN as above, so after a crash the members
   who stayed hold a ticket newer than one a removed member kept from the
   restart before. Tickets rank by `issued`, then by `seq`, a count that a
@@ -1171,7 +1170,7 @@ EVICT_REQUEST { "type": "EVICT_REQUEST", "id": bstr(16),
                 "target": bstr(16)     peer id, all zero for a link change,
                 "targetKey": bstr      the target's signing key as sent in its JOIN,
                                        empty for a link change,
-                "verifier": bstr(32),
+                "commitment": bstr(32) to the new verifier, below,
                 "roster": bstr(32)     SHA-256 of the canonical roster bytes
                                        of the roster without the target,
                 "policy": "UNANIMOUS",
@@ -1189,8 +1188,20 @@ by the voter's session key over this fixed statement:
 "runa/v1/evict" || room_id (16) || id (16) || root (u32 BE)
   || target peer id (16, zero for none)
   || target key digest (32, zero for none)
-  || voter peer id (16) || verifier (32)
+  || voter peer id (16) || commitment (32)
+
+commitment = SHA-256( "runa/v1/evict-way" || room_id (16)
+                      || new verifier (32) || opening (32) )
 ```
+
+The proposer draws `opening` as 32 random bytes for each request and keeps it
+until its commit, whose clear part names it and the verifier. The person being
+removed can read every frame of the vote, as a member, and the new salt is
+served to anyone who looks up a shared name. The verifier would be the last
+thing they need to try passphrases offline, so nothing sent before the commit
+holds it or anything it can be tested against, and the commit goes to the
+voters alone (audit SC-4, December 2026). The commitment still binds: a commit
+cannot name another way in than the one people approved.
 
 `root` is the room's root epoch when the request was made, which the request
 carries as its `epoch`. A step does not move it, so an approval survives a
@@ -1256,7 +1267,7 @@ then a tail it does not:
 
 ```
 id (16) || target (16, zero for none) || target key digest (32, zero for none)
-  || verifier (32) || salt (16)
+  || verifier (32) || opening (32) || salt (16)
   || config_len (u32 BE) || config_blob || n (u8, 1 to 32)
   || n × ( voter peer id (16) || sig_len (u8, always 64) || sig (64) )
   || tail
@@ -1314,8 +1325,10 @@ signatures checked a second, with a burst of 128, so that it can send a commit
 again after a step at once; a commit over that budget is dropped.
 
 The server then rebuilds each voter's statement from the clear part, with the
-target's peer id and key digest exactly as the clear part gives them and with
-the room's root epoch, so a vote that names any other root fails. It checks
+target's peer id and key digest exactly as the clear part gives them, with the
+commitment computed again from the clear part's verifier and opening, and with
+the room's root epoch, so a vote that names any other root, or a commit that
+names any other way in, fails. It checks
 every signature against the signing key that voter sent in its JOIN: Ed25519
 with strict verification, or ECDSA P-256 over SHA-256 in WebCrypto's 64-byte
 r||s form with a high s accepted, since WebCrypto does not normalise s.
@@ -1366,10 +1379,10 @@ the other, and whichever commit arrives first wins.
 *Members.* A member applies a commit only for a request it saw, opened and
 still holds a record of, and only if, one at a time with every EPOCH_KEY it
 receives: the sender signed it, under the key the roster listed for it when
-the commit arrived (the sender may have left since), and is one of the voters; its target, target key
-digest and verifier are those of that request, the digest being SHA-256 of its
-`targetKey`; its header epoch is the epoch this member holds, and the root that
-request named is still this member's root; its votes cover exactly the members
+the commit arrived (the sender may have left since), and is one of the voters; its target and target
+key digest are those of that request, the digest being SHA-256 of its `targetKey`,
+and its verifier and opening give that request's commitment; its header epoch
+is the epoch this member holds, and the root that request named is still this member's root; its votes cover exactly the members
 the policy needed (the roster the request froze, without every entry holding
 the target's signing key), each with a valid signature; its own wrap opens; the
 way in is of the room's kind, a link for a room entered by link and a

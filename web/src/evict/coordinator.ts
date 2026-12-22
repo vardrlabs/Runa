@@ -26,7 +26,7 @@ import {
 } from "./frame";
 import { COMMIT_WAIT_MS, EvictMachine, SeenRequests, type EvictState, type Guard, type Proposal } from "./machine";
 import { decodeWayIn, deriveReRoot, encodeWayIn, wayInHolds, wipeWayIn, type ReRootKeys, type WayIn, type WayKind } from "./reroot";
-import { bytesEqual as eq, hexOf, keyDigest, rosterDigest, voteStatement, withoutTarget } from "./statement";
+import { bytesEqual as eq, hexOf, keyDigest, OPENING_LEN, rosterDigest, voteStatement, wayCommitment, withoutTarget } from "./statement";
 
 /// Removing someone and changing the link, for one session (PROTOCOL.md
 /// amendment K). Everything that touches the network, the clock or the rest
@@ -153,6 +153,8 @@ interface Pending {
   root: number;
   way: WayIn;
   keys: ReRootKeys;
+  /// Opens the commitment to `keys.verifier` that the votes sign.
+  opening: Uint8Array;
   config: Uint8Array;
   /// When the commit was first sent. The give-up is measured from it, however
   /// often the commit is built again.
@@ -475,13 +477,17 @@ export class EvictCoordinator {
       // Every vote names the target's key by its digest, so the server knows
       // every connection holding it, not only the one named.
       const targetKeyDigest = targetKey ? await keyDigest(targetKey) : null;
-      const sig = await signPayload(this.d.identity, voteStatement(this.d.roomId, id, root, targetId, targetKeyDigest, me, keys.verifier));
+      // The person being removed reads the request. The verifier would let
+      // them try passphrases offline, so it goes out only in the commit.
+      const opening = crypto.getRandomValues(new Uint8Array(OPENING_LEN));
+      const commitment = await wayCommitment(this.d.roomId, keys.verifier, opening);
+      const sig = await signPayload(this.d.identity, voteStatement(this.d.roomId, id, root, targetId, targetKeyDigest, me, commitment));
       const req: EvictRequest = {
         id,
         root,
         target: targetId,
         targetKey,
-        verifier: keys.verifier,
+        commitment,
         // Without the target and its other connections, as every member
         // checks it, so the target's own churn does not change it.
         roster: await rosterDigest(withoutTarget(members, targetId, targetKey)),
@@ -508,7 +514,7 @@ export class EvictCoordinator {
       const v: Vote = { id: id.slice(), machine, reported: "IDLE", mine: true, key: myKey.slice() };
       this.votes.set(hexOf(id), v);
       this.lastId = id.slice();
-      this.pending = { requestId: id, root, way, keys, config, sentAt: null, sentEpoch: null, sends: 0 };
+      this.pending = { requestId: id, root, way, keys, opening, config, sentAt: null, sentEpoch: null, sends: 0 };
       kept = true;
       let sent = false;
       try {
@@ -559,7 +565,7 @@ export class EvictCoordinator {
     }
     // The digest the machine took from the request's `targetKey`, which it
     // checked against this member's roster before the vote opened.
-    const sig = await signPayload(this.d.identity, voteStatement(this.d.roomId, r.id, r.root, r.target, p.targetKeyDigest, me, r.verifier));
+    const sig = await signPayload(this.d.identity, voteStatement(this.d.roomId, r.id, r.root, r.target, p.targetKeyDigest, me, r.commitment));
     if (this.dead || this.votes.get(key) !== v || v.machine.current() !== p || v.machine.state !== "VOTING") return;
     v.machine.recordOwn(sig);
     this.report(v);
@@ -761,7 +767,8 @@ export class EvictCoordinator {
         requestId: p.request.id,
         target: p.request.target,
         targetKeyDigest: p.targetKeyDigest,
-        verifier: p.request.verifier,
+        verifier: pend.keys.verifier,
+        opening: pend.opening,
         salt: pend.way.salt,
         config: pend.config,
         votes: v.machine.ballots(),
@@ -838,7 +845,9 @@ export class EvictCoordinator {
       root: ring.rootEpoch,
       target: clear.target,
       targetKeyDigest: clear.targetKeyDigest,
-      verifier: clear.verifier,
+      // What the votes signed: the clear part must open the commitment this
+      // member approved, or their signatures fail.
+      commitment: await wayCommitment(this.d.roomId, clear.verifier, clear.opening),
       votes: clear.votes,
     };
     // The request this member saw for that id, if it still holds it. Only a
