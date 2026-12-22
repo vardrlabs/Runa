@@ -563,11 +563,10 @@ export class Session {
     let sessionRef: Session | null = null;
     let reloadAsked = false;
 
-    /// `announced` for a PEER_JOIN, not for a peer a roster refresh lists.
-    const peerJoined = (entry: RosterEntry, announced = false): void => {
+    const peerJoined = (entry: RosterEntry): void => {
       const id = toB64(entry.peerId);
       roster.set(id, entry);
-      sessionRef?.coordinator?.memberJoined(entry, announced);
+      sessionRef?.coordinator?.memberJoined(entry);
       sessionRef?.noteRosterSeen(id);
       // Names come from the key the roster binds to this peer, never from
       // what the peer says its name is.
@@ -666,7 +665,7 @@ export class Session {
         onAwareness: (sender, pt) => sessionRef?.awareness?.receive(sender, pt),
         onOpened: (sender, epoch) => sessionRef?.coordinator?.memberReads(sender, epoch),
         onShredFrame: (ft, sender, pt) => void sessionRef?.handleShredFrame(ft, sender, pt),
-        onPeerJoin: (entry) => peerJoined(entry, true),
+        onPeerJoin: (entry) => peerJoined(entry),
         onPeerLeave: (peerId, reason) => peerLeft(peerId, reason),
         onPurge: (reason) => {
           // This tab's own shred, answered by the room's end: the wipe that
@@ -1248,7 +1247,7 @@ export class Session {
     }
     // Clears the departures the re-root cut out, keeps those of anyone it
     // handed the new way in to, and reports "ok", which reaches the page.
-    quietly(() => this.coordinator.reRooted(r.targetKey, r.handedTo));
+    quietly(() => this.coordinator.reRooted(r.listed, r.handedTo));
     quietly(() => this.machine.reset());
     quietly(() => this.events.onShredState("IDLE"));
     this.rerootGen += 1;

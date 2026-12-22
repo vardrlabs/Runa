@@ -89,8 +89,8 @@ function fakeSession(opts: { throwingPage?: boolean; wayKind?: "link" | "pass" }
       reset: () => calls.push("shred reset"),
     },
     coordinator: {
-      reRooted: (k: Uint8Array | null) => {
-        calls.push(`reRooted ${k ? "key" : "null"}`);
+      reRooted: () => {
+        calls.push("reRooted");
         // As the real one does: it reports "ok" last.
         (s as unknown as { reportKeyStatus(x: string): void }).reportKeyStatus("ok");
       },
@@ -134,6 +134,7 @@ function reRooted(kind: "link" | "pass", targetKey: Uint8Array | null): { r: ReR
     target: targetKey ? new Uint8Array(16).fill(2) : null,
     targetKey,
     handedTo: [new Uint8Array(16).fill(3)],
+    listed: [],
   };
   return { r, authKey, seedCopy: fingerprintSeed.slice() };
 }
@@ -147,7 +148,7 @@ describe("a re-root this tab applied", () => {
     const { s, session, socket, calls } = fakeSession();
     const { r, authKey } = reRooted("link", null);
     session.applyReRoot(r);
-    expect(calls.slice(0, 5)).toEqual(["replaceAuthKey", "adoptEpoch 5", "reRooted null", "shred reset", "onShredState IDLE"]);
+    expect(calls.slice(0, 5)).toEqual(["replaceAuthKey", "adoptEpoch 5", "reRooted", "shred reset", "onShredState IDLE"]);
     expect(socket.authKey).toBe(authKey);
     // The socket owns it now: nothing here zeroed it.
     expect(authKey.every((b) => b === 7)).toBe(true);
@@ -198,7 +199,7 @@ describe("a re-root this tab applied", () => {
     expect(() => session.applyReRoot(r)).not.toThrow();
     expect(socket.authKey).toBe(authKey);
     expect(authKey.every((b) => b === 7)).toBe(true);
-    expect(calls).toContain("reRooted key");
+    expect(calls).toContain("reRooted");
     expect(calls).toContain("shred reset");
     expect(r.way.secret.every((b) => b === 0)).toBe(true);
     expect(r.keys.fingerprintSeed.every((b) => b === 0)).toBe(true);

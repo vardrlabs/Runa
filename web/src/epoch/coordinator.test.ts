@@ -807,7 +807,7 @@ describe("EpochCoordinator and re-roots (amendment K)", () => {
     const { hub, peers } = await room(3);
     const [a, b, c] = peers;
     leave(hub, c);
-    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw, [a.id, b.id]);
+    for (const p of [a, b]) p.coord.reRooted(hub.members(), [a.id, b.id]);
     hub.now += LEAVE_GRACE_MS * 2;
     await tickAll(hub);
     expect(hub.epoch).toBe(0);
@@ -821,7 +821,7 @@ describe("EpochCoordinator and re-roots (amendment K)", () => {
     // not handed it.
     leave(hub, c);
     leave(hub, d);
-    for (const p of [a, b]) p.coord.reRooted(null, [a.id, b.id, c.id]);
+    for (const p of [a, b]) p.coord.reRooted(hub.members(), [a.id, b.id, c.id]);
     hub.now += LEAVE_GRACE_MS - 1;
     await tickAll(hub);
     expect(hub.epoch).toBe(0);
@@ -844,21 +844,45 @@ describe("EpochCoordinator and re-roots (amendment K)", () => {
   it("does not count the key a re-root cut out when its departure arrives later", async () => {
     const { hub, peers } = await room(3);
     const [a, b, c] = peers;
-    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw, [a.id, b.id]);
+    for (const p of [a, b]) p.coord.reRooted(hub.members(), [a.id, b.id]);
     leave(hub, c);
     hub.now += LEAVE_GRACE_MS * 2;
     await tickAll(hub);
     expect(hub.epoch).toBe(0);
   });
 
-  it("counts the departure of a key a re-root cut out once that key has joined again (review M-1)", async () => {
+  // Given the new link, the removed person comes back under the same key, on a
+  // new connection. How each member hears of it must not matter: it can miss
+  // the PEER_JOIN and learn of it from a PONG's roster or its own JOIN_ACK.
+  it.each([
+    ["was announced", async (p: Peer, view: MemberView) => p.coord.memberJoined(view)],
+    ["was listed in the JOIN_ACK of this member's own reconnect", async (p: Peer) => p.coord.joined(0)],
+    ["was never heard of at all before it left", async () => {}],
+  ])("counts the departure of a removed key that came back, when its return %s (review M-1, audit SC-6)", async (_how, hear) => {
     const { hub, peers } = await room(3);
     const [a, b, c] = peers;
-    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw, [a.id, b.id]);
-    // Given the new link, c comes back: the server announces it.
-    const view = hub.members().find((m) => m.peerId === c.id)!;
-    for (const p of [a, b]) p.coord.memberJoined(view, true);
+    for (const p of [a, b]) p.coord.reRooted(hub.members(), [a.id, b.id]);
     leave(hub, c);
+    const back = await makePeer(hub, true, c.identity);
+    hub.peers.push(back);
+    const view = hub.members().at(-1)!;
+    for (const p of [a, b]) await hear(p, view);
+    leave(hub, back);
+    hub.now += LEAVE_GRACE_MS + ROTATOR_FALLBACK_MS;
+    await tickAll(hub);
+    expect(hub.epoch).toBe(1);
+  });
+
+  it("counts it too when the key came back while this member was still applying the commit", async () => {
+    const { hub, peers } = await room(3);
+    const [a, b, c] = peers;
+    const asTheCommitArrived = hub.members();
+    leave(hub, c);
+    const back = await makePeer(hub, true, c.identity);
+    hub.peers.push(back);
+    for (const p of [a, b]) p.coord.memberJoined(hub.members().at(-1)!);
+    for (const p of [a, b]) p.coord.reRooted(asTheCommitArrived, [a.id, b.id]);
+    leave(hub, back);
     hub.now += LEAVE_GRACE_MS + ROTATOR_FALLBACK_MS;
     await tickAll(hub);
     expect(hub.epoch).toBe(1);
@@ -867,7 +891,7 @@ describe("EpochCoordinator and re-roots (amendment K)", () => {
   it("still does not count it when the key only reappears in a roster refresh", async () => {
     const { hub, peers } = await room(3);
     const [a, b, c] = peers;
-    for (const p of [a, b]) p.coord.reRooted(c.identity.publicKeyRaw, [a.id, b.id]);
+    for (const p of [a, b]) p.coord.reRooted(hub.members(), [a.id, b.id]);
     const view = hub.members().find((m) => m.peerId === c.id)!;
     for (const p of [a, b]) p.coord.memberJoined(view);
     leave(hub, c);

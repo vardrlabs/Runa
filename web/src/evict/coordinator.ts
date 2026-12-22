@@ -1,7 +1,7 @@
 import { confirmsEqual } from "../crypto/epoch";
 import { signPayload, type Identity } from "../crypto/identity";
 import { algForPubkey, openWrap, sealWrap, wrapKey, type KxPair } from "../crypto/kx";
-import { arrivalOf, type MemberView } from "../epoch/coordinator";
+import { arrivalOf, type Arrival, type MemberView } from "../epoch/coordinator";
 import type { Wrap } from "../epoch/frame";
 import type { Keyring } from "../epoch/keyring";
 import { encryptRoomConfig } from "../keys-session";
@@ -96,6 +96,8 @@ export interface ReRooted {
   /// member it wrapped for. Each holds the new root, so a departure of one of
   /// them still needs a key step after the re-root (amendment J).
   handedTo: Uint8Array[];
+  /// This member's roster as the commit arrived.
+  listed: MemberView[];
 }
 
 export interface EvictPrompt {
@@ -784,16 +786,17 @@ export class EvictCoordinator {
   /// PEER_LEAVE of a sender that closes straight after it, so by its turn the
   /// sender may be gone although the server applied the commit.
   receiveCommit(header: Uint8Array, headerEpoch: number, sender: Uint8Array, body: Uint8Array): Promise<void> {
-    let from: MemberView | undefined;
+    let arrival: Arrival;
     try {
-      from = arrivalOf(this.d.members(), sender).from;
+      arrival = arrivalOf(this.d.members(), sender);
     } catch {
       return Promise.resolve();
     }
-    return this.run(() => this.receiveCommitNow(header, headerEpoch, sender, body, from), undefined);
+    return this.run(() => this.receiveCommitNow(header, headerEpoch, sender, body, arrival), undefined);
   }
 
-  private async receiveCommitNow(header: Uint8Array, headerEpoch: number, sender: Uint8Array, body: Uint8Array, from: MemberView | undefined): Promise<void> {
+  private async receiveCommitNow(header: Uint8Array, headerEpoch: number, sender: Uint8Array, body: Uint8Array, arrival: Arrival): Promise<void> {
+    const { from } = arrival;
     const me = this.d.me()?.slice() ?? null;
     if (this.dead || !me) return;
     // The epoch is the one the signed header names; a separate one that
@@ -958,7 +961,7 @@ export class EvictCoordinator {
       // member it carries a wrap for. A departure of one of them is not cut
       // out by the re-root.
       const handedTo = [sender.slice(), ...tail.wraps.map((w) => w.p.slice())];
-      this.d.applyReRoot({ root: tail.root, way, keys, target: clear.target, targetKey, targetAbsent: targetKey !== null && !placed.targetListed, handedTo });
+      this.d.applyReRoot({ root: tail.root, way, keys, target: clear.target, targetKey, targetAbsent: targetKey !== null && !placed.targetListed, handedTo, listed: arrival.roster });
       handed = true;
     } finally {
       if (!handed) {

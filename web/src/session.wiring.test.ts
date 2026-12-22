@@ -224,7 +224,7 @@ async function reRoot(session: Session, keyring: Keyring, evictDeps: EvictDeps, 
   await session.coordinator.exclusive(async () => {
     const ok = await keyring.reroot(root, keys.contentKey, keys.chainKey);
     if (!ok) throw new Error("re-root refused");
-    evictDeps.applyReRoot({ root, way, keys, target: null, targetKey: null, handedTo: [] });
+    evictDeps.applyReRoot({ root, way, keys, target: null, targetKey: null, handedTo: [], listed: [] });
   });
 }
 

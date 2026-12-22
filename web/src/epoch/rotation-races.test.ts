@@ -114,7 +114,7 @@ class Hub {
   arrive(p: Peer): void {
     this.peers.push(p);
     const view = p.view();
-    for (const q of this.peers) if (q !== p) q.coord.memberJoined(view, true);
+    for (const q of this.peers) if (q !== p) q.coord.memberJoined(view);
   }
 
   /// A sealed frame from `from` opened under `epoch`'s key at every other
@@ -202,7 +202,7 @@ class Peer {
       // As session.applyReRoot does, from inside the task that re-rooted.
       applyReRoot: (r) => {
         this.applied.push(r);
-        this.coord.reRooted(r.targetKey, r.handedTo);
+        this.coord.reRooted(r.listed, r.handedTo);
       },
       prompt: () => {},
       state: () => {},
