@@ -432,23 +432,32 @@ describe("a tab does not answer what another member writes with a write of its o
       },
     });
     doc.setInitialContent("The quick brown fox.");
-    return { doc, sent };
+    /// As the page does: what is refused is dropped. Most of these are, by
+    /// `checkUpdate`, and what is let in must not be answered either.
+    const take = (update: Uint8Array) => {
+      try {
+        doc.applyRemote(wrapWithLengthAndPad(update));
+      } catch {
+        return;
+      }
+    };
+    return { doc, sent, take };
   }
   const settle = () => new Promise((r) => setTimeout(r, 20));
 
   it.each(HOSTILE)("%s", async (_name, evil) => {
-    const { doc, sent } = sending();
+    const { doc, sent, take } = sending();
     open(doc.ydoc);
     await settle();
     sent.length = 0;
-    for (let i = 0; i < 5; i++) doc.applyRemote(wrapWithLengthAndPad(written(doc.ydoc, evil)));
+    for (let i = 0; i < 5; i++) take(written(doc.ydoc, evil));
     await settle();
     expect(sent).toHaveLength(0);
     doc.destroy();
   });
 
   it("formatting that says nothing new, which Yjs tidies up on every tab by itself", async () => {
-    const { doc, sent } = sending();
+    const { doc, sent, take } = sending();
     open(doc.ydoc);
     await settle();
     sent.length = 0;
@@ -462,7 +471,7 @@ describe("a tab does not answer what another member writes with a write of its o
           new Y.Item(id, null, null, first, first && first.id, t, null, new Y.ContentFormat("bold", true as never)).integrate(tr, 0);
         }
       });
-      doc.applyRemote(wrapWithLengthAndPad(twice));
+      take(twice);
     }
     await settle();
     expect(sent).toHaveLength(0);
@@ -470,9 +479,9 @@ describe("a tab does not answer what another member writes with a write of its o
   });
 
   it("nor does joining a room that holds them", async () => {
-    const { doc, sent } = sending();
+    const { doc, sent, take } = sending();
     await settle();
-    for (const [, evil] of HOSTILE) doc.applyRemote(wrapWithLengthAndPad(written(doc.ydoc, evil)));
+    for (const [, evil] of HOSTILE) take(written(doc.ydoc, evil));
     sent.length = 0;
     open(doc.ydoc);
     await settle();

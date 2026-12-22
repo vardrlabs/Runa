@@ -1,6 +1,6 @@
 import * as Y from "yjs";
 import { LogCursor } from "./cursor";
-import { checkUpdate } from "./update-check";
+import { checkUpdate, DOCUMENT_TEXT } from "./update-check";
 
 export interface TransportLike {
   sendUpdate(plaintext: Uint8Array): Promise<void>;
@@ -86,7 +86,7 @@ export class RunaDoc {
   private applyingRemote = false;
 
   constructor(private opts: RunaDocOptions) {
-    this.text = this.ydoc.getText("content");
+    this.text = this.ydoc.getText(DOCUMENT_TEXT);
     this.ydoc.on("update", (update: Uint8Array, origin: unknown) => {
       if (origin === "remote" || origin === "snapshot" || this.applyingRemote) return;
       this.queue(update);
@@ -217,7 +217,8 @@ export class RunaDoc {
     }
   }
 
-  /// Throws for an update that cannot be read, and has then changed nothing.
+  /// Throws for an update that cannot be read or holds what RÚNA never writes,
+  /// and has then changed nothing.
   applyRemote(wrapped: Uint8Array): void {
     const update = unwrapLengthPrefix(wrapped);
     checkUpdate(update);

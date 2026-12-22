@@ -56,8 +56,30 @@ const UNREADABLE: [string, number[]][] = [
   ["a kind of entry there is not", [1, 1, 7, 0, 31, 0]],
 ];
 
-describe("an update Yjs cannot take in", () => {
-  it.each(UNREADABLE)("%s is refused whole, and everyone goes on as before", async (_name, bytes) => {
+/// Read by Yjs without trouble, and never written by RÚNA, whose document is
+/// one plain text. Each of these made the editor and the shared text disagree
+/// about where a character is, or the tabs about whether it is there.
+const FOREIGN: [string, number[]][] = [
+  ["an embedded object", [1, 1, 7, 0, 5, ...TEXT, 1, 49, 0]],
+  ["formatting", [1, 1, 7, 0, 6, ...TEXT, 1, 98, 4, 116, 114, 117, 101, 0]],
+  ["a nested text", [1, 1, 7, 0, 7, ...TEXT, 2, 0]],
+  ["a list of values", [1, 1, 7, 0, 8, ...TEXT, 1, 125, 1, 0]],
+  ["binary content", [1, 1, 7, 0, 3, ...TEXT, 1, 9, 0]],
+  ["text that belongs to another one", [1, 1, 7, 0, 4, 1, 5, 111, 116, 104, 101, 114, 1, 120, 0]],
+  ["text under a key", [1, 1, 7, 0, 36, ...TEXT, 1, 107, 1, 120, 0]],
+  ["text inside another entry", [1, 1, 7, 0, 4, 0, 9, 0, 1, 120, 0]],
+  ["entries removed from it altogether", [1, 1, 7, 0, 0, 3, 0]],
+];
+
+it("the cases of foreign content are ones Yjs takes in", () => {
+  for (const [name, bytes] of FOREIGN) {
+    expect(() => Y.applyUpdate(new Y.Doc(), Uint8Array.from(bytes)), name).not.toThrow();
+    expect(Y.decodeUpdate(Uint8Array.from(bytes)).structs, name).toHaveLength(1);
+  }
+});
+
+describe("an update Yjs cannot take in, or RÚNA never writes", () => {
+  it.each([...UNREADABLE, ...FOREIGN])("%s is refused whole, and everyone goes on as before", async (_name, bytes) => {
     const a = member();
     await a.type("hello");
     const b = member(a.sent[0]);
@@ -95,29 +117,32 @@ describe("an update Yjs cannot take in", () => {
 });
 
 describe("what members really send", () => {
-  it("is never refused: edits, formatting, nested content, merged, cut out and with gaps", () => {
+  it("is never refused: edits, undone and not, merged, cut out and with gaps", () => {
     let state = 5;
     const r = (n: number) => (state = (state * 48271) % 2147483647) % n;
     for (let round = 0; round < 60; round++) {
       const docs = [new Y.Doc(), new Y.Doc()];
       const updates: Uint8Array[] = [];
       for (const d of docs) d.on("update", (u: Uint8Array, origin: unknown) => origin !== "remote" && updates.push(u));
-      for (let i = 0; i < 30; i++) {
+      for (let i = 0; i < 40; i++) {
         const d = docs[r(2)];
         const t = d.getText("content");
         const at = r(t.length + 1);
-        const act = r(7);
-        if (act < 3) t.insert(at, ["a", "😀", "two words", "\n"][r(4)]);
-        else if (act === 3) t.delete(at, Math.min(r(4), t.length - at));
-        else if (act === 4) t.format(at, Math.min(r(4), t.length - at), { b: r(2) ? true : null });
-        else if (act === 5) t.insertEmbed(at, r(2) ? { a: 1 } : new Y.Map([["k", 1]]));
+        const act = r(6);
+        if (act < 3) t.insert(at, ["a", "😀", "two words", "\n", "\u0000"][r(5)]);
+        else if (act < 5) t.delete(at, Math.min(r(6), t.length - at));
         else Y.applyUpdate(d, Y.encodeStateAsUpdate(docs[r(2)]), "remote");
       }
       for (const u of updates) checkUpdate(u);
       for (const d of docs) checkUpdate(Y.encodeStateAsUpdate(d));
       checkUpdate(Y.mergeUpdates(updates));
-      checkUpdate(Y.mergeUpdates(updates.filter(() => r(2))));
+      const some = Y.mergeUpdates(updates.filter(() => r(2)));
+      checkUpdate(some);
       checkUpdate(Y.diffUpdate(Y.mergeUpdates(updates), Y.encodeStateVector(docs[0])));
+      // With entries still missing, a copy passes on what it has.
+      const partial = new Y.Doc();
+      Y.applyUpdate(partial, some);
+      checkUpdate(Y.encodeStateAsUpdate(partial));
     }
   });
 
@@ -140,6 +165,12 @@ describe("what members really send", () => {
       const u = Y.encodeStateAsUpdate(evil, r(3) ? Y.encodeStateVector(m.doc.ydoc) : undefined).slice();
       for (let i = 0; i < 1 + r(3); i++) u[r(u.length)] = r(256);
       m.take(u);
+      // All there is lies in the one text, which the editor rests on.
+      const listed = new Set<unknown>();
+      for (let item = m.doc.text._start; item; item = item.right) listed.add(item);
+      for (const structs of m.doc.ydoc.store.clients.values()) {
+        for (const item of structs) expect(listed.has(item), `round ${round}: ${u.join()}`).toBe(true);
+      }
       const told = m.told;
       let left = 0;
       m.doc.ydoc.on("update", () => (left += 1));

@@ -17,6 +17,12 @@ section, so this file is not documentation of the release, it is part of it.
   edits took such an update in halfway and then stopped reporting changes for
   good. RÚNA now reads the whole of every update before it touches the document,
   and drops one that can't be taken in completely.
+- **A room's document now takes in plain text and nothing else.** The same
+  library can also carry pictures, formatting and nested documents, which RÚNA
+  never writes, and a member with a changed client could send them anyway. 0.6.0
+  worked around several of these one by one, and some were left that could still
+  make your edits land on the wrong characters or not reach anybody. They are
+  now dropped before they get into the document.
 
 ## 0.6.0
 
