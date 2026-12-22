@@ -4,6 +4,20 @@ Newest first. The release workflow reads the section matching the tag and
 publishes it as the release notes, and refuses to build a tag that has no
 section, so this file is not documentation of the release, it is part of it.
 
+## Unreleased
+
+### Security
+
+- **One damaged update from a member could silently cut everyone in the room off
+  from each other.** Every tab kept working as if nothing had happened, but
+  nothing typed after that left it and nothing from anyone else showed, and no
+  warning came up. The server keeps updates for people who join later, so the
+  same happened to them. It took a member with a changed client and ten bytes,
+  and it is in every release from 0.2.0-rc.2 to 0.6.0. The library that merges
+  edits took such an update in halfway and then stopped reporting changes for
+  good. RÚNA now reads the whole of every update before it touches the document,
+  and drops one that can't be taken in completely.
+
 ## 0.6.0
 
 **Upgrading from 0.5.x: copy your documents out before the upgrade, because

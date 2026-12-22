@@ -1,5 +1,6 @@
 import * as Y from "yjs";
 import { LogCursor } from "./cursor";
+import { checkUpdate } from "./update-check";
 
 export interface TransportLike {
   sendUpdate(plaintext: Uint8Array): Promise<void>;
@@ -216,10 +217,13 @@ export class RunaDoc {
     }
   }
 
+  /// Throws for an update that cannot be read, and has then changed nothing.
   applyRemote(wrapped: Uint8Array): void {
+    const update = unwrapLengthPrefix(wrapped);
+    checkUpdate(update);
     this.applyingRemote = true;
     try {
-      Y.applyUpdate(this.ydoc, unwrapLengthPrefix(wrapped), "remote");
+      Y.applyUpdate(this.ydoc, update, "remote");
     } finally {
       this.applyingRemote = false;
     }
