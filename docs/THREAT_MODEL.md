@@ -267,6 +267,13 @@ its turn. A member whose own link needs more than half a second for each frame
 it is sent asks less often than that, and their large frames can wait longer
 while the flood lasts.
 
+Someone outside your room can't stop a removal in it by sharing your address.
+Checking the votes behind a removal or a link change takes the server some work,
+and what pays for it belongs to the connection that sends the change, not to its
+address. So a stranger in the same office or behind the same carrier can't use
+it up by sending bad ones in a room of their own. A change sent within seconds
+of joining can wait up to eight seconds for its turn.
+
 If that distinction matters for your use, the mitigation is the same as for
 every other A3 risk: run the server yourself. Nothing in the protocol can fix
 it, because a peer's identity has to arrive from somewhere, and on a first

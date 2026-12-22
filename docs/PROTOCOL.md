@@ -61,7 +61,7 @@ Encrypted body = `counter` (8 B BE) `||` AES-256-GCM output `||` tag (16 B).
 | 0x16 | **RESTART_TICKET** | S→C | JSON `{ticket}`, sent as the process stops; the connection is then closed with 1012; amendment I |
 | 0x17 | **PING** | C→S | JSON `{}`, only on a connection whose JOIN asked for `heartbeat`; amendment G |
 | 0x18 | **PONG** | S→C | JSON `{roster:[{peer_id,pubkey_b64,joined_at_seq,kx_pubkey?,kx_sig?}], older_root}`; amendments G, J, K |
-| 0x19 | **HELD** | S→C | JSON `{held_ms}`, only on a connection whose JOIN asked for `heartbeat`: a frame it sent is waiting for the room's budget; amendment G |
+| 0x19 | **HELD** | S→C | JSON `{held_ms}`, only on a connection whose JOIN asked for `heartbeat`: a frame it sent is waiting for the room's budget, or a commit for its signature checks; amendment G |
 | 0x20 | **EPOCH_KEY** | both | signed canonical-CBOR body holding one wrapped secret per recipient. The server reads only the header epoch; amendment J |
 | 0x23 | **EVICT_COMMIT** | both | a fixed binary clear part the server reads, then a signed CBOR tail it does not; amendment K |
 | 0x24 | **EVICT_REQUEST** / **EVICT_VOTE** / **EVICT_CANCEL** (0x25, 0x26) | both | encrypted canonical-CBOR payload, relayed like the SHRED frames; amendment K |
@@ -647,7 +647,8 @@ nowhere.
   more from that connection, so an ack, or the PONG for a PING sent behind
   that frame, waits too. Once a frame has been held for a second the server
   says so with HELD, and again every three seconds while the hold lasts.
-  `held_ms` is how long it has been held. HELD is written straight to the
+  `held_ms` is how long it has been held. The same goes for an EVICT_COMMIT
+  that waits for its signature checks (amendment K). HELD is written straight to the
   socket, is charged to no budget and is never queued, so it cannot fill a
   queue. It goes only to a connection that asked for `heartbeat`. A client
   then counts its ack and PING deadlines from the latest HELD instead of from
@@ -1323,9 +1324,18 @@ whose signing key has the digest the clear part names, as well as the named
 peer: none of them may vote, and none is in the cohort. Connections opened
 after the request neither vote nor are waited for, and a member of the cohort
 that has disconnected is no longer waited for. A commit that fails any of these
-costs no signature check. Each connection may then have at most 32 vote
-signatures checked a second, with a burst of 128, so that it can send a commit
-again after a step at once; a commit over that budget is dropped.
+costs no signature check. The signatures are then paid for from an allowance
+the connection earns by being in the room: four checks a second, none on
+joining, and at most 64 saved up, which is a full commit and the same one again
+after a step. A commit the allowance does not cover yet is not dropped. It
+waits, for eight seconds at most (32 votes from someone who has only just
+joined), its page is told with HELD (amendment G), and it goes through every
+check above again when its turn comes. Nothing here is shared between
+connections, so nobody can use up anyone else's allowance, whatever address
+they share, and connecting again only starts it from nothing (reviews of
+December 2026: a budget that came back full with each connection gave one
+address 1,600 checks a second, and a budget for the whole address let a
+stranger there stop every removal at it).
 
 The server then rebuilds each voter's statement from the clear part, with the
 target's peer id and key digest exactly as the clear part gives them, with the
