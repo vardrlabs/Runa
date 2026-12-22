@@ -41,6 +41,34 @@ function typedWordBits(length: number): number {
   return length === 3 ? 8 : 10;
 }
 
+/// What letters typed as words are worth by their number: one word, or, past
+/// what a word can hold, words typed without spaces.
+function lettersBits(length: number): number {
+  return length <= MAX_WORD ? typedWordBits(length) : length * GLUED_BITS_PER_LETTER;
+}
+
+/// Letters of a script without capitals (Japanese, Chinese, Korean, Arabic,
+/// Hebrew, Thai, Devanagari and others) with the marks written on them. In a
+/// cased script lower case is what makes a run of letters look like a word;
+/// here there is nothing to look at, so every run is taken for words. Through
+/// 0.5.6 each of these letters was priced as a random symbol, and one
+/// everyday phrase of ten of them passed.
+const CASELESS_CHAR = /^[\p{Lo}\p{Lm}\p{M}]$/u;
+const CASELESS_RUN = /^(?=.*\p{Lo})[\p{Lo}\p{Lm}\p{M}]+$/u;
+
+/// The same text with every decimal digit of another script as the ASCII
+/// one, so runs, years and keyboard walks are seen whatever the digits look
+/// like. Unicode lays each script's digits out in order from zero, and sets
+/// that touch are whole tens.
+function asciiDigits(text: string): string {
+  return text.replace(/(?![0-9])\p{Nd}/gu, (d) => {
+    const at = d.codePointAt(0)!;
+    let zero = at;
+    while (/^\p{Nd}$/u.test(String.fromCodePoint(zero - 1))) zero -= 1;
+    return String((at - zero) % 10);
+  });
+}
+
 /// Words passwords are built from. A short list of the commonest, not a
 /// dictionary: it is what lets "Summer2024!", "P@ssw0rd!" and "Tr0ub4dor&3"
 /// (the last from a well-known comic about passwords) be seen for what they
@@ -313,6 +341,15 @@ function tokenBits(raw: string[], charBits: number, memo: Map<string, number>): 
         if (j + 1 - i >= 3) relax(j + 1, here + Math.log2(47) + Math.log2(j + 1 - i) + 2 * turns + (shift ? 1 : 0));
       }
     }
+    // Letters of a script without capitals, up to where the run ends: worth
+    // what words of that length are. One or two of them beside other
+    // characters are worth a three-letter word, or a random character each if
+    // that is less, and not nothing, as a lone word that short would be.
+    if (CASELESS_CHAR.test(chars[i]) && !(i > 0 && CASELESS_CHAR.test(chars[i - 1]))) {
+      let j = i;
+      while (j < n && CASELESS_CHAR.test(chars[j])) j++;
+      if (CASELESS_RUN.test(chars.slice(i, j).join(""))) relax(j, here + lettersBits(Math.max(3, j - i)));
+    }
     // Digits: a year, or a number, worth what its digits are worth alone.
     if (/^[0-9]$/.test(lower[i])) {
       let j = i;
@@ -354,10 +391,11 @@ function tokenBits(raw: string[], charBits: number, memo: Map<string, number>): 
 }
 
 /// Whether a token looks like a word someone typed: letters only, in lower
-/// case, with a capital first letter, or in capitals. Letters in random case
-/// are scored as random characters instead.
+/// case, with a capital first letter, or in capitals, or letters of a script
+/// that has no capitals. Letters in random case are scored as random
+/// characters instead.
 function wordShaped(token: string): boolean {
-  return /^\p{Ll}+$/u.test(token) || /^\p{Lu}\p{Ll}*$/u.test(token) || /^\p{Lu}+$/u.test(token);
+  return CASELESS_RUN.test(token) || /^\p{Ll}+$/u.test(token) || /^\p{Lu}\p{Ll}*$/u.test(token) || /^\p{Lu}+$/u.test(token);
 }
 
 /// Whether letters could be an English word by their vowels (a, e, i, o, u
@@ -370,6 +408,14 @@ function hasVowel(word: string): boolean {
   if (/\P{ASCII}/u.test(word)) return true;
   const vowels = (word.match(/[aeiouy]/gi) ?? []).length;
   return vowels > 0 && (word.length <= 8 || 5 * vowels >= word.length);
+}
+
+/// Whether a piece of a passphrase pulled apart is taken for a word: three
+/// letters or more with vowels, a common short word, or any letters of a
+/// script without capitals, where one and two are often whole words.
+function couldBeWord(piece: string): boolean {
+  if (CASELESS_RUN.test(piece)) return true;
+  return Array.from(piece).length >= 3 ? hasVowel(piece) : SHORT_WORDS.has(piece.toLowerCase());
 }
 
 /// The fewest Generate-list words that make up `low` exactly, or null.
@@ -419,7 +465,7 @@ class Phrase {
     if (/^[a-zA-Z]+$/.test(token) && LIST.has(low)) return LIST_WORD_BITS + caseBits(chars);
     const whole = this.dp(chars);
     let cost = whole;
-    const wordLike = !this.apart || (chars.length >= 3 ? hasVowel(token) : SHORT_WORDS.has(low));
+    const wordLike = !this.apart || couldBeWord(token);
     if (wordShaped(token) && wordLike) {
       const letters = chars.length;
       const caps = caseBits(chars);
@@ -430,7 +476,7 @@ class Phrase {
         // worth what they are; anything else is about a dictionary word for
         // every five letters, not a random letter each.
         const listed = listWordCount(low);
-        const glued = listed !== null ? listed * LIST_WORD_BITS : letters * GLUED_BITS_PER_LETTER;
+        const glued = listed !== null ? listed * LIST_WORD_BITS : lettersBits(letters);
         cost = Math.min(cost, glued + caps);
       }
     }
@@ -513,10 +559,9 @@ function pulledApart(trimmed: string): { tokens: string[]; bits: number } | null
   // single character beside at least one word ("Butterfly2024!x"), or up to
   // three characters beside at least two ("John_F_Kennedy_1963"). A random
   // password usually leaves more than that, and keeps its first score.
-  const isWord = (t: string) =>
-    wordShaped(t) && (Array.from(t).length >= 3 ? hasVowel(t) : SHORT_WORDS.has(t.toLowerCase()));
+  const isWord = (t: string) => wordShaped(t) && couldBeWord(t);
   const stray = tokens.filter((t) => !(/^\p{N}+$/u.test(t) || isWord(t)));
-  const longWords = tokens.filter((t) => Array.from(t).length >= 3 && isWord(t)).length;
+  const longWords = tokens.filter((t) => (Array.from(t).length >= 3 || CASELESS_RUN.test(t)) && isWord(t)).length;
   if (longWords === 0 || stray.length > 1) return null;
   if (stray.length === 1) {
     const len = Array.from(stray[0]).length;
@@ -540,8 +585,8 @@ export interface PassphraseVerdict {
 /// a QWERTY keyboard and two of them woven together, years, repetition, a word
 /// that only extends another in the same phrase, and words joined by marks,
 /// underscores, capitals or digits instead of spaces. A word of letters it does
-/// not know is taken to be a dictionary word; anything else it does not
-/// recognise is scored as random characters. It stops the patterns people
+/// not know is taken to be a dictionary word, and so is a run of letters from a
+/// script without capitals; anything else it does not recognise is scored as random characters. It stops the patterns people
 /// reach for; it cannot promise a typed passphrase is as strong as it scores.
 export function estimatePassphrase(passphrase: string): PassphraseVerdict {
   const typed = passphrase.trim().slice(0, MAX_INPUT);
@@ -551,8 +596,8 @@ export function estimatePassphrase(passphrase: string): PassphraseVerdict {
   // also expands some single characters into many ("ﷺ" into eighteen), which
   // must not buy eighteen characters' worth of bits.
   const folded = passphrase.normalize("NFKC").trim().slice(0, MAX_INPUT);
-  let bits = scoreText(typed);
-  if (folded !== typed) bits = Math.min(bits, scoreText(folded));
+  let bits = scoreText(asciiDigits(typed));
+  if (folded !== typed) bits = Math.min(bits, scoreText(asciiDigits(folded)));
 
   const tokens = typed.length ? typed.split(/[\s-]+/).filter(Boolean) : [];
   const dicewareWords =

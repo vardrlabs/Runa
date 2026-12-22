@@ -424,6 +424,76 @@ describe("second review of the rewritten check", () => {
   });
 });
 
+describe("scripts without capitals, and digits outside ASCII", () => {
+  // Each letter used to be priced as a random symbol, about five bits, so one
+  // everyday phrase of ten characters passed.
+  const CASELESS = [
+    "ありがとうございます",
+    "おはようございます",
+    "안녕하세요반갑습니다",
+    "ضصثقفغعهخح",
+    "كلمةالسرسرية",
+    "السلام عليكم ورحمة",
+    "שלוםעולםשלי",
+    "नमस्तेदुनिया",
+    "สวัสดีครับ",
+    "你好世界欢迎光临",
+    "一二三四五六七八九十",
+  ];
+
+  it("refuses everyday phrases and keyboard rows, alone or dressed up with marks and digits", () => {
+    for (const p of CASELESS) {
+      for (const dressed of [p, p + "!", p + "2024!", "2024" + p, p + p, `"${p}"`, "hello" + p]) {
+        expect(estimatePassphrase(dressed).ok, dressed).toBe(false);
+      }
+    }
+    for (const p of ["你好_世界_欢迎_光临", "你好・世界・欢迎・光临", "日本2024日本東京!!"]) expect(estimatePassphrase(p).ok, p).toBe(false);
+  });
+
+  it("prices a run of such letters as a lower-case word of the same length, never higher", () => {
+    // Letters with no word or pattern in them, so the length alone decides.
+    const latin = "xqzvjkwpfmlqzrtyvbnkwpqzjvbmxkqwztpfhg";
+    const kana = "ぬきそめらひとちかわねむふまてゆすろこけやおつうれあにへみいせさしはりなほん";
+    for (let n = 3; n <= latin.length; n++) {
+      const one = estimatePassphrase(kana.slice(0, n)).bits;
+      expect(one, `${n} letters`).toBeLessThanOrEqual(estimatePassphrase(latin.slice(0, n)).bits);
+      expect(one, `${n} letters`).toBeGreaterThan(0);
+    }
+    expect(estimatePassphrase(kana.slice(0, 34)).ok).toBe(true);
+  });
+
+  it("accepts five words of a phrase, as it does in English", () => {
+    for (const p of ["たいよう さくらんぼ みずうみ ゆきだるま はちみつ", "ياسمين مصباح نافذة برتقال سفينة"]) {
+      expect(estimatePassphrase(p).ok, p).toBe(true);
+    }
+  });
+
+  it("reads any script's digits as the ASCII ones: runs, years, repeats and keyboard walks included", () => {
+    const zeros = [0x0660, 0x06f0, 0x0966, 0x0e50, 0x17e0, 0xff10, 0x1d7ce, 0x1d7d8, 0x1fbf0];
+    for (const ascii of ["1234567890", "9876543210", "2024", "11112222", "3141592653", "Butterfly2024!", "qwerty123", "1qaz2wsx3edc", "8302957164027395"]) {
+      for (const zero of zeros) {
+        const p = ascii.replace(/[0-9]/g, (d) => String.fromCodePoint(zero + Number(d)));
+        expect(estimatePassphrase(p).bits, p).toBe(estimatePassphrase(ascii).bits);
+        expect(estimatePassphrase(p).ok, p).toBe(estimatePassphrase(ascii).ok);
+      }
+    }
+  });
+
+  it("answers in bounded time for long runs of them", () => {
+    const inputs = ["あ".repeat(4096), "あいうえお1".repeat(700), "\u0661\u0662\u0665".repeat(1400), "नमस्ते ".repeat(600)];
+    for (const p of inputs) {
+      estimatePassphrase(p + "x"); // warm up
+      let fastest = Infinity;
+      for (let run = 0; run < 3; run++) {
+        const t0 = performance.now();
+        estimatePassphrase(p);
+        fastest = Math.min(fastest, performance.now() - t0);
+      }
+      expect(fastest).toBeLessThan(300);
+    }
+  });
+});
+
 describe("a passphrase a person can type back", () => {
   it("accepts ordinary passphrases, other scripts included", () => {
     for (const p of ["violet harbour copper lantern meadow quartz", "correct-horse-battery-staple-42!", "Ünïcödé wörds hère ok", "日本語のパスフレーズ"]) {

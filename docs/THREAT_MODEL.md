@@ -654,14 +654,18 @@ The estimate is a heuristic, not a measurement, and it errs low. It reads
 full-width and other compatibility forms as the ordinary characters (Unicode
 NFKC), for the estimate only, and keeps the lower of that score and the score
 of the passphrase as typed, since NFKC also expands some single characters
-into many; the key is derived from the passphrase exactly as typed. It splits the passphrase into words at spaces and hyphens. A word
+into many; the key is derived from the passphrase exactly as typed. It reads
+the digits of every script as the ASCII ones, for the estimate only too. It splits the passphrase into words at spaces and hyphens. A word
 from the 2048-word list Generate draws from is worth 11 bits, so five
 different ones, which is what Generate makes, score 55 and always pass. A word
 repeated counts once. A word of letters in one case, or with only its first
 letter a capital, is taken to be a dictionary word: nothing under three
 letters, 8 bits at three letters, 10 from four to twelve. Longer than that, it
 is taken to be words typed without spaces: Generate's words where it is made
-of them, and otherwise 1.5 bits a letter, about what English text carries.
+of them, and otherwise 1.5 bits a letter, about what English text carries. A
+run of letters from a script without capitals (Japanese, Chinese, Korean,
+Arabic, Hebrew, Thai, Devanagari and others) is priced the same way by its
+length, wherever it stands in the passphrase.
 Anything else is described as the cheapest run of pieces it can find, each
 priced by what it is: a random character from the classes the passphrase
 uses, a known word (the Generate list, a short list of about 115 common
@@ -707,6 +711,14 @@ What it still cannot see:
   characters, and so are letters from another script that only look like
   Latin ones (a Cyrillic a in Pаssw0rd), which NFKC does not fold.
 - Digits that are well known (3141592653) are scored as random digits.
+- For scripts without capitals it knows no words, no names and no keyboard
+  rows, only how long a run of letters is. Several everyday words in such a
+  script, with spaces between them, pass from about five words of four letters
+  each, as they do in English, and a well-known sentence written without
+  spaces passes from about 34 characters. It also cannot tell that a
+  character of Chinese or Japanese carries more than a letter does, so it
+  refuses random ones that would be strong enough. Through 0.5.6 every such
+  letter counted as a random symbol, and one everyday phrase of ten passed.
 - A word on the Generate list is worth 11 bits wherever it stands, so that
   Generate's own phrases pass however they are joined. Eleven of its words
   are also common password words (password, google, winter, family and
