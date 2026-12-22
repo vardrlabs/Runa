@@ -6,6 +6,9 @@
 #   ./scripts/rollback-oracle.sh            # stop RUNA, leave Caddy alone
 #   ./scripts/rollback-oracle.sh --full     # also remove the Caddy vhost
 #
+# This takes RUNA off the box. To put the previous version back instead, run
+# ./scripts/deploy-oracle.sh rollback
+#
 set -euo pipefail
 
 # ── Target. No defaults for the host: guessing wrong deploys onto the wrong
@@ -15,7 +18,11 @@ BOX_IP=${RUNA_BOX_IP:?set RUNA_BOX_IP, the instance public IP}
 SSH_USER=${RUNA_SSH_USER:-ubuntu}
 SSH_KEY=${RUNA_SSH_KEY:-$HOME/.ssh/id_ed25519}
 FULL=0
-[ "${1:-}" = "--full" ] && FULL=1
+case "${1:-}" in
+  "") ;;
+  --full) FULL=1 ;;
+  *) echo "usage: $0 [--full]   (to go back one version: ./scripts/deploy-oracle.sh rollback)" >&2; exit 2 ;;
+esac
 
 SSH="ssh -i $SSH_KEY ${SSH_USER}@${BOX_IP}"
 
@@ -54,5 +61,6 @@ if [ -n "${RUNA_NEIGHBOUR_URL:-}" ]; then
   echo "  $RUNA_NEIGHBOUR_URL -> $CODE"
 fi
 echo
-echo "Done. Assets remain at /opt/runa and the binary at /usr/local/bin/runa-server;"
-echo "remove them by hand if you want the box clean. DNS record is untouched."
+echo "Done. Assets remain at /opt/runa, the version before at /opt/runa.previous and"
+echo "the binary at /usr/local/bin/runa-server; remove them by hand if you want the"
+echo "box clean. DNS record is untouched."

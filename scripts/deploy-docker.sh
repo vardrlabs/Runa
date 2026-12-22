@@ -21,12 +21,18 @@ SSH_USER=${RUNA_SSH_USER:-ubuntu}
 SSH_KEY=${RUNA_SSH_KEY:-$HOME/.ssh/id_ed25519}
 
 # Sizing. Container memory and the RUNA_* ceilings must move together:
-#   peak ~= 25 MB + 1.4 x LOG_MB + CONNECTIONS x (QUEUE_KB + 3 x 1 MiB frame
-#           + 2 x 64 KB kernel receive queue + 2 x 64 KB send queue) + ~32 MB
+#   peak ~= 25 MB + 40 MB rate-limiter tables + 16 MB file threads' stacks
+#           + 1.05 x LOG_MB
+#           + CONNECTIONS x (QUEUE_KB + 4 x (1 MiB frame + 8 KB)
+#                            + 2 x (1 MiB frame + 24 KB)
+#                            + 2 x 64 KB receive buffer + 2 x 64 KB send buffer)
 #           + 160 B x max(64 x ROOMS, 65536) records of ended rooms (~10 MB)
-#           + 544 KB x RUNA_MAX_HTTP_CONNECTIONS HTTP places (48 in the container,
+#           + 544 KB x RUNA_MAX_HTTP_CONNECTIONS HTTP places (32 in the container,
 #             set by the Dockerfile; this script passes no value of its own)
 # The queue is never less than two frames (2048 KB), whatever QUEUE_KB says.
+# These defaults come to 1927 MB. The server prints its own figure at boot as
+# worst_case_mib, and an error if it is over MEM. docs/DEPLOY.md, Sizing,
+# explains the terms.
 MEM=${RUNA_MEM:-2g}
 LOG_MB=${RUNA_LOG_MB:-400}
 MAX_ROOMS=${RUNA_ROOMS:-512}
@@ -149,9 +155,13 @@ $SSH "RUNA_HOST=$HOST bash -euo pipefail -s" <<'REMOTE'
 
   # Being in the file is not the same as being in the running config: Caddy's
   # reload goes through its admin API and can no-op silently.
+  # Captured first and matched without a pipe: under pipefail, `grep -q` stops
+  # reading at the first match, curl dies of SIGPIPE on a long config, and the
+  # test reads as false, which here restarts Caddy for every site on the box.
   vhost_is_live() {
-    curl -sf --max-time 3 http://127.0.0.1:2019/config/ 2>/dev/null \
-      | grep -q "$RUNA_HOST"
+    local live
+    live=$(curl -sf --max-time 3 http://127.0.0.1:2019/config/ 2>/dev/null || true)
+    case "$live" in *"$RUNA_HOST"*) return 0 ;; *) return 1 ;; esac
   }
 
   if sudo grep -q "^${RUNA_HOST}[[:space:]]*{" "$CADDYFILE"; then
@@ -203,9 +213,11 @@ done
         Check: sudo journalctl -u caddy --since '5 min ago' | tail -30"
 ok "https://$HOST/ serves 200"
 
-curl -s --max-time 5 "https://$HOST/version" | grep -q "$COMMIT" \
-  && ok "/version reports the deployed commit" \
-  || warn "/version does not report $COMMIT"
+VERSION="$(curl -s --max-time 5 --retry 4 --retry-delay 2 "https://$HOST/version" || true)"
+case "$VERSION" in
+  *"\"commit\":\"$COMMIT\""*) ok "/version reports the deployed commit" ;;
+  *) die "https://$HOST/version does not report $COMMIT: ${VERSION:-no answer}" ;;
+esac
 
 if [ -n "${RUNA_NEIGHBOUR_URL:-}" ]; then
   N="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$RUNA_NEIGHBOUR_URL" || true)"

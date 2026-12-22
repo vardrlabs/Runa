@@ -67,6 +67,23 @@ async fn run(hardening: memguard::HardeningReport) -> Result<()> {
          across all rooms, and clients cannot make the process hold more than \
          worst_case_mib; set RUNA_MAX_TOTAL_LOG_MB and RUNA_MAX_CONNECTIONS to fit the host"
     );
+    // The unit or the container caps this process on its own, from another
+    // file, and the two drift apart: a kept runa.env can allow far more than
+    // the cap. The kernel then stops the process with every document in it.
+    if let Some(limit) = runa_server::cgroup::memory_limit() {
+        let worst = cfg.worst_case_bytes();
+        if worst > limit.bytes {
+            tracing::error!(
+                worst_case_mib = worst / (1024 * 1024),
+                limit_mib = limit.bytes / (1024 * 1024),
+                limit_from = limit.file,
+                "the memory limit this process runs under is lower than worst_case_mib, so clients can get it \
+                 throttled or killed, and a killed process loses every open document: lower \
+                 RUNA_MAX_CONNECTIONS or RUNA_MAX_TOTAL_LOG_MB, or raise the limit (MemoryHigh and MemoryMax \
+                 in the unit, --memory for a container)"
+            );
+        }
+    }
 
     tokio::spawn(runa_server::runar::scheduler::run_scheduler(
         state.rooms.clone(),

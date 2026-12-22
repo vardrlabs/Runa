@@ -50,8 +50,9 @@ from anywhere else.
 It is offered as a convenience and it is not special: it runs the same code in
 this repository, and you can confirm which commit by visiting
 [`/version`](https://runa.vardrlabs.com/version). Rooms there are subject to
-the same rules as anywhere else — they live in RAM, they die on restart, and
-nobody including us can read them.
+the same rules as anywhere else. They live in RAM and nowhere else, a planned
+restart hands them over from their members' own copies while a crash ends them,
+and nobody can read them without the link, me included.
 
 If what you are writing genuinely matters, run your own. That is the entire
 point of the project, and the next section takes about five minutes.
@@ -663,7 +664,7 @@ at startup:
 resource ceiling: retained ciphertext will not exceed max_total_log_mib across
 all rooms, and clients cannot make the process hold more than worst_case_mib
 max_rooms=512 max_log_mib_per_room=32 max_total_log_mib=512 ...
-max_connections=1024 max_queue_kib_per_conn=4096 worst_case_mib=8299
+max_connections=1024 max_queue_kib_per_conn=4096 worst_case_mib=11272
 ```
 
 That last figure is the closed form below, worked out for the values the
@@ -719,53 +720,58 @@ Sizing for a small shared VM — say 1 GB, with other services on it:
 
 ```sh
 RUNA_MAX_TOTAL_LOG_MB=128 RUNA_MAX_ROOMS=64 RUNA_MAX_PEERS=16 \
-RUNA_MAX_CONNECTIONS=96 RUNA_MAX_QUEUE_KB=2048 \
+RUNA_MAX_CONNECTIONS=64 RUNA_MAX_QUEUE_KB=2048 \
 RUNA_TRUSTED_PROXY=1 RUNA_BIND=127.0.0.1:3000 RUNA_DIST=web/dist \
   ./runa-server
 ```
 
-That works out to roughly `25 + 179 + 506 + 32 + 10 + 68 ≈ 820 MB` worst
-case, the last two terms being the records of ended rooms (never fewer than
-65,536 of them) and 128 HTTP connections on the one listener. The
-connection term dominates once `RUNA_MAX_FRAME` is 1 MiB, because each
-connection may hold a queue of at least two frames and three more frames of
-buffers in the websocket layer. Drop `RUNA_MAX_CONNECTIONS` rather than
-`RUNA_MAX_QUEUE_KB`: a queue setting under two frames is raised to two frames
-anyway.
+That works out to `81 + 134 + 533 + 10 + 68 ≈ 826 MB` worst case: what the
+process needs before anyone connects, the history, the 64 websockets, the
+records of ended rooms (never fewer than 65,536 of them) and 128 HTTP
+connections on the one listener. The connection term dominates once
+`RUNA_MAX_FRAME` is 1 MiB, because each connection may hold a queue of at least
+two frames and the websocket layer's own three buffers. Drop
+`RUNA_MAX_CONNECTIONS` rather than `RUNA_MAX_QUEUE_KB`: a queue setting under
+two frames is raised to two frames anyway.
 
 The worst case has a closed form, which is the point of the last two:
 
 ```
 peak ≈ 25 MB baseline
-     + 1.4 × RUNA_MAX_TOTAL_LOG_MB      (entry overhead and allocator slack)
-     + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB + 3 × RUNA_MAX_FRAME
+     + 40 MB rate-limiter tables, every one full
+     + 16 MB stacks of the eight threads that read files
+     + 1.05 × RUNA_MAX_TOTAL_LOG_MB      (the allocator's slack)
+     + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB
+                               + 4 × (RUNA_MAX_FRAME + 8 KB) + 2 × (RUNA_MAX_FRAME + 24 KB)
                                + 2 × RUNA_SOCKET_RCVBUF_KB + 2 × RUNA_SOCKET_SNDBUF_KB)
-     + ~32 MB rate-limiter tables, fully saturated
      + 160 B × max(64 × RUNA_MAX_ROOMS, 65,536)   (records of ended rooms)
      + 544 KB × RUNA_MAX_HTTP_CONNECTIONS × listeners   (2 with RUNA_ONION_BIND)
 ```
 
-The 1.4 factor is because the budget counts frame bytes; each log entry also
-carries a 56-byte record and its own allocation. Frames queued for a peer that
-has stopped reading are *not* retained history, so nothing else accounts for
-them, hence the per-connection byte cap rather than a frame count. Use the
-queue size after its floor of two frames. Two of the three frames beside it
-are what a connection can hold inbound before the server sees a message: the
-websocket layer assembles a fragmented message, and reserves the next
-fragment's buffer as soon as its header arrives, each up to a little over
-`RUNA_MAX_FRAME`. The third is the websocket layer's write buffer, which it
-empties but never shrinks, so it stays as large as the largest frame the
-connection has been sent. A joined connection that completes no message for
-three minutes is closed with 4015, and one that has not taken a frame the
-server is writing to it within three minutes is dropped without a close
-frame, so nobody can sit on those bytes indefinitely (the page sends a presence update every 10 seconds and
-pings every 15). A log replay for a member who has just
-joined reads the log as the queue drains, so it holds nothing beyond the
-queue. The last term is the record the server keeps of every room it ends,
-for fifteen minutes, so a restart ticket cannot bring the room back. Live
-rooms and records together are capped at 64 for each room `RUNA_MAX_ROOMS`
-allows, and never fewer than 65,536, and a new room is refused at the cap
-rather than a record forgotten early: about 10 MB at the defaults.
+The history budget counts what each entry really costs, 176 bytes beside its
+frame for its record and its allocations, so only the allocator's slack comes
+on top. Frames queued for a peer that has stopped reading are *not* retained
+history, so nothing else accounts for them, hence the per-connection byte cap
+rather than a frame count. Use the queue size after its floor of two frames.
+The six frames beside it are the websocket layer's three buffers: one it reads
+into, one it assembles a fragmented message in, and one it writes from. They
+grow by doubling and never shrink, so each counts twice the most it may hold.
+A joined connection that completes no message for three minutes is closed with
+4015, and one that has not taken a frame the server is writing to it within
+three minutes is dropped without a close frame, so nobody can sit on those
+bytes indefinitely (the page sends a presence update every 10 seconds and
+pings every 15). A log replay for a member who has just joined reads the log
+as the queue drains, so it holds nothing beyond the queue. The record of a
+room the server ended is kept for fifteen minutes, so a restart ticket cannot
+bring the room back. Live rooms and records together are capped at 64 for each
+room `RUNA_MAX_ROOMS` allows, and never fewer than 65,536, and a new room is
+refused at the cap rather than a record forgotten early: about 10 MB at the
+defaults.
+
+A setting that isn't a plain whole number is ignored, with an error in the log
+that names it. On Linux the server also compares its worst case with the memory
+limit it runs under (the unit's or the container's) and logs an error if it
+doesn't fit.
 
 > On Linux the server calls `mlockall(MCL_CURRENT | MCL_FUTURE)` so key
 > material cannot reach swap. It needs a raised `RLIMIT_MEMLOCK` (or
@@ -816,7 +822,17 @@ runa.example.com {
     tls {
         protocols tls1.3 tls1.3
     }
-    reverse_proxy 127.0.0.1:3000
+    # RÚNA takes at most 80 KiB, so Caddy can refuse anything larger.
+    request_body /api/* {
+        max_size 96KB
+    }
+    reverse_proxy 127.0.0.1:3000 {
+        transport http {
+            # RÚNA closes an idle connection after 10 seconds. Caddy has to
+            # let go of it first, or a visitor's request can get a 502.
+            keepalive 5s
+        }
+    }
 }
 ```
 

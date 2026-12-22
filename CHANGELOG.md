@@ -10,11 +10,14 @@ section, so this file is not documentation of the release, it is part of it.
 rooms that are open may not carry over this one time.** A room that is open
 at a restart normally comes back on the new process empty, and the tabs of
 the people in it fill it again from their own copies. At this upgrade that
-can't happen. 0.6.0 turns away every tab that was opened before it, because
-such a page doesn't understand how the new server tells it its edit is
+can't happen. 0.6.0 turns away every tab that was opened on 0.5.0 to 0.5.6,
+because such a page doesn't understand how the new server tells it its edit is
 waiting its turn, and would give up on the connection and lose its place in
 a vote. Those tabs hold the only copy of each open document, so a room that
-carries over comes back empty. And the restart that installs 0.6.0 is still
+carries over comes back empty. (A tab still open from 0.2.0 to 0.4.0, so from
+before 8 October, is let in, because nothing in the way it joins tells the
+server its age. It can't vote on a removal or be handed a new key, so reload
+it too.) And the restart that installs 0.6.0 is still
 run by the 0.5.6 server, which has the restart flaws this release fixes: a
 tab that reconnects at the wrong moment loses its restart ticket and is told
 the room is gone, which takes the text off its screen. So at this one
@@ -26,14 +29,14 @@ not only what you typed recently. If a tab is still open afterwards, do the
 same as soon as it shows its notice. A tab opened since 0.5.6 says "RÚNA was
 updated while this tab was open, so this tab can no longer send your edits.
 Copy anything you need from it, and the room's link, then reload this tab."
-A tab from 0.5.5 or earlier says "This room is full and your latest edits
+A tab from 0.5.0 to 0.5.5 says "This room is full and your latest edits
 did not reach anyone. Copy your work out and start a new room." instead;
 the room isn't full, but copying everything out is still the right thing to
 do. Then reload the tab, and have one person paste the document back into
 the room. Every paste is kept, so if several people paste it, it appears
 several times. If the reloaded tab says the room is gone, make a new room and
 paste it there. Do this before the room's idle time runs out: a tab from
-0.5.5 or earlier keeps counting the room's idle time while it is turned away,
+0.5.0 to 0.5.5 keeps counting the room's idle time while it is turned away,
 and when the time is up it clears itself, and the last copy with it. In a
 Highest-security room keep the link before you reload, because the tab is
 the only place that holds the room's key.
@@ -63,8 +66,10 @@ under the fixed handover.
   doesn't open. Everyday rooms keep their promise that the link opens them
   later, so they do not rotate on a departure. The design and its limits are in
   `docs/THREAT_MODEL.md` and `docs/PROTOCOL.md` amendment J. A tab still running
-  an earlier version can't be handed the new key; this server turns such tabs
-  away in any case, as the note at the top of this release says.
+  an earlier version can't be handed the new key. This server turns tabs from
+  0.5.0 to 0.5.6 away in any case, as the note at the top of this release says;
+  one from before 0.5.0 has to be reloaded to read what is written after a key
+  change.
 - **People can be removed from a room, and a room's link can be changed.**
   Everyone else in the room has to agree, and any one of them can refuse; the
   server checks that everyone agreed too. The person being removed isn't asked.
@@ -137,6 +142,37 @@ under the fixed handover.
   now captures the output and matches it without a pipe. The same shape was
   removed from the running-config check and the Tor key check, where it had
   not caused a failure.
+- **A deploy with the onion service on no longer cuts onion visitors off just
+  before the restart.** `deploy-oracle.sh` restarted tor every time, seconds
+  before it restarted RÚNA. That closed every onion visitor's connection, so
+  the server saw nobody connected, stopped without its countdown and handed out
+  no tickets, and a room with only onion visitors in it was gone afterwards.
+  The deploy now leaves tor alone when its configuration hasn't changed, and
+  reloads it, which keeps circuits, when it has. An upgrade of the tor package
+  still restarts it, and after one the deploy waits a few minutes at most for
+  the onion service to answer again before it goes on.
+- **A tab that outlives a deploy can still load the rest of itself.** The page
+  loads some of its files only when they're needed, such as the PDF export,
+  and a deploy deleted the old version's files up to 75 seconds before the
+  restart. A page opened in that time was blank, and a tab that came through
+  the restart could never load what it hadn't loaded yet. The deploy now swaps
+  the files right before the restart and goes on serving the previous version's
+  beside the new ones until the deploy after.
+- **A deploy can be undone.** `deploy-oracle.sh rollback` puts the previous
+  binary, bundle and unit back and restarts. The deploy keeps that copy before
+  it changes anything, and replaces it only once the version after it has
+  answered, so a failed deploy never costs the last version that worked.
+- **The deploy says so when it went wrong.** A server that answered with
+  another commit or bundle was only a warning, and the script still said
+  DEPLOYED. It now fails. Its check for client addresses in Caddy's log warned
+  on every clean box and passed when it couldn't read the log; both are fixed.
+- **A setting the server can't read is no longer ignored in silence.**
+  `RUNA_MAX_CONNECTIONS=168 # was 256` in `runa.env` reaches the server with
+  the comment in it, because that is how systemd reads the file. The server
+  dropped the value and ran with its default of 1024 connections, and nothing
+  said so. It now logs an error that names the setting. The deploy's own check
+  of that file reads it the way the server does, and a test holds the two to
+  the same figure.
 - **A join could in principle lock up the server.** The server built its reply
   to a join while holding the room log's read lock and asking for it twice
   more in the same statement. Rust's standard lock makes a new reader wait
@@ -477,8 +513,9 @@ under the fixed handover.
   parts sent by the same connection. A tab from 0.5.6 or earlier sent only
   the parts it had left after a reconnect, which this version can't piece
   together, but this server turns such tabs away (see the note at the top of
-  this release), so every tab in a room sends every part again when it
-  reconnects, and its pastes arrive.
+  this release). Tabs from before 0.5.0 never sent an update in parts. So every
+  tab that does sends every part again when it reconnects, and its pastes
+  arrive.
 - **Requests to the API are held to a size and a deadline.** A request body
   can now be at most 80 KiB, which still fits the largest restart ticket, and
   once its headers are in, every `/api` request has ten seconds for its body to
@@ -542,14 +579,11 @@ under the fixed handover.
   than 64 streams at once. Behind Caddy, where every connection comes from
   Caddy, a client is its forwarded address and what counts is its requests in
   flight. The memory ceiling in `deploy/runa.env`, `docs/DEPLOY.md` and the
-  server's `worst_case_mib` now counts these connections, measured on Linux
-  with the kernel's buffers included, at 416 KB a place. To make room for
-  them under `MemoryHigh=1700M`, the shipped values allow 168 websockets
-  (`RUNA_MAX_CONNECTIONS`) and 42 from one address, where they would
-  otherwise have allowed 200 and 50; the memory ceiling entry below has the
-  whole sum. A box that kept an older `runa.env` needs those two lines
-  changed by hand, and the deploy warns about it. The write limit and the
-  caps shipped first in 0.5.6, with the old sizing.
+  server's `worst_case_mib` now counts these connections at 544 KB a place,
+  from a measurement on Linux with the kernel's buffers included. The memory
+  ceiling entry below has the whole sum, and says what to change on a box that
+  kept an older `runa.env`. The write limit and the caps shipped first in
+  0.5.6, with the old sizing.
 - **One client could be counted as holding fewer connections than it did.**
   Releasing a connection's place and taking a new one for the same address at
   the same moment could lose the new one from the count, so a busy client
@@ -586,25 +620,30 @@ under the fixed handover.
   room had already dropped for a full queue: the replay kept them open and
   kept sending to them until it ran out. A replay now stops as soon as its
   member has left the room, whether or not it is waiting for queue space.
-  The formula now counts the queue after its floor and three frames beside
-  it for each connection: two of unfinished inbound message, and the
-  websocket layer's write buffer, which it empties but never shrinks, so it
-  stays as large as the largest frame the connection has been sent (on the
-  harness, 60 readers each kept 1.03 MiB after one relayed 1 MiB frame).
-  The server prints its own worst case at boot as `worst_case_mib`. The old
-  deploy values come to about 3.6 GB by it, so the shipped ones are now 400
-  MB of history and 168 connections (42 from one address) with a 2048 KB
-  queue. With the records of ended rooms and the HTTP connections, both in
-  entries below, and the kernel's socket buffers in the entry after this one,
-  that is about 1649 MB with the onion service on, under
-  `MemoryHigh=1700M`; a test fails if `runa.env` and the unit's `MemoryHigh`
-  drift apart. The Dockerfile's defaults said they suited a 256 MB container
-  and allowed about 2 GB; they now come to about 504 MB with 44 connections
-  and 48 HTTP places, and a test holds them to the 512 MB container they say
-  they suit. A server set up before
-  this keeps its own `/etc/runa/runa.env` through a redeploy, so its values
-  have to be changed by hand. All three have been in every release since
-  0.2.0-rc.2.
+  The sum itself was also too low in four places, and each now has a test that
+  measures it. The history budget counted only the bytes of each frame, and it
+  now charges 176 bytes more for every entry, for its record and its
+  allocations. The websocket layer's three buffers grow by doubling and never
+  shrink, so one connection's can reach 6 MiB, and each is counted at twice
+  what it may hold. The rate limiters' tables count 40 MB. The threads that
+  read files are now eight at most and count 16 MB, because the server locks
+  its memory and each thread's whole stack is then resident.
+  The server prints its own worst case at boot as `worst_case_mib`, and on
+  Linux it now logs an error if that is over the memory limit it runs under.
+  The values shipped through 0.5.6 come to 5226 MB with the onion service on,
+  so the shipped ones are now 400 MB of history and 168 connections (42 from
+  one address) with a 2048 KB queue. With the records of ended rooms and the
+  HTTP connections, both in their own entries, and the kernel's socket
+  buffers in the entry after this one, that is 2046 MB, under the unit's new
+  `MemoryHigh=2200M` and `MemoryMax=2560M`. Tests fail if the files that state
+  these figures drift apart. The Dockerfile's defaults said they suited a
+  256 MB container and allowed about 2 GB; they now come to 508 MB with 36
+  connections, 96 MB of history and 32 HTTP places, and a test holds them to
+  the 512 MB container they say they suit. **A server set up before this keeps
+  its own `/etc/runa/runa.env` through a redeploy, so three lines there have to
+  be changed by hand:** `RUNA_MAX_TOTAL_LOG_MB=400`, `RUNA_MAX_CONNECTIONS=168`
+  and `RUNA_MAX_CONNS_PER_IP=42`. The deploy warns if they don't fit. All of
+  this has been in every release since 0.2.0-rc.2.
 - **A held connection could fill the box's TCP memory.** While the room's
   sending budget holds a member's message, the server stops reading that
   connection, and Linux let the sender keep filling the connection's receive
@@ -623,9 +662,7 @@ under the fixed handover.
   proxy's own sockets grew the same way, so the deploy now caps the kernel's
   buffer autotuning for every socket on the box at 1 MB, which still moves
   7 MB/s over a 100 ms round trip. The memory ceiling counts both of the
-  kernel's queues for each websocket, so the shipped values are now 168
-  websockets and 42 from one address (about 1649 MB with the onion service),
-  and the Dockerfile's 44 websockets (about 504 MB). The fixed buffers cap a
+  kernel's queues for each websocket. The fixed buffers cap a
   connection at about the buffer divided by the round trip, which is ample
   with the proxy on the same host or in the same region; `docs/DEPLOY.md`
   gives the rule for a proxy farther away.
@@ -756,7 +793,7 @@ under the fixed handover.
   running process, and tickets last ten minutes. So if the server restarted
   twice inside ten minutes, a ticket from the first restart still worked on
   the third process: a room destroyed in between came back, empty, under its
-  old link. With removals, which aren't released yet, someone removed in
+  old link. With removals, which are new in this release, someone removed in
   between could have used their older ticket to bring the room back under the
   passphrase they were removed from, and everyone holding the new one would
   have been refused. Now a ticket from a later restart replaces a room brought

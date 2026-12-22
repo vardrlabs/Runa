@@ -222,8 +222,40 @@ impl Default for Config {
     }
 }
 
+/// A number from the environment, or None where it is unset or unusable. A
+/// value that is set and does not parse is an error in the log: the limit it
+/// was meant to change stays at its default, and an env file line such as
+/// `RUNA_MAX_CONNECTIONS=168 # was 256`, whose comment systemd passes on as
+/// part of the value, once ran a small box at 1024 connections without a word.
+/// The value itself is not repeated, since anything may be pasted there.
+fn number<T: std::str::FromStr>(key: &str) -> Option<T> {
+    let set = std::env::var_os(key)?;
+    let parsed = set.to_str().and_then(|v| v.trim().parse().ok());
+    if parsed.is_none() {
+        tracing::error!(
+            "{key} is set but is not a whole number in range; ignoring it, so its default applies. In an env file \
+             a comment after a value is part of the value: give it a line of its own"
+        );
+    }
+    parsed
+}
+
 fn env<T: std::str::FromStr>(key: &str, fallback: T) -> T {
-    std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(fallback)
+    number(key).unwrap_or(fallback)
+}
+
+/// A switch from the environment: on only for `1`. Anything but `1`, `0` or
+/// nothing is said in the log, for the same reason as `number`.
+fn switch(key: &str) -> bool {
+    let Some(set) = std::env::var_os(key) else { return false };
+    match set.to_str().map(str::trim) {
+        Some("1") => true,
+        Some("0" | "") => false,
+        _ => {
+            tracing::error!("{key} is set but is neither 1 nor 0; treating it as off");
+            false
+        }
+    }
 }
 
 impl Config {
@@ -231,20 +263,20 @@ impl Config {
         let mut c = Config::default();
         c.bind_addr = std::env::var("RUNA_BIND").unwrap_or(c.bind_addr);
         c.dist_dir = std::env::var("RUNA_DIST").unwrap_or(c.dist_dir);
-        c.allow_insecure_ws = std::env::var("RUNA_ALLOW_INSECURE").is_ok_and(|v| v == "1");
-        c.trusted_proxy = std::env::var("RUNA_TRUSTED_PROXY").is_ok_and(|v| v == "1");
+        c.allow_insecure_ws = switch("RUNA_ALLOW_INSECURE");
+        c.trusted_proxy = switch("RUNA_TRUSTED_PROXY");
         c.onion_bind = std::env::var("RUNA_ONION_BIND").ok().filter(|v| !v.is_empty());
         c.onion_url = std::env::var("RUNA_ONION_URL").ok().and_then(|v| onion_url(&v));
         c.max_frame_bytes = env("RUNA_MAX_FRAME", c.max_frame_bytes);
         c.max_log_bytes = env("RUNA_MAX_LOG", c.max_log_bytes);
         c.max_peers_per_room = env("RUNA_MAX_PEERS", c.max_peers_per_room);
-        if let Some(secs) = std::env::var("RUNA_DRAIN_GRACE").ok().and_then(|v| v.parse().ok()) {
+        if let Some(secs) = number("RUNA_DRAIN_GRACE") {
             c.drain_grace = Duration::from_secs(secs);
         }
-        if let Some(secs) = std::env::var("RUNA_IDLE_CEILING").ok().and_then(|v| v.parse().ok()) {
+        if let Some(secs) = number("RUNA_IDLE_CEILING") {
             c.default_idle_ceiling = Duration::from_secs(secs);
         }
-        if let Some(ms) = std::env::var("RUNA_AUTH_FLOOR_MS").ok().and_then(|v| v.parse().ok()) {
+        if let Some(ms) = number("RUNA_AUTH_FLOOR_MS") {
             c.auth_floor = Duration::from_millis(ms);
         }
         c.frames_per_conn_per_sec = env("RUNA_FRAME_RATE", c.frames_per_conn_per_sec);
@@ -259,23 +291,21 @@ impl Config {
             env("RUNA_NAME_LOOKUP_GLOBAL_MIN", c.name_lookups_global_per_min);
         c.max_rooms = env::<usize>("RUNA_MAX_ROOMS", c.max_rooms).max(1);
         // Expressed in MiB: nobody wants to write a byte count in a unit file.
-        if let Some(mb) = std::env::var("RUNA_MAX_TOTAL_LOG_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
+        if let Some(mb) = number::<u64>("RUNA_MAX_TOTAL_LOG_MB") {
             c.max_total_log_bytes = mb.saturating_mul(1024 * 1024).max(1024 * 1024);
         }
         c.max_config_blob_bytes = env("RUNA_MAX_CONFIG_BLOB", c.max_config_blob_bytes);
-        if let Some(kb) = std::env::var("RUNA_SOCKET_RCVBUF_KB").ok().and_then(|v| v.parse::<usize>().ok()) {
+        if let Some(kb) = number::<usize>("RUNA_SOCKET_RCVBUF_KB") {
             c.socket_recv_buffer = kb.saturating_mul(1024);
         }
-        if let Some(kb) = std::env::var("RUNA_SOCKET_SNDBUF_KB").ok().and_then(|v| v.parse::<usize>().ok()) {
+        if let Some(kb) = number::<usize>("RUNA_SOCKET_SNDBUF_KB") {
             c.socket_send_buffer = kb.saturating_mul(1024);
         }
-        if let Some(kb) = std::env::var("RUNA_MAX_QUEUE_KB").ok().and_then(|v| v.parse::<usize>().ok()) {
+        if let Some(kb) = number::<usize>("RUNA_MAX_QUEUE_KB") {
             c.max_queued_bytes_per_conn = kb.saturating_mul(1024);
         }
         c.max_connections = env::<usize>("RUNA_MAX_CONNECTIONS", c.max_connections).max(1);
-        if let Some(secs) =
-            std::env::var("RUNA_HTTP_WRITE_STALL_SECS").ok().and_then(|v| v.parse::<u64>().ok())
-        {
+        if let Some(secs) = number::<u64>("RUNA_HTTP_WRITE_STALL_SECS") {
             c.http_write_stall = Duration::from_secs(secs);
         }
         // The floor `settle` keeps, applied first so the per-client default
@@ -291,13 +321,10 @@ impl Config {
         let per_ip_default = c.max_conns_per_ip.min((c.max_connections / 4).max(1));
         c.max_conns_per_ip =
             env("RUNA_MAX_CONNS_PER_IP", per_ip_default).clamp(1, c.max_connections);
-        if let Some(secs) =
-            std::env::var("RUNA_SHUTDOWN_GRACE_SECS").ok().and_then(|v| v.parse::<u64>().ok())
-        {
+        if let Some(secs) = number::<u64>("RUNA_SHUTDOWN_GRACE_SECS") {
             c.shutdown_grace = Duration::from_secs(secs.min(600));
         }
-        c.allow_ceiling_optout =
-            std::env::var("RUNA_ALLOW_CEILING_OPTOUT").is_ok_and(|v| v == "1");
+        c.allow_ceiling_optout = switch("RUNA_ALLOW_CEILING_OPTOUT");
         c.restart_key = std::env::var("RUNA_RESTART_KEY")
             .ok()
             .and_then(|v| crate::runar::ticket::RestartKey::from_hex(&v));

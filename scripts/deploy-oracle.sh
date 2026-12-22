@@ -2,19 +2,29 @@
 #
 # One command, run from the Mac. Idempotent: re-run it to ship an update.
 #
-#   ./scripts/deploy-oracle.sh
+#   ./scripts/deploy-oracle.sh            # build, ship, install, verify
+#   ./scripts/deploy-oracle.sh rollback   # put the previous version back
 #
 # What it does, in order: refuses to run on a dirty tree, builds the web
 # bundle, records the bundle digest the same way the release workflow does,
-# ships the committed source and the bundle, builds on the box, installs the
-# binary/assets/unit, wires the Caddy vhost behind a validate-and-rollback
-# guard, and then proves the deployment from outside.
+# ships the committed source and the bundle, builds on the box, keeps a copy
+# of what is installed, installs the binary/assets/unit, wires the Caddy vhost
+# behind a validate-and-rollback guard, and then proves the deployment from
+# outside.
+#
+# `rollback` installs that copy again and restarts. One generation is kept.
+# To take RUNA off the box, use rollback-oracle.sh.
 #
 # Nothing here touches any other site's config, or a RUNA vhost that is
 # already there. The Caddy step builds the new Caddyfile beside the live one,
 # validates it, and only then renames it into place.
 
 set -euo pipefail
+
+case "${1:-deploy}" in
+  deploy | rollback) MODE=${1:-deploy} ;;
+  *) echo "usage: $0 [rollback]" >&2; exit 2 ;;
+esac
 
 # ── Target. No defaults for the host: guessing wrong deploys onto the wrong
 # machine, and the obvious guess is whatever box you set up first.
@@ -26,14 +36,19 @@ SKIP_WEB_BUILD=${RUNA_SKIP_WEB_BUILD:-0}
 
 # Sizing. The cgroup cap and the RUNA_* ceilings must move together, or the
 # kernel kills the process and every live document dies with it:
-#   peak ~= 25 MB + 1.4 x LOG_MB + CONNECTIONS x (QUEUE_KB + 3 x 1 MiB frame
-#           + 2 x 64 KB kernel receive queue + 2 x 64 KB send queue) + ~32 MB
+#   peak ~= 25 MB + 40 MB rate-limiter tables + 16 MB file threads' stacks
+#           + 1.05 x LOG_MB
+#           + CONNECTIONS x (QUEUE_KB + 4 x (1 MiB frame + 8 KB)
+#                            + 2 x (1 MiB frame + 24 KB)
+#                            + 2 x 64 KB receive buffer + 2 x 64 KB send buffer)
 #           + 160 B x max(64 x ROOMS, 65536) records of ended rooms (~10 MB)
 #           + 544 KB x 128 HTTP places x listeners (2 with RUNA_ONION=1)
 # The queue is never less than two frames (2048 KB), whatever QUEUE_KB says.
-# Defaults suit a host with ~4 GB to spare. Override for a bigger one.
-MEM_MAX=${RUNA_MEM_MAX:-2G}
-MEM_HIGH=${RUNA_MEM_HIGH:-1700M}
+# The defaults come to 2046 MB with the onion service on, so they suit a host
+# with ~4 GB. Lower RUNA_CONNS along with the two caps for a smaller one.
+# docs/DEPLOY.md, Sizing, explains the terms.
+MEM_MAX=${RUNA_MEM_MAX:-2560M}
+MEM_HIGH=${RUNA_MEM_HIGH:-2200M}
 LOG_MB=${RUNA_LOG_MB:-400}
 MAX_ROOMS=${RUNA_ROOMS:-512}
 MAX_PEERS=${RUNA_PEERS:-32}
@@ -59,12 +74,50 @@ ok()   { printf '  \033[32mok\033[0m    %s\n' "$*"; }
 warn() { printf '  \033[33mwarn\033[0m  %s\n' "$*"; }
 die()  { printf '  \033[31mFAIL\033[0m  %s\n' "$*" >&2; exit 1; }
 
-SSH="ssh -i $SSH_KEY -o ConnectTimeout=10 ${SSH_USER}@${BOX_IP}"
+# The keepalive is for the build's link step and the restart countdown, both of
+# which say nothing for a minute or more.
+SSH="ssh -i $SSH_KEY -o ConnectTimeout=10 -o ServerAliveInterval=30 ${SSH_USER}@${BOX_IP}"
+
+# What https://$HOST/ serves, as "<commit> <bundle sha256>", or nothing. A few
+# tries, since one lost request should not fail a good deploy.
+served_build() {
+  local v="" commit
+  for _ in 1 2 3 4 5; do
+    v="$(curl -s --max-time 5 "https://$HOST/version" || true)"
+    commit="$(printf '%s' "$v" | sed -nE 's/.*"commit":"([^"]*)".*/\1/p')"
+    if [ -n "$commit" ]; then
+      echo "$commit $(printf '%s' "$v" | sed -nE 's/.*"bundle_sha256":"([^"]*)".*/\1/p')"
+      return 0
+    fi
+    sleep "${RUNA_RETRY_SECS:-2}"
+  done
+}
+
+[ -f "$SSH_KEY" ] || die "ssh key not found: $SSH_KEY  (set RUNA_SSH_KEY)"
+
+# ── Rollback ─────────────────────────────────────────────────────────────
+if [ "$MODE" = rollback ]; then
+  bold "Rollback on $BOX_IP"
+  $SSH true 2>/dev/null || die "cannot ssh to $BOX_IP. Try: ssh-add $SSH_KEY"
+  { cat scripts/oracle-box.sh; echo rollback_previous; } | $SSH "bash -euo pipefail -s" \
+    || die "the rollback did not finish; the lines above say why"
+  ok "the kept version is installed and running"
+  KEPT="$($SSH "cat /opt/runa/BUILD")"
+  SERVED="$(served_build)"
+  [ -n "$SERVED" ] || die "https://$HOST/version does not answer. Check: sudo journalctl -u caddy --since '5 min ago' | tail -30"
+  if [ "$SERVED" != "$KEPT" ] && [ "${KEPT%% *}" != unknown ]; then
+    die "https://$HOST/ serves $SERVED, not $KEPT"
+  fi
+  ok "https://$HOST/ serves commit ${SERVED%% *}"
+  bold "ROLLED BACK  https://$HOST/"
+  echo "  /etc/runa/runa.env was left as it is; the copy from before the deploy is"
+  echo "  /opt/runa.previous/runa.env. The unit's MemoryMax and MemoryHigh are the"
+  echo "  old ones again. Tabs opened on the newer version need a reload."
+  exit 0
+fi
 
 # ── 1. Local preflight ───────────────────────────────────────────────────
 bold "1/8  Preflight"
-
-[ -f "$SSH_KEY" ] || die "ssh key not found: $SSH_KEY  (set RUNA_SSH_KEY)"
 ok "ssh key present"
 
 if [ -n "$(git status --porcelain)" ]; then
@@ -126,14 +179,16 @@ ok "bundle sha256 ${BUNDLE_SHA:0:16}…"
 
 # ── 3. Package ───────────────────────────────────────────────────────────
 bold "3/8  Package"
-git archive --format=tar.gz -o /tmp/runa-src.tar.gz HEAD
-tar -czf /tmp/runa-dist.tar.gz -C web dist
+PACKAGE="$(mktemp -d)"
+trap 'rm -rf "$PACKAGE"' EXIT
+git archive --format=tar.gz -o "$PACKAGE/runa-src.tar.gz" HEAD
+tar -czf "$PACKAGE/runa-dist.tar.gz" -C web dist
 ok "source + bundle packaged"
 
 # ── 4. Ship ──────────────────────────────────────────────────────────────
 bold "4/8  Ship"
 scp -q -i "$SSH_KEY" \
-  /tmp/runa-src.tar.gz /tmp/runa-dist.tar.gz \
+  "$PACKAGE/runa-src.tar.gz" "$PACKAGE/runa-dist.tar.gz" \
   deploy/runa.service deploy/runa.env deploy/Caddyfile.runa \
   "${SSH_USER}@${BOX_IP}:/tmp/"
 ok "uploaded to /tmp on the box"
@@ -159,7 +214,8 @@ ok "runa-server built"
 # address, rather than twice.
 if [ "$ONION" = "1" ]; then
   bold "5b   Onion service"
-  $SSH "ONION_PORT=$ONION_PORT bash -euo pipefail -s" <<'REMOTE'
+  { cat scripts/oracle-box.sh; cat <<'REMOTE'; } | $SSH "ONION_PORT=$ONION_PORT bash -euo pipefail -s"
+  TOR_WAS=$(tor_start_id)
   # tor comes from the Tor Project's own repository, not Ubuntu's. Ubuntu ships
   # it in universe, which gets no routine security updates: 24.04 was still on
   # 0.4.9.11 in November 2026, open to a remote crash (CVE-2026-87724) and
@@ -198,8 +254,10 @@ if [ "$ONION" = "1" ]; then
   echo "  tor $(tor --version | sed -nE '1s/^Tor version ([0-9.]*[0-9]).*/\1/p') from the Tor Project repository"
   sudo install -d -o debian-tor -g debian-tor -m 700 /var/lib/tor/runa
   sudo mkdir -p /etc/tor/torrc.d
+  CHANGED=0
   if ! sudo grep -q '^%include /etc/tor/torrc.d' /etc/tor/torrc; then
     echo '%include /etc/tor/torrc.d/*.conf' | sudo tee -a /etc/tor/torrc >/dev/null
+    CHANGED=1
   fi
   CONF=/etc/tor/torrc.d/runa.conf
   PREVIOUS=$(mktemp)
@@ -235,37 +293,28 @@ if [ "$ONION" = "1" ]; then
       exit 1
     fi
   fi
+  sudo cmp -s "$CONF" "$PREVIOUS" || CHANGED=1
   sudo systemctl enable tor >/dev/null 2>&1 || true
-  sudo systemctl restart tor@default
-  for _ in $(seq 1 30); do
-    sudo test -s /var/lib/tor/runa/hostname && break
-    sleep 1
-  done
-  sudo test -s /var/lib/tor/runa/hostname \
-    || { echo "  tor did not create the onion address; check: sudo journalctl -u tor@default" >&2; exit 1; }
+  tor_apply "$CHANGED"
   echo "  onion address: $(sudo cat /var/lib/tor/runa/hostname)"
+  let_onion_visitors_back "$TOR_WAS"
 REMOTE
   ok "onion service configured"
 fi
 
 # ── 6. Install ───────────────────────────────────────────────────────────
 bold "6/8  Install"
-$SSH "MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
-      MAX_PEERS=$MAX_PEERS MAX_CONNS=$MAX_CONNS QUEUE_KB=$QUEUE_KB \
-      ONION=$ONION ONION_PORT=$ONION_PORT \
-      bash -euo pipefail -s" <<'REMOTE'
-  sudo install -m 755 ~/runa/target/release/runa-server /usr/local/bin/runa-server
-
-  # Stage the bundle beside the live one and swap, so a half-extracted
-  # archive is never served.
-  sudo rm -rf /opt/runa.staged
-  sudo mkdir -p /opt/runa.staged
-  sudo tar -xzf /tmp/runa-dist.tar.gz -C /opt/runa.staged
-  # DynamicUser=yes means an unpredictable UID that needs world-readable assets.
-  sudo chmod -R a+rX /opt/runa.staged
-  sudo rm -rf /opt/runa.previous
-  if [ -d /opt/runa ]; then sudo mv /opt/runa /opt/runa.previous; fi
-  sudo mv /opt/runa.staged /opt/runa
+INSTALL_FAILED="the install did not finish. If the lines above say the new build was
+        put in place and did not come up, ./scripts/deploy-oracle.sh rollback
+        puts the previous version back. Otherwise the old one is still running."
+SETTINGS="MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
+  MAX_PEERS=$MAX_PEERS MAX_CONNS=$MAX_CONNS QUEUE_KB=$QUEUE_KB \
+  ONION=$ONION ONION_PORT=$ONION_PORT COMMIT=$COMMIT BUNDLE_SHA=$BUNDLE_SHA"
+{ cat scripts/oracle-box.sh; cat <<'REMOTE'; } | $SSH "$SETTINGS bash -euo pipefail -s" || die "$INSTALL_FAILED"
+  # Everything slow or likely to fail comes first. The running server's files
+  # are replaced at the very end, in one go, right before the restart.
+  keep_previous "$COMMIT $BUNDLE_SHA"
+  stage_bundle /tmp/runa-dist.tar.gz "$COMMIT $BUNDLE_SHA"
 
   sudo mkdir -p /etc/runa
   # Never clobber operator-tuned limits on a redeploy.
@@ -282,57 +331,10 @@ $SSH "MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
     echo "installed /etc/runa/runa.env (log=${LOG_MB}MB conns=$MAX_CONNS)"
   else
     echo "kept existing /etc/runa/runa.env — edit it by hand to resize"
-    # The worst case the kept values allow, by the closed form in DEPLOY.md
-    # (Config::worst_case_bytes), against the MemoryHigh this deploy installs.
-    # A file from an older deploy can allow far more than the unit's cap.
-    awk -F= -v high="$MEM_HIGH" -v onion="$ONION" '
-      # A quoted value is a string after gsub, and awk compares strings as
-      # text ("128" < "8"), so +0 makes each one a number again.
-      { v = $2; gsub(/["\047]/, "", v); v = v + 0 }
-      /^RUNA_MAX_TOTAL_LOG_MB=/ { log_mb = v }
-      /^RUNA_MAX_CONNECTIONS=/  { conns = v }
-      /^RUNA_MAX_ROOMS=/        { rooms = v }
-      /^RUNA_MAX_QUEUE_KB=/     { queue = v }
-      /^RUNA_MAX_FRAME=/        { frame = v }
-      /^RUNA_MAX_HTTP_CONNECTIONS=/ { http = v }
-      /^RUNA_SOCKET_RCVBUF_KB=/ { rcv = v }
-      /^RUNA_SOCKET_SNDBUF_KB=/ { snd = v }
-      /^RUNA_ONION_BIND=/       { if (v != "") listeners = 2 }
-      END {
-        if (log_mb == "") log_mb = 512
-        if (conns == "")  conns = 1024
-        if (rooms == "")  rooms = 512
-        if (queue == "")  queue = 4096
-        if (frame == "")  frame = 1048576
-        if (http == "")   http = 128
-        if (http < 8)     http = 8
-        if (rcv == "")    rcv = 64
-        if (rcv < 16)     rcv = 16
-        if (rcv > 4096)   rcv = 4096
-        if (snd == "")    snd = 64
-        if (snd < 16)     snd = 16
-        if (snd > 4096)   snd = 4096
-        if (listeners == "") listeners = (onion == "1") ? 2 : 1
-        fk = frame / 1024
-        if (queue < 2 * fk) queue = 2 * fk
-        tombs = 64 * rooms
-        if (tombs < 65536) tombs = 65536
-        kq = 2 * rcv + 2 * snd
-        http_kb = 544 + (kq > 256 ? kq - 256 : 0)
-        http_mb = listeners * http * http_kb / 1024
-        worst = 57 + 1.4 * log_mb + conns * (queue + 3 * (fk + 8) + kq) / 1024 + tombs * 160 / 1048576 + http_mb
-        n = substr(high, 1, length(high) - 1) + 0
-        if (substr(high, length(high)) == "G") n *= 1024
-        printf "  kept values allow about %d MiB at worst; MemoryHigh is %s\n", worst, high
-        if (worst > n) {
-          print  "  ************************************************************"
-          print  "  WARNING: /etc/runa/runa.env allows more memory than MemoryHigh."
-          print  "  Lower RUNA_MAX_CONNECTIONS or RUNA_MAX_TOTAL_LOG_MB there (see"
-          print  "  deploy/runa.env), restart, and check worst_case_mib in the"
-          print  "  server log: sudo journalctl -u runa | grep worst_case_mib"
-          print  "  ************************************************************"
-        }
-      }' /etc/runa/runa.env
+    # A file from an older deploy can allow far more memory than the unit
+    # this deploy installs lets the server have. The same sum as the server's
+    # own worst_case_mib (server/tests/settings.rs holds the two together).
+    awk -v high="$MEM_HIGH" -v onion="$ONION" -f ~/runa/scripts/sizing.awk /etc/runa/runa.env
   fi
   # The cgroup caps live in the unit, which is always rewritten, so they
   # follow the sizing the deploy was invoked with.
@@ -408,8 +410,7 @@ $SSH "MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
 
   sudo systemctl daemon-reload
   sudo systemctl enable runa >/dev/null 2>&1 || true
-  PORT=$(grep -oP '^RUNA_BIND=.*:\K[0-9]+' /etc/runa/runa.env || echo 3000)
-  LIVE=$(ss -Htn state established "( sport = :$PORT )" 2>/dev/null | wc -l | tr -d ' ')
+  LIVE=$(open_connections)
   if [ "${LIVE:-0}" -gt 0 ]; then
     echo "$LIVE connection(s) open: each open room gets a restart countdown, the"
     echo "restart waits it out (RUNA_SHUTDOWN_GRACE_SECS, 60 s by default), and the"
@@ -419,7 +420,9 @@ $SSH "MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
   else
     echo "no open connections; restarting straight away"
   fi
-  sudo systemctl restart runa
+  swap_and_restart ~/runa/target/release/runa-server
+  await_build "$COMMIT $BUNDLE_SHA"
+  rm -f /tmp/runa-src.tar.gz /tmp/runa-dist.tar.gz /tmp/runa.service /tmp/runa.env
 REMOTE
 ok "binary, assets, unit installed and service restarted"
 
@@ -550,9 +553,6 @@ $SSH "sudo ss -ltnp 2>/dev/null | grep -q '127.0.0.1:3000'" \
   && ok "listening on loopback only" \
   || die "not bound to 127.0.0.1:3000 — check: sudo ss -ltnp | grep 3000"
 
-$SSH "sudo journalctl -u runa --since '2 min ago' --no-pager | grep -o 'max_total_log_mib=[0-9]*' | tail -1" \
-  | sed 's/^/  ceiling: /' || true
-
 echo "  waiting for certificate issuance…"
 for i in $(seq 1 30); do
   CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "https://$HOST/" || true)"
@@ -563,18 +563,35 @@ done
         Check: sudo journalctl -u caddy --since '5 min ago' | tail -30"
 ok "https://$HOST/ serves 200"
 
-VERSION="$(curl -s --max-time 5 "https://$HOST/version")"
-echo "$VERSION" | grep -q "\"commit\":\"$COMMIT\"" \
-  && ok "/version reports the deployed commit" \
-  || warn "/version commit mismatch: $VERSION"
-echo "$VERSION" | grep -q "\"bundle_sha256\":\"$BUNDLE_SHA\"" \
-  && ok "/version reports the built bundle digest" \
-  || warn "/version bundle mismatch: $VERSION"
+# The server on the box already said it is this build. If the outside gets
+# another answer, visitors are not getting what was just deployed.
+SERVED="$(served_build)"
+[ "${SERVED%% *}" = "$COMMIT" ] \
+  || die "https://$HOST/version reports commit ${SERVED%% *}, not $COMMIT"
+ok "/version reports the deployed commit"
+[ "$SERVED" = "$COMMIT $BUNDLE_SHA" ] \
+  || die "https://$HOST/version reports bundle ${SERVED#* }, not $BUNDLE_SHA"
+ok "/version reports the built bundle digest"
 
-LEAKED="$($SSH "curl -s -o /dev/null http://127.0.0.1:3000/ ; sudo journalctl -u caddy --since '60 sec ago' --no-pager | grep 'http.log.access' | grep -c remote_ip" || echo 0)"
-[ "$LEAKED" = "0" ] \
-  && ok "no client addresses in Caddy's logs" \
-  || warn "$LEAKED access-log lines carried remote_ip — check the log directives"
+# What the server says about its own settings and memory, by its own
+# arithmetic: the ceiling line, and an error for each value it could not read
+# or for a ceiling over the unit's caps.
+SAYS="$($SSH "sudo journalctl _SYSTEMD_INVOCATION_ID=\$(systemctl show -p InvocationID --value runa) --no-pager -o cat \
+      | grep -E 'worst_case_mib|is set but'" || true)"
+# Without the log's colours, and without the ceiling line's explanation.
+printf '%s\n' "$SAYS" | sed -e $'s/\x1b\\[[0-9;]*m//g' -e 's/^/  server: /' -e 's/retained ciphertext will not.* fit the host //'
+case "$SAYS" in
+  *"is set but"* | *"lower than worst_case_mib"*)
+    warn "the server logged a problem with its settings, above. Fix /etc/runa/runa.env and restart runa" ;;
+esac
+
+# The requests above went through Caddy, so its log would have a fresh line.
+LEAKED="$({ cat scripts/oracle-box.sh; echo "address_lines '$HOST'"; } | $SSH "bash -euo pipefail -s" || true)"
+case "$LEAKED" in
+  0) ok "no client addresses in Caddy's logs for $HOST" ;;
+  '' | *[!0-9]*) warn "could not read Caddy's log, so it was not checked for client addresses" ;;
+  *) warn "$LEAKED of Caddy's access-log lines for $HOST carry a client address; check the log directives" ;;
+esac
 
 if [ "$ONION" = "1" ]; then
   ONION_ADDR="$($SSH "sudo cat /var/lib/tor/runa/hostname")"
@@ -613,3 +630,4 @@ bold "DEPLOYED  https://$HOST/"
 echo "  Open it in two windows, create a room, and confirm both edit live and"
 echo "  the peer count reads 2 PEERS on each — the WebSocket path is the part"
 echo "  curl does not exercise."
+echo "  To go back to the version before this one: ./scripts/deploy-oracle.sh rollback"

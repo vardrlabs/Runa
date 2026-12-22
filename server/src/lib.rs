@@ -5,6 +5,7 @@
 #![deny(unsafe_code)]
 
 pub mod bifrost;
+pub mod cgroup;
 pub mod config;
 pub mod error;
 pub mod gjallarhorn;

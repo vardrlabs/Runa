@@ -216,7 +216,7 @@ every few seconds, and the page counts its acknowledgement and heartbeat
 deadlines from the latest of those notices rather than giving the connection
 up, for up to two minutes for each frame from when it becomes the oldest
 waiting, so a member busy sending something large stays in the room and in
-its votes. A page from before 0.6.0 does not understand those notices, so the
+its votes. A page of 0.5.0 to 0.5.6 has those deadlines but does not understand the notices, so the
 server turns it away until it is reloaded (PROTOCOL.md, 4016 and 4004): otherwise a
 member flooding the room could make such a page give up during a link change
 and change the link without it. The price falls at the upgrade to 0.6.0: a

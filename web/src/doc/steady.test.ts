@@ -194,9 +194,8 @@ describe("presence padding stays readable by the current release", () => {
 });
 
 // ---------------------------------------------------------------------------
-// On the wire, with the real RunaDoc, AwarenessHub and RunaSocket. This is the
-// audit's proof of concept (`.superpowers/audit/crypto/steady-traffic.test.ts`)
-// turned into an assertion.
+// On the wire, with the real RunaDoc, AwarenessHub and RunaSocket. This began
+// as an audit's proof of concept and is now an assertion.
 
 class FakeWebSocket {
   static readonly OPEN = 1;

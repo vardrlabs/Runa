@@ -47,6 +47,8 @@ jobs:
         run: cargo clippy -p runa-server --all-targets -- -D warnings
       - name: Tests
         run: cargo test -p runa-server --locked
+      - name: Deploy scripts, against a pretend box
+        run: bash scripts/test-deploy.sh
       - name: Banned patterns in server source (no disk, no plaintext logging)
         run: |
           ! grep -riE "sqlite|rusqlite|File::create|fs::write|OpenOptions" server/src

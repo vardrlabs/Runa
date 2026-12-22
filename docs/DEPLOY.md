@@ -63,7 +63,7 @@ Re-run it to ship an update; it is idempotent. Other knobs:
 |---|---|---|
 | `RUNA_SSH_USER` | `ubuntu` | |
 | `RUNA_SSH_KEY` | `~/.ssh/id_ed25519` | |
-| `RUNA_MEM_MAX` / `RUNA_MEM_HIGH` | `2G` / `1700M` | cgroup caps |
+| `RUNA_MEM_MAX` / `RUNA_MEM_HIGH` | `2560M` / `2200M` | cgroup caps |
 | `RUNA_LOG_MB` | `400` | retained ciphertext, all rooms |
 | `RUNA_ROOMS` / `RUNA_PEERS` | `512` / `32` | |
 | `RUNA_CONNS` / `RUNA_QUEUE_KB` | `168` / `2048` | the queue is never less than 2048 |
@@ -71,10 +71,13 @@ Re-run it to ship an update; it is idempotent. Other knobs:
 | `RUNA_SKIP_WEB_BUILD` | `0` | `1` ships the `web/dist` you already built instead of rebuilding it |
 | `RUNA_ONION` | `0` | `1` also serves RÚNA as a Tor onion service — see [Onion service](#onion-service) |
 
-The memory knobs move together: the script writes the `RUNA_MAX_*` values
-into `/etc/runa/runa.env` and patches `MemoryMax`/`MemoryHigh` in the unit
-from the same invocation, so the cgroup cap and the application ceilings
-cannot drift apart.
+The memory knobs have to move together, and on a first deploy they do: the
+script writes the `RUNA_MAX_*` values into `/etc/runa/runa.env` and
+`MemoryMax`/`MemoryHigh` into the unit from the same invocation. After that it
+rewrites only the unit and leaves `runa.env` as you have it, so
+`RUNA_LOG_MB`, `RUNA_ROOMS`, `RUNA_PEERS`, `RUNA_CONNS` and `RUNA_QUEUE_KB` do
+nothing on a redeploy and the two can drift apart. The script adds up what the
+kept file allows and warns if that is over `MemoryHigh`.
 
 It refuses to run on a dirty working tree. `git archive` ships the committed
 tree, so uncommitted work would be silently left behind — the script makes
@@ -88,10 +91,10 @@ that a hard error rather than a surprise in production.
 | 2 | `npm ci && npm run build` locally |
 | 3 | Bundle digest, computed the way `release.yml` computes it |
 | 4 | `git archive` the commit; tar the bundle; `scp` both |
-| 5 | Build on the box with `--locked`, niced, stamping commit + digest into the binary |
-| 6 | Install binary, swap assets atomically, install unit, cap the kernel's TCP buffer autotuning at 1 MB box-wide (`/etc/sysctl.d/60-runa-tcp.conf`, see Sizing), restart |
+| 5 | Build on the box with `--locked`, niced, stamping commit + digest into the binary. With `RUNA_ONION=1`, set up tor |
+| 6 | Keep a copy of the installed version, stage the new bundle beside the live one, install the unit, cap the kernel's TCP buffer autotuning at 1 MB box-wide (`/etc/sysctl.d/60-runa-tcp.conf`, see Sizing), then swap the binary and the bundle in and restart, and wait until the server reports the new build |
 | 7 | Append the Caddy vhost if it is not there yet (built and validated beside the live Caddyfile, then renamed over it); an existing vhost is left alone, with a notice if it differs from the shipped copy; if Caddy comes from its official apt repository, add that origin to unattended-upgrades (`/etc/apt/apt.conf.d/52runa-caddy`) |
-| 8 | Verify: loopback bind, HTTPS 200, `/version` matches, no client IPs in logs, other sites still healthy |
+| 8 | Verify: loopback bind, HTTPS 200, `/version` names this commit and bundle (the script fails if not), no client IPs in Caddy's log for this host, other sites still healthy |
 
 Step 7 never edits another site's configuration, and never edits a RÚNA
 vhost that is already there. On the first deploy it builds the new Caddyfile
@@ -100,13 +103,41 @@ failure leaves the live file as it was, because a broken Caddyfile would take
 TLS down for every site on the box. It keeps a backup in case the reload
 goes wrong.
 
+The old server goes on serving its page for as long as the restart countdown
+lasts, and tabs that come through the restart keep running the old page. Both
+still ask for that version's files, so the deploy serves the previous version's
+hashed files beside the new ones, and drops them at the deploy after.
+
+### Going back a version
+
+```sh
+RUNA_HOST=runa.example.com RUNA_BOX_IP=203.0.113.10 ./scripts/deploy-oracle.sh rollback
+```
+
+Before a deploy changes anything it keeps the installed binary, bundle and unit
+in `/opt/runa.previous`, with a copy of `runa.env` for reference. `rollback`
+puts the first three back and restarts, which takes as long as the restart
+countdown. It is a restart like any other, so rooms are handed over if both
+versions can do that.
+
+- One version is kept, the last one that is known to have worked. If a deploy
+  fails to come up, the copy from before it stays, whatever you deploy next.
+  Deploying the same commit again doesn't replace it either.
+- `runa.env`, `restart.env`, tor's configuration, the Caddy vhost and the TCP
+  sysctls stay as they are. The unit comes back with its old `MemoryHigh` and
+  `MemoryMax`, so if you had raised them for the new version, check
+  `worst_case_mib` against them afterwards.
+- Running it twice is harmless. To go forward again, deploy.
+- The first deploy that keeps a copy is the one that installs 0.6.0, and what
+  it keeps is the version you had before.
+
 ## Upgrading from 0.5.x to 0.6.0
 
 Rooms that are open when you install 0.6.0 may not carry over, this one
 time, and their documents survive only in the tabs that were open in them.
 Two things cause it:
 
-- 0.6.0 turns away every page from before it (PROTOCOL.md, 4016 and 4004),
+- 0.6.0 turns away every page of 0.5.0 to 0.5.6 (PROTOCOL.md, 4016 and 4004),
   and a room brought back by a restart ticket comes back empty, to be filled
   again from its members' own copies. Those copies are in the pages it turns
   away, so a room that carries over comes back empty.
@@ -120,12 +151,20 @@ So deploy at a quiet hour, and tell the people who use the server
 beforehand to copy each open document out (the whole document, and the
 room's link), then after the upgrade reload, and have one person paste it
 back into the room, or into a new room if the old one is gone. One person:
-every paste is kept, so two pastes show the text twice. Tabs from 0.5.5 or
-earlier keep counting an idle room's time while they are turned away and
+every paste is kept, so two pastes show the text twice. A tab still open from
+0.2.0 to 0.4.0 is not turned away, since nothing in the way it joins tells the
+server its age, but it can't vote on a removal or take a new key, so reload it
+too. Tabs from 0.5.0 to 0.5.5 keep counting an idle room's time while they are turned away and
 clear themselves when it runs out, so this should not wait. The changelog's
 upgrade note says the same for the people using the rooms. From 0.6.0 on, a
 restart runs under the fixed handover and rooms carry over as described in
 "After it is live" below.
+
+A settings file kept from 0.5.x needs three lines changed before this deploy
+(see [Sizing](#sizing)). If 0.6.0 misbehaves on the box, `deploy-oracle.sh
+rollback` puts 0.5.6 back (see [Going back a version](#going-back-a-version)).
+Rooms opened on 0.6.0 may not survive that, and tabs opened on it need a
+reload.
 
 ## Sizing
 
@@ -135,35 +174,45 @@ worst case is whatever you configure:
 
 ```
 peak ≈ 25 MB baseline
-     + 1.4 × RUNA_MAX_TOTAL_LOG_MB      (entry records + allocator slack)
-     + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB + 3 × RUNA_MAX_FRAME
+     + 40 MB rate-limiter tables, every one full
+     + 16 MB stacks of the eight threads that read files
+     + 1.05 × RUNA_MAX_TOTAL_LOG_MB      (the allocator's slack)
+     + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB
+                               + 4 × (RUNA_MAX_FRAME + 8 KB) + 2 × (RUNA_MAX_FRAME + 24 KB)
                                + 2 × RUNA_SOCKET_RCVBUF_KB + 2 × RUNA_SOCKET_SNDBUF_KB)
-     + ~32 MB rate-limiter tables, fully saturated
      + 160 B × max(64 × RUNA_MAX_ROOMS, 65,536)   (records of ended rooms)
      + 544 KB × RUNA_MAX_HTTP_CONNECTIONS × listeners   (HTTP connections)
 ```
 
+The history budget needs only the allocator's slack on top, because it counts
+what an entry really costs: the server charges every entry 176 bytes beside
+its frame, for its record and its allocations. The thread stacks are there
+because the server locks its memory, so a thread's whole stack is resident
+from the start.
+
 Two things in the connection term are easy to miss. The queue is never less
 than twice `RUNA_MAX_FRAME`, whatever `RUNA_MAX_QUEUE_KB` says, so at the
 default 1 MiB frame anything under 2048 is really 2048. And beside the queue
-each connection can hold three more frames' worth of memory. Two are inbound,
-for a message it has not finished sending: the websocket layer assembles
-fragments before the server sees them, and reserves the next fragment's
-buffer as soon as its header arrives. The third is outbound: the websocket
-layer copies every frame it writes into a buffer that it empties but never
-shrinks, so a connection that has once been sent a full frame keeps that much
-for as long as it is open. A joined connection that completes no message for
+the websocket layer keeps three buffers of its own for each connection: one
+it reads into, one it assembles a fragmented message in, and one it writes
+from. They grow by doubling and never shrink, so each counts twice the most it
+is asked to hold: the first two a frame and 8 KB, which is the largest message
+the server lets in, and the third a frame and 24 KB, which is where the server
+caps unsent output, its answers to a client's pings included. A test that
+fills all three holds them to that figure. With the queue and the kernel's
+buffers, one websocket counts 8.3 MB at the shipped settings.
+
+A joined connection that completes no message for
 three minutes is closed with 4015 (the page sends a presence update every 10
 seconds and pings every 15), and one that has not taken a frame the server
 is writing to it within three minutes is dropped without a close frame, so
 nobody holds those bytes
 for long without using the connection. While it is open, they count. A
-message the room's sending budget holds back takes the place of the two
-inbound frames rather than adding to them: while it waits, nothing more is
-read from that connection, so no other message is being assembled, and the
-one copy the server makes of it while handling it is the second. In a local
+message the room's sending budget holds back takes the place of the one being
+assembled rather than adding to it: while it waits, nothing more is
+read from that connection. In a local
 test, 64 connections each keeping 1 MiB messages held back peaked at
-154 MB, about 2.4 MB each, under the 5 MB each the formula gives them.
+154 MB, about 2.4 MB each, well under what the formula gives them.
 
 While a message is held, though, the peer can go on sending, and the kernel
 queues what it sends in the socket's receive buffer, which nothing in the
@@ -241,7 +290,8 @@ sudo rm /etc/sysctl.d/60-runa-tcp.conf
 sudo sysctl -q -p /etc/runa/sysctl-tcp.before
 ```
 
-(Rebooting after the `rm` also works.) Stock Ubuntu's values are `tcp_rmem
+(Rebooting after the `rm` also works.) The next deploy puts the cap back, and
+the script has no switch to leave it out. Stock Ubuntu's values are `tcp_rmem
 4096 131072 6291456`, `tcp_wmem 4096 16384 4194304`, `rmem_max 212992` and
 `wmem_max 212992`; the box's own may differ, which is why the file is saved.
 
@@ -272,33 +322,45 @@ measured). RÚNA holds the unsent part of each answer to 32 KiB with
 `TCP_NOTSENT_LOWAT`; without it, 128 held downloads pinned 313 MiB of socket
 memory.
 
-The shipped values, 400 MB of history, 168 concurrent websockets and 128 HTTP
-places on each of two listeners, work out to about 1649 MB, which leaves
-about 51 MB under `MemoryHigh=1700M` and about 400 MB under the
-`MemoryMax=2G` cap for what the formula does not model. To fit the HTTP term
-and the kernel's socket buffers I lowered `RUNA_MAX_CONNECTIONS` from 200 to
-168 (each websocket counts about 5.3 MB, so that frees 169 MB) and
-`RUNA_MAX_CONNS_PER_IP` from 50 to 42 to keep it at a quarter. The history
-budget is unchanged. A box whose `/etc/runa/runa.env` predates this keeps 200
-websockets and gets the default 128 HTTP places, which comes to about
-1818 MB, over `MemoryHigh`: the deploy prints a warning for it, and the fix
-is to set `RUNA_MAX_CONNECTIONS=168` and `RUNA_MAX_CONNS_PER_IP=42` there by
-hand.
+The shipped values, 400 MB of history, 168 concurrent websockets (42 from one
+address) and 128 HTTP places on each of two listeners, work out to 2046 MB.
+That leaves about 150 MB under `MemoryHigh=2200M` and about 510 MB under the
+`MemoryMax=2560M` cap for what the formula does not model. Without the onion
+service it is 1978 MB. On a box that can only spare 2 GB,
+`RUNA_MAX_CONNECTIONS=126` and `RUNA_MAX_CONNS_PER_IP=31` come to 1696 MB, which
+fits `RUNA_MEM_HIGH=1700M RUNA_MEM_MAX=2G`.
+
+**A box set up before 0.6.0 needs three lines changed by hand.** Every release
+from 0.5.0 to 0.5.6 shipped 700 MB of history, 512 websockets and 64 from one
+address. That really comes to 5226 MB with the onion service on, or 5158
+without, and a redeploy keeps an existing `/etc/runa/runa.env`. Set these there
+before you deploy 0.6.0:
+
+```
+RUNA_MAX_TOTAL_LOG_MB=400
+RUNA_MAX_CONNECTIONS=168
+RUNA_MAX_CONNS_PER_IP=42
+```
+
+The connections alone are not enough: with 700 MB of history left in, it is
+still 2361 MB. The deploy works out what the kept file allows and prints a
+warning if it is over `MemoryHigh`, or if it holds a value the server can't read.
+
 The server prints its own figure for whatever it was given at boot, as
-`worst_case_mib` in its resource ceiling line; check it against `MemoryHigh`
-after any change. `MemoryHigh` makes the kernel reclaim and throttle before
-the cap kills anything, which matters: a throttled RÚNA recovers, a killed
-one has destroyed every live document.
+`worst_case_mib` in its resource ceiling line, and logs an error if that is
+over the memory limit it runs under. `MemoryHigh` makes the kernel reclaim and
+throttle before the cap kills anything, which matters: a throttled RÚNA
+recovers, a killed one has destroyed every live document.
 
-Before this change the shipped values were 700 MB and 512 connections with a
-1024 KB queue setting. With the floor and the per-connection buffers counted,
-that is about 3.6 GB, well past `MemoryMax=2G`. A redeploy keeps an existing
-`/etc/runa/runa.env`, so a box set up before then keeps those values until
-they are changed by hand.
+Write comments in `runa.env` on lines of their own. systemd passes a comment
+after a value on as part of the value, and the server then logs an error that
+names the variable and uses its default, which for `RUNA_MAX_CONNECTIONS` is
+1024.
 
-To resize, edit `/etc/runa/runa.env` and `MemoryMax` in the unit, then
-`sudo systemctl restart runa`. A redeploy will not overwrite `runa.env` once
-it exists.
+To resize, edit `/etc/runa/runa.env`, then deploy again with `RUNA_MEM_HIGH`
+and `RUNA_MEM_MAX` set to match. A redeploy never overwrites `runa.env` once it
+exists, but it always rewrites the unit, so a cap edited into the unit by hand
+is gone after the next one.
 
 ### Sending limits
 
@@ -527,6 +589,13 @@ What the option does, and nothing else:
   which bounds one circuit's HTTP connections and websockets together. A Tor
   Browser opens at most six HTTP connections to one site and a websocket for
   each open room, so an honest visitor is far below it.
+- tor keeps running through a deploy when its configuration has not changed, and
+  is reloaded, which keeps open circuits, when it has. An upgrade of the tor
+  package restarts it, whether the deploy or unattended-upgrades installs it,
+  and that closes every onion visitor's connection. When it happens in a
+  deploy, the script waits a few minutes at most for the onion service to answer
+  again before it restarts RÚNA. A room with only onion visitors in it can still
+  be lost on such a day, because a room nobody is in ends after a minute.
 - `RUNA_ONION_URL` makes the clearnet pages send `Onion-Location`, so Tor
   Browser offers the onion address on its own.
 
@@ -541,6 +610,9 @@ The onion service is for the systemd path; the Docker path does not set it up.
 ```sh
 # Did a limit bind?
 sudo journalctl -u runa | grep -E 'room budget exhausted|connection ceiling'
+
+# Did the server ignore a setting, or is its ceiling over the unit's caps?
+sudo journalctl -u runa | grep -E 'is set but|lower than worst_case_mib'
 
 # Is the served bundle the one you built?
 curl -s https://runa.example.com/version
@@ -581,6 +653,9 @@ curl -s https://runa.example.com/version
 ./scripts/rollback-oracle.sh          # stop the service, leave Caddy alone
 ./scripts/rollback-oracle.sh --full   # also remove the Caddy vhost
 ```
+
+This takes RÚNA off the box. To put the previous version back instead, see
+[Going back a version](#going-back-a-version).
 
 The `--full` form removes exactly the RÚNA vhost block, validates, and
 restores its backup if validation fails. Other sites are untouched.

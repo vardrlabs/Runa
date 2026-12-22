@@ -443,7 +443,7 @@ async fn a_client_without_key_agreement_still_joins_a_room_that_never_rotated() 
 /// vote. It is turned away with ERROR 4004 and close 4004, after its key is
 /// checked: the 0.5.x page shows that as "your latest edits did not reach
 /// anyone. Copy your work out", keeps its text on screen, and keeps trying
-/// until it is reloaded (`.superpowers/audit/flood2/v055/old-client.test.ts`).
+/// until it is reloaded (checked with the 0.5.5 client itself).
 /// Nothing about it reaches the room. A wrong key is still answered 4001, and
 /// a client that asks for no heartbeats is not affected.
 #[tokio::test]
