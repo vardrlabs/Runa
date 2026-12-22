@@ -796,7 +796,6 @@ mod tests {
             ("31 addresses whose turns lapse", Attack { conns: 31, addresses: 31, size: MIB + 88, per_life: 0, lag: Duration::from_millis(450), beside: 0 }),
         ] {
             let waited = wait_under(&attack, MIB + 88, bound + Duration::from_secs(5));
-            eprintln!("{what}: a whole frame waited {waited:?}");
             assert!(waited.is_some_and(|w| w <= bound), "{what}: a whole frame waited {waited:?}, over {bound:?}");
         }
     }
@@ -808,7 +807,6 @@ mod tests {
         for (addresses, lag) in [(31, 0), (1, 0), (31, 450)] {
             let attack = Attack { conns: 31, addresses, size: MIB + 88, per_life: 0, lag: Duration::from_millis(lag), beside: 0 };
             let waited = wait_under(&attack, 388, Duration::from_secs(30));
-            eprintln!("whole frames from {addresses} address(es), {lag} ms late: a 300 B edit waited {waited:?}");
             assert!(waited.is_some_and(|w| w <= Duration::from_secs(3)), "a 300 B edit waited {waited:?}");
         }
     }
@@ -887,7 +885,7 @@ mod tests {
                 }
                 t += Duration::from_millis(2);
             };
-            eprintln!("{parked} parked, {spend} B spent at a time: a whole frame waited {waited:?}");
+            assert!(waited <= limit, "{parked} parked, {spend} B spent: waited {waited:?}");
         }
     }
 
@@ -925,7 +923,6 @@ mod tests {
             t += Duration::from_millis(4);
         }
         longest = longest.max(asked.map_or(Duration::ZERO, |s| t - s));
-        eprintln!("typing beside fifteen flooding connections: the longest an edit waited was {longest:?}");
         assert!(longest <= Duration::from_secs(12), "an edit waited {longest:?}");
     }
 
@@ -964,7 +961,6 @@ mod tests {
             }
             t += Duration::from_millis(5);
         };
-        eprintln!("320 sockets at the door: a 512 KiB frame waited {waited:?}");
         assert!(waited < Duration::from_secs(20), "waited {waited:?}");
     }
 }
