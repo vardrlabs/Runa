@@ -151,7 +151,8 @@ export function EvictModal(props: {
   const canWithdraw = !busy && props.state === "VOTING";
 
   // Disabling the button that had focus drops focus to the page in some
-  // browsers and leaves it on the disabled button in others; either way,
+  // browsers and leaves it on the disabled button in others, and Tab puts it
+  // on the dialog itself while nothing in it can be used; in every case,
   // once the keys are made, or while a vote in flight locks the form, it
   // comes back to Cancel.
   useEffect(() => {
@@ -163,7 +164,7 @@ export function EvictModal(props: {
     } catch {
       disabled = active instanceof HTMLButtonElement && active.disabled;
     }
-    if (!active || active === document.body || disabled) cancelRef.current?.focus();
+    if (!active || active === document.body || active === dialogRef.current || disabled) cancelRef.current?.focus();
   }, [busy, locked]);
   const submit = async () => {
     if (locked) return;
@@ -358,20 +359,21 @@ export function ReRootNotice(props: {
 }) {
   const { link, passphrase, fingerprint, removed, removedAbsent, othersEnded } = props.view;
   const secret = link || passphrase || null;
-  const copyRef = useRef<HTMLButtonElement>(null);
-  const doneRef = useRef<HTMLButtonElement>(null);
+  // It opens when the last person agrees, which can be while someone types, so
+  // focus goes to the dialog itself: the next space would copy the new link
+  // over the clipboard, or close the notice unread.
   const dialogRef = useRef<HTMLDivElement>(null);
-  useDialogFocus(secret ? copyRef : doneRef, props.returnFocus);
+  useDialogFocus(dialogRef, props.returnFocus);
   useDialogKeys(dialogRef);
   const isLink = link ? true : passphrase ? false : props.wayKind === "link";
   return (
     <div className="modal-backdrop">
-      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="reroot-title" ref={dialogRef} tabIndex={-1}>
+      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="reroot-title" aria-describedby="reroot-body" ref={dialogRef} tabIndex={-1}>
         <h2 id="reroot-title" className="micro-label">
           {isLink ? EVICT_COPY.newLinkTitle : EVICT_COPY.newPassTitle}
         </h2>
         {removed && <p>{removedLine(removed, removedAbsent === true)}</p>}
-        {secret ? <p>{EVICT_COPY.newWayBody}</p> : <p>{noWayText(props.wayKind)}</p>}
+        <p id="reroot-body">{secret ? EVICT_COPY.newWayBody : noWayText(props.wayKind)}</p>
         {link ? (
           <code className="mono" data-new-link="" style={{ wordBreak: "break-all" }}>
             {link}
@@ -394,11 +396,11 @@ export function ReRootNotice(props: {
         )}
         <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>
           {secret && (
-            <button ref={copyRef} onClick={() => props.onCopy(secret)}>
+            <button onClick={() => props.onCopy(secret)}>
               {EVICT_COPY.copy}
             </button>
           )}
-          <button id="reroot-done" ref={doneRef} className="primary" onClick={props.onDone}>
+          <button id="reroot-done" className="primary" onClick={props.onDone}>
             {EVICT_COPY.done}
           </button>
         </div>

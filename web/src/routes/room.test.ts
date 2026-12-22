@@ -360,6 +360,30 @@ describe("the keyboard in the page's dialogs", () => {
     expect(focused()).toBe(typing);
   });
 
+  it("the notice with the new link, or with nothing to copy, puts no button under the next space", async () => {
+    for (const fragment of ["k=new", null]) {
+      await live();
+      const typing = onPage();
+      await act(async () => events().onReRooted!({ fragment, passphrase: null, fingerprint: "A-B", removed: null, removedAbsent: false }));
+      expect(focused().getAttribute("aria-labelledby")).toBe("reroot-title");
+      expect(document.getElementById(focused().getAttribute("aria-describedby")!)!.textContent).toMatch(/Send it to anyone|could not show the new one/);
+      await act(async () => document.getElementById("reroot-done")!.click());
+      expect(focused()).toBe(typing);
+      act(() => root!.unmount());
+      root = null;
+      document.body.innerHTML = "";
+    }
+  });
+
+  it("a second shred request does not find the focus on Approve", async () => {
+    await live();
+    await act(async () => events().onShredPrompt(request));
+    button("Approve")!.focus();
+    await act(async () => events().onShredPrompt({ requestId: "r2", initiatorPeerIdB64: "c" } as never));
+    expect(dialogs()).toEqual(["SHRED REQUESTED BY A PEER"]);
+    expect(role()).toBe("alertdialog");
+  });
+
   it("says in every request and in the shred dialog what it is about, for a screen reader too", async () => {
     const described = () =>
       (focused().getAttribute("aria-describedby") ?? "").split(" ").map((id) => document.getElementById(id)?.textContent ?? "").join(" ");

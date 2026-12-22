@@ -1483,6 +1483,8 @@ function JoinableRoom(props: RoomProps) {
       )}
       {shredPrompt && (
         <ShredVotePrompt
+          // A new question starts anew, not with the focus left on Approve.
+          key={shredPrompt.requestId}
           returnFocus={focusFallback}
           onDecide={(choice) => {
             const req = shredPrompt;

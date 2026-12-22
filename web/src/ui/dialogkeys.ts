@@ -29,13 +29,17 @@ export function useDialogKeys(dialog: RefObject<HTMLElement | null>, onEscape?: 
         return;
       }
       if (e.key !== "Tab") return;
-      const stops = [...el.querySelectorAll<HTMLElement>(CAN_FOCUS)];
-      if (stops.length === 0) return;
-      const at = stops.indexOf(document.activeElement as HTMLElement);
       // Every step is taken here and none left to the browser: Safari passes
       // over buttons on Tab unless a system setting says otherwise.
       e.preventDefault();
       e.stopPropagation();
+      const stops = [...el.querySelectorAll<HTMLElement>(CAN_FOCUS)];
+      if (stops.length === 0) {
+        // Everything in it is disabled for the moment.
+        el.focus();
+        return;
+      }
+      const at = stops.indexOf(document.activeElement as HTMLElement);
       const next = at === -1 ? (e.shiftKey ? stops.length - 1 : 0) : (at + (e.shiftKey ? -1 : 1) + stops.length) % stops.length;
       stops[next].focus();
     };

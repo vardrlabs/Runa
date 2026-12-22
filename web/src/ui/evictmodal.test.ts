@@ -101,6 +101,21 @@ describe("Tab in the remove-someone dialog", () => {
   });
 });
 
+describe("Tab while the new keys are made, when everything in the dialog is disabled", () => {
+  it("stays in the dialog, and Cancel has the focus once it can be used", async () => {
+    let finish: (code: string | null) => void = () => {};
+    render("IDLE", undefined, () => new Promise((r) => (finish = r)));
+    act(() => (document.getElementById("evict-propose") as HTMLButtonElement).click());
+    const tabbed = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    act(() => void document.activeElement!.dispatchEvent(tabbed));
+    // Left to the browser, it went on into the editor under the dialog.
+    expect(tabbed.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(dialog());
+    await act(async () => finish("failed"));
+    expect(document.activeElement).toBe(cancelButton());
+  });
+});
+
 describe("the ask dialog while this tab's own request is open (fourth final wave, I2)", () => {
   it("closes without withdrawing, from Close and from Escape, and withdraws only from Withdraw request", () => {
     render("VOTING");
