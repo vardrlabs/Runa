@@ -64,6 +64,43 @@ where
     Err(WireCode::AuthFailed)
 }
 
+/// The largest JSON body a joined client's own small frames may carry. Honest
+/// ones are under two hundred bytes.
+const SMALL_BODY_MAX: usize = 4 * 1024;
+
+/// The small JSON bodies a joined client sends. Each is read into its own
+/// type, never into a `serde_json::Value`: building a `Value` from what a
+/// client sends is the shape a crafted document can use to exhaust the stack
+/// (RUSTSEC-2026-0650), and an ordinary one of 1 MiB of brackets made a
+/// hundred times its size of heap. A field of the wrong type is read as
+/// absent.
+#[derive(Deserialize)]
+struct SyncReqBody {
+    #[serde(default)]
+    from_index: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct TtlExtendBody {
+    #[serde(default)]
+    add_secs: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct PurgeAckBody {
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+/// Reads one of those bodies, or nothing if it is too large to be one.
+fn small_body<'a, T: Deserialize<'a>>(data: &'a [u8]) -> Option<T> {
+    let body = data.get(HEADER_LEN..)?;
+    if body.len() > SMALL_BODY_MAX {
+        return None;
+    }
+    serde_json::from_slice(body).ok()
+}
+
 #[derive(Deserialize, Default)]
 struct JoinBody {
     #[serde(default)]
@@ -1262,10 +1299,7 @@ async fn process_frame(
         }
 
         FT_DOC_SYNC_REQ => {
-            let from_index: u64 = serde_json::from_slice::<serde_json::Value>(&data[HEADER_LEN..])
-                .ok()
-                .and_then(|v| v.get("from_index").and_then(|x| x.as_u64()))
-                .unwrap_or(0);
+            let from_index: u64 = small_body::<SyncReqBody>(data).and_then(|b| b.from_index).unwrap_or(0);
             // The permit caps this at one replay per connection: without it,
             // a peer could fire sync requests at the frame limit and have the
             // server walk the whole log for each one, even while a replay is
@@ -1406,9 +1440,7 @@ async fn process_frame(
         }
 
         FT_TTL_EXTEND => {
-            let add_secs = serde_json::from_slice::<serde_json::Value>(&data[HEADER_LEN..])
-                .ok()
-                .and_then(|v| v.get("add_secs").and_then(|x| x.as_u64()));
+            let add_secs = small_body::<TtlExtendBody>(data).and_then(|b| b.add_secs);
             if let Some(add) = add_secs {
                 if !(1..=720 * 3600).contains(&add) {
                     return Err(None);
@@ -1436,9 +1468,7 @@ async fn process_frame(
         }
 
         FT_PURGE_ACK => {
-            let request_id = serde_json::from_slice::<serde_json::Value>(&data[HEADER_LEN..])
-                .ok()
-                .and_then(|v| v.get("request_id").and_then(|x| x.as_str()).map(str::to_string));
+            let request_id = small_body::<PurgeAckBody>(data).and_then(|b| b.request_id);
             if let Some(request_id) = request_id {
                 if request_id.len() > crate::runar::room::MAX_PURGE_REQUEST_ID_LEN {
                     return Err(None);
@@ -1614,6 +1644,19 @@ fn envelop_entry(entry: &LogEntry, index: Option<u64>) -> Bytes {
 #[cfg(test)]
 mod charge_tests {
     use super::*;
+
+    #[test]
+    fn a_person_in_the_roster_fits_what_the_write_cap_allows() {
+        let one = RosterJson {
+            peer_id: B64.encode([2; 16]),
+            pubkey: Some(B64.encode([3; 65])),
+            joined_at_seq: u64::MAX,
+            kx_pubkey: Some(B64.encode([4; 65])),
+            kx_sig: Some(B64.encode([1; 64])),
+        };
+        let len = serde_json::to_vec(&one).unwrap().len() + 1;
+        assert!(len <= crate::config::ROSTER_ENTRY_MAX, "a roster entry is {len} bytes");
+    }
 
     #[test]
     fn the_events_a_join_and_a_ttl_extension_send_fit_what_they_are_charged() {
