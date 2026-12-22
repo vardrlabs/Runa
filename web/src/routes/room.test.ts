@@ -150,6 +150,30 @@ describe("a tab the server will not take any more (4016)", () => {
   });
 });
 
+describe("the fingerprint after the link changed", () => {
+  it("stays the new one when the connection drops and comes back (audit SC-5)", async () => {
+    const { hkdfBits, INFO_FP } = await import("../crypto/keys");
+    const { fingerprintWords } = await import("../crypto/fingerprint");
+    const { fragmentWithKey } = await import("../keys-session");
+    const seed = await hkdfBits(new Uint8Array(32).fill(3), new Uint8Array(16).fill(4), INFO_FP, 32);
+    const old = fingerprintWords(seed).join("-").toUpperCase();
+    await live();
+    await act(async () => void (await new Promise((r) => setTimeout(r, 50))));
+    expect(page()).toContain(old);
+
+    const fragment = fragmentWithKey(new Uint8Array(32).fill(5), new Uint8Array(16).fill(6));
+    await act(async () => events().onReRooted?.({ fragment, passphrase: null, fingerprint: "NEW-FINGERPRINT", removed: null, removedAbsent: false }));
+    await click("Done");
+    expect(page()).toContain("NEW-FINGERPRINT");
+    await act(async () => {
+      events().onJoinAck({} as never);
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    expect(page()).toContain("NEW-FINGERPRINT");
+    expect(page()).not.toContain(old);
+  });
+});
+
 describe("a room the server cannot find for the moment", () => {
   it("keeps the editor on screen under a notice, and lets go of it only when the room is given up", async () => {
     await live();

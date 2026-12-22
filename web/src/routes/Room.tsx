@@ -190,6 +190,9 @@ function JoinableRoom(props: RoomProps) {
   // The room's key as it stands: the link it was opened with, until a
   // re-root replaces it (amendment K).
   const fragmentRef = useRef(props.fragment);
+  // Whether a re-root has replaced it. The fingerprint then came with the
+  // re-root's notice, and the keys the page was opened with give an old one.
+  const movedRef = useRef(false);
   const levelRef = useRef<SecurityLevel>("highest");
   const restartAnnouncedRef = useRef(false);
   const [showExtNotice, setShowExtNotice] = useState(() => !extNoticeShown);
@@ -375,13 +378,11 @@ function JoinableRoom(props: RoomProps) {
               try {
                 const { fingerprintWords } = await import("../crypto/fingerprint");
                 const { hkdfBits, INFO_FP } = await import("../crypto/keys");
-                if (args.roomSalt && args.passMaterial) {
-                  const seed = await hkdfBits(args.passMaterial, args.roomSalt, INFO_FP, 32);
-                  setFingerprint(fingerprintWords(seed).join("-").toUpperCase());
-                } else if (args.linkSecret && args.roomSalt) {
-                  const seed = await hkdfBits(args.linkSecret, args.roomSalt, INFO_FP, 32);
-                  setFingerprint(fingerprintWords(seed).join("-").toUpperCase());
-                }
+                const secret = args.passMaterial ?? args.linkSecret;
+                if (!secret || !args.roomSalt) return;
+                const seed = await hkdfBits(secret, args.roomSalt, INFO_FP, 32);
+                // Read after the awaits: a re-root may have landed meanwhile.
+                if (!movedRef.current) setFingerprint(fingerprintWords(seed).join("-").toUpperCase());
               } catch { void 0; }
             })();
           },
@@ -546,7 +547,9 @@ function JoinableRoom(props: RoomProps) {
               fragmentRef.current = r.fragment;
               replaceRoomKey(props.roomIdHex, r.fragment, levelRef.current);
             }
-            if (r.fingerprint) setFingerprint(r.fingerprint);
+            movedRef.current = true;
+            // Empty if it could not be worked out: none beats an old one.
+            setFingerprint(r.fingerprint);
             shredOpenRef.current = false;
             setShredOpen(false);
             setShredPrompt(null);
