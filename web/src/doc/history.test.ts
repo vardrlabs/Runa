@@ -420,6 +420,50 @@ describe("content the editor holds differently", () => {
     expect(sync()).toBe("ab\uFFFDX\uFFFDcd");
   });
 
+  /// Puts characters in the text that say they belong to another type: a
+  /// member sends one letter, then the same letter again as the start of a
+  /// longer piece from elsewhere. Yjs links what is new behind the letter it
+  /// has and keeps the other parent, and whatever an honest person types after
+  /// it takes that parent too, on every tab but their own.
+  function plant(d: Y.Doc, elsewhere: (evil: Y.Doc) => Y.Text) {
+    const known = Y.encodeStateVector(d);
+    const evil = new Y.Doc();
+    evil.clientID = 9;
+    Y.applyUpdate(evil, Y.encodeStateAsUpdate(d));
+    const parent = elsewhere(evil);
+    let last = evil.getText("content")._start!;
+    while (last.right) last = last.right;
+    const send = (client: number, origin: Y.ID | null, right: Y.ID | null, parent: unknown, s: string) =>
+      evil.store.clients.set(client, [new Y.Item(Y.createID(client, 0), null, origin, null, right, parent as never, null, new Y.ContentString(s))]);
+    send(7, last.lastId, null, null, "|");
+    Y.applyUpdate(d, Y.encodeStateAsUpdate(evil, known), "remote");
+    send(8, null, null, parent._item ? parent._item.id : parent, "oo");
+    send(7, Y.createID(8, 0), Y.createID(8, 1), null, "|#");
+    Y.applyUpdate(d, Y.encodeStateAsUpdate(evil, known), "remote");
+  }
+
+  it.each([
+    ["another text", (evil: Y.Doc) => evil.getText("other")],
+    ["a nested one", (evil: Y.Doc) => evil.getMap("m").set("t", new Y.Text())],
+  ])("text that says it belongs to %s is shown, deleted and brought back like any other", (_name, elsewhere) => {
+    const { tabs: [a, b], sync } = room("start ");
+    plant(a.ydoc, elsewhere);
+    plant(b.ydoc, elsewhere);
+    expect(sync()).toBe("start |#");
+    a.step([8, 0, "honest words"]);
+    expect(sync()).toBe("start |#honest words");
+    b.step([0, 0, "B"]);
+    b.step([9, 12, ""]);
+    expect(sync()).toBe("Bstart |#");
+    b.model.undo();
+    expect(sync()).toBe("Bstart |#honest words");
+    b.model.redo();
+    expect(sync()).toBe("Bstart |#");
+    // And a deletion of nothing but that.
+    a.step([8, 1, ""]);
+    expect(sync()).toBe("Bstart |");
+  });
+
   it("a change of line ends is not a step", () => {
     const { tabs: [a] } = room("one\ntwo\n");
     a.model.pushEOL(monaco.editor.EndOfLineSequence.CRLF);

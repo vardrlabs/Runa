@@ -156,6 +156,33 @@ describe("what a member can write that the editor cannot hold", () => {
     expect(a.model.getValue()).toBe(a.text.toString());
   });
 
+  it("text that says it belongs elsewhere is gone from the editor when someone deletes it", () => {
+    // A member sends one letter, then the same letter again as the start of a
+    // longer piece from another text. Yjs links the rest behind the letter it
+    // has and keeps the other text as its parent, so it reports what happens
+    // to it there. The editor went on showing what had been deleted, and the
+    // next deletion took other characters than the ones selected.
+    const a = tab("Dear all, ");
+    const known = Y.encodeStateVector(a.ydoc);
+    const evil = new Y.Doc();
+    Y.applyUpdate(evil, Y.encodeStateAsUpdate(a.ydoc));
+    const send = (client: number, origin: Y.ID | null, right: Y.ID | null, parent: Y.Text | null, s: string) =>
+      evil.store.clients.set(client, [new Y.Item(Y.createID(client, 0), null, origin, null, right, parent, null, new Y.ContentString(s))]);
+    send(7, evil.getText("content")._start!.lastId, null, null, "|");
+    Y.applyUpdate(a.ydoc, Y.encodeStateAsUpdate(evil, known), "remote");
+    send(8, null, null, evil.getText("other"), "oo");
+    send(7, Y.createID(8, 0), Y.createID(8, 1), null, "|#####");
+    Y.applyUpdate(a.ydoc, Y.encodeStateAsUpdate(evil, known), "remote");
+    expect(a.model.getValue()).toBe("Dear all, |#####");
+    type(a.model, 16, "the budget is 100 and not 200.");
+    remote(a.ydoc, (t) => t.delete(11, 5));
+    expect(a.model.getValue()).toBe("Dear all, |the budget is 100 and not 200.");
+    type(a.model, a.model.getValue().indexOf("and "), "", 4);
+    expect(a.model.getValue()).toBe("Dear all, |the budget is 100 not 200.");
+    expect(a.text.toString()).toBe(a.model.getValue());
+    expect(a.binding.repairs).toBe(0);
+  });
+
   it("deleting everything takes what cannot be seen with it", () => {
     const a = tab("one two");
     remote(a.ydoc, (t) => { t.insert(3, "\r"); t.insertEmbed(2, { a: 1 }); });

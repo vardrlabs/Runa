@@ -428,10 +428,12 @@ export function bindMonaco(
 
   text.observe(observer);
 
-  // A write can split an emoji here without an event for this text: when what
-  // it inserts is gone as soon as it arrives or belongs elsewhere, or when it
-  // deletes an empty range in the middle of one. Any split leaves Yjs with one
-  // more struct until the transaction is over, so the text is read again only
+  // A write can change this text without an event for it. It can split an emoji
+  // here, when what it inserts is gone as soon as it arrives or belongs
+  // elsewhere, or when it deletes an empty range in the middle of one. And it
+  // can add or delete text here that says it belongs to another type. The first
+  // leaves Yjs with one more struct until the transaction is over and the
+  // others are in what it added or deleted, so the text is read again only
   // then, and not for a replay of what this tab already has.
   const structs = new WeakMap<Y.Transaction, number>();
   const structCount = (): number => {
@@ -444,7 +446,7 @@ export function bindMonaco(
   };
   const afterTransaction = (tr: Y.Transaction): void => {
     if (tr.origin === "local" || tr.changed.has(text as never)) return;
-    if (structs.get(tr) !== structCount()) reconcile();
+    if (tr.deleteSet.clients.size > 0 || structs.get(tr) !== structCount()) show(tr);
   };
   ydoc.on("beforeTransaction", beforeTransaction);
   ydoc.on("afterTransaction", afterTransaction);

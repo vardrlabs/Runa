@@ -26,6 +26,16 @@ section, so this file is not documentation of the release, it is part of it.
   oldest steps go first. As before, reloading the page or opening a new tab
   starts without anything to undo.
 
+### Security
+
+- **A member with a changed client could make your next edit land on the wrong
+  characters.** They could plant text in a document that claimed to belong
+  somewhere else. When somebody deleted it, your editor went on showing it, and
+  until the next edit put it right everything after it was that many characters
+  off: in my test, deleting "and " from "100 and not 200" left "100 and n00".
+  0.6.0 fixed other ways to do this and missed this one. The editor now shows
+  such text like any other and drops it when it is deleted.
+
 ## 0.6.0
 
 **Upgrading from 0.5.x: copy your documents out before the upgrade, because
