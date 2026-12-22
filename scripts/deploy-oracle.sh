@@ -37,19 +37,20 @@ SKIP_WEB_BUILD=${RUNA_SKIP_WEB_BUILD:-0}
 # Sizing. The cgroup cap and the RUNA_* ceilings must move together, or the
 # kernel kills the process and every live document dies with it:
 #   peak ~= 25 MB + 40 MB rate-limiter tables + 16 MB file threads' stacks
-#           + 1.05 x LOG_MB
+#           + 2 x LOG_MB (history, and the holes the allocator leaves in it)
 #           + CONNECTIONS x (QUEUE_KB + 4 x (1 MiB frame + 8 KB)
 #                            + 2 x (1 MiB frame + 24 KB)
 #                            + 2 x 64 KB receive buffer + 2 x 64 KB send buffer)
 #           + 160 B x max(64 x ROOMS, 65536) records of ended rooms (~10 MB)
 #           + 544 KB x 128 HTTP places x listeners (2 with RUNA_ONION=1)
+#           + CONNECTIONS x 256 KB sockets of ended connections
 # The queue is never less than two frames (2048 KB), whatever QUEUE_KB says.
-# The defaults come to 2046 MB with the onion service on, so they suit a host
+# The defaults come to 2180 MB with the onion service on, so they suit a host
 # with ~4 GB. Lower RUNA_CONNS along with the two caps for a smaller one.
 # docs/DEPLOY.md, Sizing, explains the terms.
 MEM_MAX=${RUNA_MEM_MAX:-2560M}
 MEM_HIGH=${RUNA_MEM_HIGH:-2200M}
-LOG_MB=${RUNA_LOG_MB:-400}
+LOG_MB=${RUNA_LOG_MB:-256}
 MAX_ROOMS=${RUNA_ROOMS:-512}
 MAX_PEERS=${RUNA_PEERS:-32}
 MAX_CONNS=${RUNA_CONNS:-168}

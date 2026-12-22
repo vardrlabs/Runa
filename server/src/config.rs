@@ -433,15 +433,18 @@ impl Config {
         self.max_frame_bytes.saturating_add(TRANSPORT_SLACK)
     }
 
-    /// The most this configuration lets clients make the process hold, in
-    /// bytes, by the closed form in docs/DEPLOY.md. `server/tests/
-    /// memory_bounds.rs` measures the terms a test can.
+    /// What this configuration has to be given memory for: the sum of what
+    /// clients can make the process hold, in bytes, by the closed form in
+    /// docs/DEPLOY.md. `server/tests/memory_bounds.rs` measures the terms a
+    /// test can. The history term rests on a measurement and not on a proof
+    /// (below), so the unit's caps sit above the sum.
     ///
     /// - The process before anyone connects, the rate limiters' tables all
     ///   full, and the stacks of the threads that read files.
-    /// - The log budget, which counts every entry's record and allocations as
-    ///   well as its bytes (`log::ENTRY_OVERHEAD`), and a twentieth for the
-    ///   allocator's slack.
+    /// - Twice the log budget (`LOG_HELD_PER_BYTE`). The budget counts every
+    ///   entry's record and allocations as well as its bytes
+    ///   (`log::ENTRY_OVERHEAD`), and what the allocator cannot reuse between
+    ///   them can be as much again.
     /// - For each websocket (`websocket_bytes`): its outbound queue, full; the
     ///   websocket layer's three buffers (`transport_buffer_bytes`); and the
     ///   kernel's receive and send queues, up to twice what each is set to
@@ -455,14 +458,18 @@ impl Config {
     /// - `max_http_connections` places on each listener, at `http_conn_bytes`
     ///   each, until they finish, become websockets or stop taking their
     ///   answer for `http_write_stall`.
+    /// - The sockets of connections that have ended with something unsent
+    ///   (`bifrost::linger`), at most `max_lingering_sockets` of them, each
+    ///   with what the kernel queues both ways.
     pub fn worst_case_bytes(&self) -> u64 {
         const MIB: u64 = 1024 * 1024;
         let tombstones = crate::runar::room::tombstone_cap(self.max_rooms) as u64 * crate::runar::room::TOMBSTONE_BYTES;
         (BASELINE_MIB + LIMITER_TABLES_MIB + BLOCKING_STACKS_MIB) * MIB
-            + self.max_total_log_bytes / 20 * 21
+            + self.max_total_log_bytes.saturating_mul(LOG_HELD_PER_BYTE)
             + self.max_connections as u64 * self.websocket_bytes()
             + tombstones
             + self.http_listeners() * self.max_http_connections as u64 * self.http_conn_bytes()
+            + self.max_lingering_sockets() as u64 * (self.kernel_recv_queue() + self.kernel_send_queue())
     }
 
     /// Ended connections whose peers are still taking what they were sent, on
@@ -591,6 +598,17 @@ pub const TRANSPORT_WRITE_BUFFER: usize = 4 * 1024;
 /// amendment G), and gives up ten seconds after that; this leaves room for
 /// both and for a slow link.
 pub const HELD_WAIT_BUDGET: Duration = Duration::from_secs(100);
+
+/// Memory held for each byte of history the budget counts, as measured. An entry is an allocation of its own, made just before the
+/// copies of it that go to the room's members. Members who stop reading keep
+/// those copies queued, and when they read on, every entry is left with a hole
+/// behind it that a slightly larger frame does not fit. glibc keeps the holes,
+/// and under `mlockall` it cannot give even whole free pages back. On Linux,
+/// 382 MiB of counted history held 737 MiB with everything else closed, about
+/// half of it holes, and 202 MiB held 423 (Linux sweep, SL-2). A twentieth was
+/// counted for this before. A harsher pattern may exist: a replay of this one
+/// against the allocator alone went to four times.
+const LOG_HELD_PER_BYTE: u64 = 2;
 
 /// The process before anyone connects.
 const BASELINE_MIB: u64 = 25;
@@ -839,7 +857,8 @@ mod tests {
         assert_eq!(usual.kernel_send_queue(), 128 * 1024);
         assert_eq!(
             two.worst_case_bytes() - one.worst_case_bytes(),
-            usual.max_queued_bytes_per_conn as u64 + usual.transport_buffer_bytes() + 256 * 1024
+            usual.max_queued_bytes_per_conn as u64 + usual.transport_buffer_bytes() + 256 * 1024 + 256 * 1024,
+            "the websocket, and the place its socket may take once it has ended"
         );
         let mut big = super::Config { socket_recv_buffer: 1024 * 1024, ..super::Config::default() };
         big.settle();
@@ -853,6 +872,15 @@ mod tests {
         let mut huge = super::Config { socket_recv_buffer: usize::MAX, ..super::Config::default() };
         huge.settle();
         assert_eq!(huge.socket_recv_buffer, 4 * 1024 * 1024);
+    }
+
+    /// Linux sweep, SL-2: 382 MiB of counted history held 737 MiB, where a
+    /// twentieth more than the count had been allowed for.
+    #[test]
+    fn history_is_counted_at_what_it_was_measured_to_hold() {
+        const MIB: u64 = 1024 * 1024;
+        let held = |mib: u64| super::Config { max_total_log_bytes: mib * MIB, ..super::Config::default() }.worst_case_bytes();
+        assert!(held(382) - held(0) >= 737 * MIB);
     }
 
     #[test]

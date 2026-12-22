@@ -787,29 +787,53 @@ under the fixed handover.
   not it is waiting for queue space. The message a page joins with, up to 1 MiB
   of it, also stayed in memory for as long as its connection did, and nothing
   counted it. It is dropped now once it has been answered. The sum itself was
-  also too low in four places, and each now has a test that measures it. The
-  history budget counted only the bytes of each frame, and it now charges 176
-  bytes more for every entry, for its record and its allocations. The websocket
+  also too low in six places. The history budget counted only the bytes of each
+  frame, and it now charges 176 bytes more for every entry, for its record and
+  its allocations. The sum also counts the whole budget twice, because the
+  allocator can be left with as much again in holes between the entries, which
+  it can neither fill nor give back: on Linux, members who stopped reading and
+  read on later made 382 MB of history hold 737 MB. That factor is what I
+  measured, and I can't rule out a worse pattern, so the unit's caps stay above
+  the sum. The sockets of connections that have ended count too; they have their
+  own entry below. The websocket
   layer's three buffers grow by doubling and never shrink, so one connection's
   can reach 6 MiB, and each is counted at twice what it may hold. The rate
   limiters' tables count 40 MB. The threads that read files are now eight at
   most and count 16 MB, because the server locks its memory and each thread's
   whole stack is then resident. The server prints its own worst case at boot as
   `worst_case_mib`, and on Linux it now logs an error if that is over the memory
-  limit it runs under. The values shipped through 0.5.6 come to 5226 MB with the
-  onion service on, so the shipped ones are now 400 MB of history and 168
+  limit it runs under. The values shipped through 0.5.6 come to 6019 MB with the
+  onion service on, so the shipped ones are now 256 MB of history and 168
   connections (42 from one address) with a 2048 KB queue. With the records of
   ended rooms and the HTTP connections, both in their own entries, and the
-  kernel's socket buffers in the entry after this one, that is 2046 MB, under
+  kernel's socket buffers in the entry after this one, that is 2180 MB, under
   the unit's new `MemoryHigh=2200M` and `MemoryMax=2560M`. Tests fail if the
   files that state these figures drift apart. The Dockerfile's defaults said
-  they suited a 256 MB container and allowed about 2 GB; they now come to 508 MB
-  with 36 connections, 96 MB of history and 32 HTTP places, and a test holds
+  they suited a 256 MB container and allowed about 2 GB; they now come to 493 MB
+  with 30 connections, 64 MB of history and 32 HTTP places, and a test holds
   them to the 512 MB container they say they suit. **A server set up before this
   keeps its own `/etc/runa/runa.env` through a redeploy, so three lines there
-  have to be changed by hand:** `RUNA_MAX_TOTAL_LOG_MB=400`,
+  have to be changed by hand:** `RUNA_MAX_TOTAL_LOG_MB=256`,
   `RUNA_MAX_CONNECTIONS=168` and `RUNA_MAX_CONNS_PER_IP=42`. The deploy warns if
   they don't fit. All of this has been in every release since 0.2.0-rc.2.
+- **A dropped connection went on holding memory for five minutes.** When a
+  member stops reading, the room drops them within seconds and their place is
+  free again. The kernel kept their socket, though, with everything they hadn't
+  taken, and went on offering it for five and a half minutes. Someone who
+  joined, stopped reading, got dropped and joined again could pile those up:
+  155 places used that way left 10,850 sockets and 425 MB in the kernel after
+  five minutes, in a test on Linux, still growing and counted by nothing. That
+  memory belongs to every TCP connection on the box, so with the limits a 4 GB
+  machine has, another visitor's page load took up to 12 seconds meanwhile. Now
+  the client gets up to 30 seconds without taking a byte, and two minutes in
+  all, and then the connection is reset, which frees the memory. Someone on a
+  slow link still gets the last thing they were sent, which can be their room's
+  new link or their restart ticket, and a member who was typing when they were
+  closed no longer loses it to a reset. At most as many of these sockets as
+  there are websockets are kept at once, and past that the client holding the
+  most of them loses one of its own. 0.5.6 has the same gap, but a dropped
+  member keeps its place there until the write limit, so it is far slower to
+  use. The quick drop that made it cheap is new in 0.6.0.
 - **A held connection could fill the box's TCP memory.** While the room's
   sending budget holds a member's message, the server stops reading that
   connection, and Linux let the sender keep filling the connection's receive
@@ -848,9 +872,9 @@ under the fixed handover.
   half of the budget is set aside as a floor for each room
   (`RUNA_MAX_TOTAL_LOG_MB / 2 / RUNA_MAX_ROOMS`, 512 KiB at the defaults): a
   room always gets its floor, and only what it holds above that comes from
-  the half all rooms share. At the shipped deploy values the floor is 400 KiB.
+  the half all rooms share. At the shipped deploy values the floor is 256 KiB.
   Filling the shared half no longer stops anyone else's room from taking
-  edits up to its floor, but it is still easy: the shared half is 200 MiB at
+  edits up to its floor, but it is still easy: the shared half is 128 MiB at
   those values, which one address can fill in minutes. While it is full, a
   room holding more than its floor between snapshots is refused edits until
   its next snapshot, and a room whose document alone is larger than its
