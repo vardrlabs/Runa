@@ -838,9 +838,15 @@ struct PurgeAckSet {
     /// have to ack.
     cohort: std::collections::HashSet<[u8; 16]>,
     opened: Instant,
-    /// Someone left without acking within `SHRED_DEPARTURE_GRACE` of when
-    /// this set would have completed. From then on everyone connected has to
-    /// have acked too, so the member who left, once back, has to agree.
+    /// Everyone connected when the set completes has to have acked too, not
+    /// only the cohort. Set from the start when no valid shred request says
+    /// who the vote reached: the cohort is then only whoever was connected
+    /// at the first ack, and one member's two tabs could ack 30 seconds
+    /// apart, the first while everyone else was out for a moment, and purge
+    /// the room with them back in it (Mythos audit, MP-1). Set later, on any
+    /// set, once someone has left without acking within
+    /// `SHRED_DEPARTURE_GRACE` of when it would have completed, so the
+    /// member who left, once back, has to agree.
     held: bool,
     /// A timer will settle this set (`settle_purge`). Kept past
     /// `PURGE_ACK_TTL` until it has.
@@ -2006,9 +2012,10 @@ impl Room {
         if request_id.is_empty() || request_id.len() > MAX_PURGE_REQUEST_ID_LEN {
             return PurgeAckStatus::Pending;
         }
-        // The quorum is measured against the peers connected *right now*, and
-        // an ack only counts while its peer is still one of them. Previously
-        // the ledger kept every ack forever and compared its size against a
+        // An ack is taken only from a peer connected when it arrives, and it
+        // still counts once that peer has gone: every member acks, wipes and
+        // leaves. What it counts toward is a cohort fixed at the first ack,
+        // never a live count. Previously the ledger compared its size with a
         // live count, so one peer could bank acks from throwaway connections,
         // drop them to shrink the denominator, and purge a room whose other
         // occupants had never agreed to anything.
@@ -2040,20 +2047,23 @@ impl Room {
         // `SHRED_REQUEST_WINDOW`. A closing peer, or a step's 4005, also voids
         // it, which only ever asks for more acks. So does a departure just
         // before the request (`open_shred` records nobody then): the member
-        // who left was never reached and would come back as a newcomer.
+        // who left was never reached and would come back as a newcomer. A set
+        // opened that way also needs everyone connected when it completes
+        // (`PurgeAckSet::held`): nothing says the vote ever reached whoever
+        // was out at the first ack.
         let connected: std::collections::HashSet<[u8; 16]> =
             listed.iter().filter(|p| p.tx.close.get().is_none()).map(|p| p.peer_id).collect();
         let shred = self.shred.lock().unwrap();
         let last_departure = shred.departure(now);
-        let live = match shred.opened.as_ref() {
+        let (cohort, held) = match shred.opened.as_ref() {
             Some(o)
                 if now.saturating_duration_since(o.at) < SHRED_REQUEST_WINDOW
                     && !o.reached.is_empty()
                     && o.reached.is_subset(&connected) =>
             {
-                o.reached.clone()
+                (o.reached.clone(), false)
             }
-            _ => connected.clone(),
+            _ => (connected.clone(), true),
         };
         drop(shred);
 
@@ -2071,9 +2081,9 @@ impl Room {
         }
         let set = acks.entry(request_id.to_string()).or_insert_with(|| PurgeAckSet {
             peers: std::collections::HashSet::new(),
-            cohort: live,
+            cohort,
             opened: now,
-            held: false,
+            held,
             scheduled: false,
         });
         set.peers.insert(peer_id);
@@ -3512,6 +3522,68 @@ mod purge_ack_tests {
             r.settle_purge_at("consensus", t + Duration::from_secs(31)),
             PurgeAckStatus::AllAcked("consensus".into())
         );
+    }
+
+    /// Mythos audit MP-1. The wait for a member who has just left was only
+    /// looked at by the ack that completes a set. One of a member's tabs
+    /// acked while the other person was out for a moment, which fixed a
+    /// cohort without them, and the other tab acked 30 seconds later, when
+    /// the departure no longer counted. The room was purged with that person
+    /// back in it and never asked. A set whose cohort is "everyone connected"
+    /// needs everyone connected when it completes too.
+    #[test]
+    fn acks_split_across_two_tabs_do_not_get_past_the_departure_wait() {
+        let r = room();
+        let m1 = connect_as(&r, 1);
+        let m2 = connect_as(&r, 1);
+        let a = connect_as(&r, 2);
+        r.remove_peer(&a);
+        let t = Instant::now();
+        assert_eq!(r.note_purge_ack_at("x", m1, t + Duration::from_secs(1)), PurgeAckStatus::Pending);
+        let a_again = connect_as(&r, 2);
+        assert_eq!(
+            r.note_purge_ack_at("x", m2, t + Duration::from_millis(30_500)),
+            PurgeAckStatus::Pending,
+            "one person's two tabs purged the room with someone else back in it"
+        );
+        assert_eq!(
+            r.note_purge_ack_at("x", a_again, t + Duration::from_millis(30_600)),
+            PurgeAckStatus::AllAcked("x".into())
+        );
+    }
+
+    /// The same with nobody leaving: acks sent while alone, with no request
+    /// on record, do not stand for whoever has joined by the last of them.
+    #[test]
+    fn with_no_request_someone_who_joins_between_the_acks_has_to_agree() {
+        let r = room();
+        let m1 = connect_as(&r, 1);
+        let m2 = connect_as(&r, 1);
+        assert_eq!(r.note_purge_ack("x", m1), PurgeAckStatus::Pending);
+        let _a = connect_as(&r, 2);
+        assert_eq!(r.note_purge_ack("x", m2), PurgeAckStatus::Pending);
+    }
+
+    /// An honest vote with no record to go by (one that ran past three
+    /// minutes, or began just after someone left) still ends the room: each
+    /// member acks, wipes and leaves, one after another, and someone who went
+    /// before the vote and never comes back is not waited for.
+    #[test]
+    fn an_honest_shred_without_a_record_completes_as_its_members_leave() {
+        let r = room();
+        let a = connect_as(&r, 1);
+        let b = connect_as(&r, 2);
+        let c = connect_as(&r, 3);
+        let gone = connect_as(&r, 4);
+        r.remove_peer(&gone);
+        let t = Instant::now() + Duration::from_secs(10);
+        r.note_shred_request_at(t);
+        let t = t + Duration::from_secs(60);
+        assert_eq!(r.note_purge_ack_at("consensus", a, t), PurgeAckStatus::Pending);
+        r.remove_peer(&a);
+        assert_eq!(r.note_purge_ack_at("consensus", b, t), PurgeAckStatus::Pending);
+        r.remove_peer(&b);
+        assert_eq!(r.note_purge_ack_at("consensus", c, t), PurgeAckStatus::AllAcked("consensus".into()));
     }
 
     #[test]

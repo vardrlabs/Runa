@@ -147,7 +147,11 @@ it does not wait for someone who arrived after it, because they never saw the
 vote. If any of those connections has gone, whether by a reload, a network
 blip or someone leaving, or if anyone left in the 30 seconds before the
 request or kept being turned away from the full room since, it waits for everyone connected instead, so a member who reloads or
-drops cannot be left out of a vote. A purge that would complete less than 30
+drops cannot be left out of a vote. It asks that again when the last ack
+arrives: when no request says who the vote reached, everyone connected at that
+moment has to have acked, so one member cannot ack from one tab while the
+others are out for a moment and from a second tab once they are back. The
+price is that someone who arrives between those acks keeps the room open. A purge that would complete less than 30
 seconds after someone left without acking waits until that is 30 seconds old,
 and then needs everyone connected, so a member cannot make the server drop the
 others and ack before they are back. A member the server drops counts as

@@ -214,14 +214,14 @@ known limits.
   amendment J for the limits and the overlap window.
 - Any encrypted frame whose header epoch is below the room's is refused once
   the overlap window has passed (amendment J).
-- PURGE_ACK: mark requester as acked for `{request_id}`; when every currently
-  connected socket has acked the same id, execute surtr purge. An ack counts
-  only while the peer that sent it is still connected, and the ledger is
-  bounded (16 request ids, 128-byte ids, 5-minute expiry). Otherwise a peer
-  could bank approvals from throwaway sockets, drop them to shrink the
-  denominator, and purge a room the remaining occupants never voted on. There
-  is no
-  timeout path: an unacknowledged request leaves the room intact.
+- PURGE_ACK: count the sender's ack for `{request_id}`, and purge the room
+  once everyone who has to agree has acked the same id. Amendment A says who
+  that is. The server fixes it when the first ack for the id arrives, so a peer
+  cannot bank approvals from throwaway sockets and drop them to shrink the
+  count. An ack is taken only from a connected peer and still counts after that
+  peer has left, because every member acks, wipes and leaves. The ledger holds
+  at most 16 request ids of at most 128 bytes, and drops a set that has not
+  completed after 30 seconds. An unacknowledged request leaves the room intact.
 
 ## Flow limits
 
@@ -336,7 +336,14 @@ connection the request reached has gone (left, reloaded, reconnected after a
 network blip, or been dropped by the server), the record is void and every
 connected peer is in the cohort, as with no request in the last 180 seconds:
 the server cannot tell a departure from a reload, and a reload makes a new
-connection and a new signing key. A request that passes within 30 seconds
+connection and a new signing key. A cohort taken that way is only whoever was
+connected at the first ack, so when such a set completes, everyone connected
+at that moment has to have acked as well. Before the audit of December 2026
+(MP-1) only the first ack's cohort counted, and one member could ack from one
+tab while the others were out for a moment and from a second tab 30 seconds
+later, and purge the room with the others back in it and never asked. The cost
+is that when no record counts, someone who arrives between the first ack and
+the last keeps the room open. A request that passes within 30 seconds
 after any connection left the room, a wait that a JOIN refused because the
 room is full can keep open (below), is recorded as reaching nobody, which
 voids it in the same way: the member who left was not reached, and would come back
