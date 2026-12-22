@@ -149,9 +149,13 @@ $SSH "RUNA_HOST=$HOST bash -euo pipefail -s" <<'REMOTE'
 
   # Being in the file is not the same as being in the running config: Caddy's
   # reload goes through its admin API and can no-op silently.
+  # Captured first and matched without a pipe: under pipefail, `grep -q` stops
+  # reading at the first match, curl dies of SIGPIPE on a long config, and the
+  # test reads as false, which here restarts Caddy for every site on the box.
   vhost_is_live() {
-    curl -sf --max-time 3 http://127.0.0.1:2019/config/ 2>/dev/null \
-      | grep -q "$RUNA_HOST"
+    local live
+    live=$(curl -sf --max-time 3 http://127.0.0.1:2019/config/ 2>/dev/null || true)
+    case "$live" in *"$RUNA_HOST"*) return 0 ;; *) return 1 ;; esac
   }
 
   if sudo grep -q "^${RUNA_HOST}[[:space:]]*{" "$CADDYFILE"; then
@@ -203,9 +207,11 @@ done
         Check: sudo journalctl -u caddy --since '5 min ago' | tail -30"
 ok "https://$HOST/ serves 200"
 
-curl -s --max-time 5 "https://$HOST/version" | grep -q "$COMMIT" \
-  && ok "/version reports the deployed commit" \
-  || warn "/version does not report $COMMIT"
+VERSION="$(curl -s --max-time 5 --retry 4 --retry-delay 2 "https://$HOST/version" || true)"
+case "$VERSION" in
+  *"\"commit\":\"$COMMIT\""*) ok "/version reports the deployed commit" ;;
+  *) die "https://$HOST/version does not report $COMMIT: ${VERSION:-no answer}" ;;
+esac
 
 if [ -n "${RUNA_NEIGHBOUR_URL:-}" ]; then
   N="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$RUNA_NEIGHBOUR_URL" || true)"

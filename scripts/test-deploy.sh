@@ -240,6 +240,17 @@ run "$C" "$BUNDLE" 0 rolback
 check "a mistyped mode deploys nothing" test "$R" = 2
 check "and does not reach the box" not test -s "$T/ssh.log"
 
+echo "── deploy-docker.sh ──"
+# A running config far longer than a pipe holds, with the host at its start.
+cat > "$T/live.sh" <<S
+set -euo pipefail
+curl() { echo runa.example.com; head -c 2000000 /dev/zero | tr '\\0' x; }
+$(sed -n '/^  vhost_is_live() {/,/^  }/p' "$REPO/scripts/deploy-docker.sh")
+RUNA_HOST=\$1; vhost_is_live
+S
+check "a live vhost is seen in a long config" bash "$T/live.sh" runa.example.com
+check "and a missing one is not" not bash "$T/live.sh" other.example.com
+
 for f in "$REPO"/scripts/*.sh; do check "bash -n $(basename "$f")" bash -n "$f"; done
 
 echo
