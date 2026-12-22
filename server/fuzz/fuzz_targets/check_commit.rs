@@ -16,7 +16,8 @@
 //!   applies, and is refused as such once the epoch and root are right;
 //! - an applied commit was sent by one of its voters, at the room's epoch
 //!   and root, within 150 s of that sender's own request, with no ticket
-//!   handed out; its voters were connected under the keys they were checked
+//!   handed out; each voter but the sender had sent a vote since that
+//!   request; its voters were connected under the keys they were checked
 //!   against, joined before the request, and are the whole of that cohort
 //!   apart from the target; afterwards the room is one epoch on and that
 //!   epoch is its root, opens with the new key and not the old, refuses a
@@ -99,7 +100,10 @@ fuzz_target!(|data: &[u8]| {
     let mut peers: Vec<Peer> = Vec::new();
     let mut gone: Vec<Id> = Vec::new();
     // Each sender's latest request: when, and the next join's sequence then.
-    let mut requests: HashMap<Id, (Duration, u64)> = HashMap::new();
+    // And where it stands among the requests and votes so far.
+    let mut requests: HashMap<Id, (Duration, u64, u64)> = HashMap::new();
+    let mut votes: HashMap<Id, u64> = HashMap::new();
+    let mut order = 0u64;
     let frame = Bytes::from(vec![0u8; 40]);
     let err = Bytes::from_static(b"E");
 
@@ -114,7 +118,7 @@ fuzz_target!(|data: &[u8]| {
         let op = input.byte();
         let arg = input.byte();
         let live = |room: &Room, id: &Id| room.is_live(id);
-        match op % 10 {
+        match op % 12 {
             0 | 1 => {
                 let key = usize::from(arg % 3);
                 let kx = (arg & 4 == 0).then(|| PeerKx { pubkey: vec![4; 65], sig: vec![1; 64] });
@@ -145,9 +149,10 @@ fuzz_target!(|data: &[u8]| {
             3 => {
                 if !peers.is_empty() {
                     let id = peers[usize::from(arg) % peers.len()].id;
-                    room.note_evict_request(id);
+                    assert_eq!(room.note_evict_request(id), live(&room, &id), "a room made here refused a request");
                     if live(&room, &id) {
-                        requests.insert(id, (clock, next_seq));
+                        order += 1;
+                        requests.insert(id, (clock, next_seq, order));
                     }
                 }
             }
@@ -180,6 +185,16 @@ fuzz_target!(|data: &[u8]| {
                 } else {
                     Duration::from_secs(u64::from(arg & 0x7f) * 3)
                 };
+            }
+            10 | 11 => {
+                // Votes: everyone's, or one member's.
+                for (i, p) in peers.iter().enumerate() {
+                    if op % 12 == 11 || i == usize::from(arg) % peers.len() {
+                        room.note_evict_vote(p.id);
+                        order += 1;
+                        votes.insert(p.id, order);
+                    }
+                }
             }
             7 => {
                 if arg == 0xa5 {
@@ -295,7 +310,7 @@ fuzz_target!(|data: &[u8]| {
                         assert_eq!(header, epoch);
                         assert_eq!(rr.root, root_epoch);
                         assert!(voter_ids.contains(&sender), "applied a commit its sender did not vote for");
-                        let (at, since) = *requests.get(&sender).expect("applied with no request on record");
+                        let (at, since, asked) = *requests.get(&sender).expect("applied with no request on record");
                         assert!(clock - at < WINDOW, "applied a commit from a request {:?} old", clock - at);
                         // The voters: connected, under the keys checked, from
                         // before the request, and the whole cohort.
@@ -303,6 +318,10 @@ fuzz_target!(|data: &[u8]| {
                             let p = before.iter().find(|p| p.0 == *v).expect("a voter was not connected");
                             assert_eq!(p.1.as_deref(), Some(key.as_slice()), "a voter's key was not its own");
                             assert!(p.3 < since, "a voter joined after the request");
+                            assert!(
+                                *v == sender || votes.get(v).is_some_and(|voted| *voted > asked),
+                                "applied an approval from a voter who has not answered this request",
+                            );
                         }
                         for p in &before {
                             let covered = target.is_some_and(|t| t.covers(&p.0, p.1.as_deref()));

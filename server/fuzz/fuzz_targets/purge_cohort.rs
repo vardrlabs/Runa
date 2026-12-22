@@ -18,9 +18,18 @@
 //!   last 30 s, a full room has not turned away a key holder in that time
 //!   while the window was open, and no connection the room dropped before it
 //!   acked is still closing;
-//! - P3, once deferred, everyone: a request the room put off (`Deferred`)
-//!   completes only once everyone connected has acked it, while the model's
-//!   copy of the ledger is sure the set was not dropped and recreated since;
+//! - P3, once deferred, everyone: a request the room put off (`Deferred`),
+//!   or whose first ack found no valid shred request to say who the vote
+//!   reached, completes only once everyone connected has acked it, while the
+//!   model's copy of the ledger is sure the set was not dropped and recreated
+//!   since;
+//! - P4, the promise behind the others, asked with no regard for how the room
+//!   keeps it: whoever is connected and has not acked when a room is purged
+//!   joined after a shred request, relayed when nobody had just left. P1 to
+//!   P3 were written from the mechanism, and let through two acks 30 seconds
+//!   apart around a member's reconnect (Mythos audit, MP-1);
+//! - a room a ticket brings back counts as one everybody has just left until
+//!   it is a minute old (MP-2): the model starts there too;
 //! - exactness: a purge is carried out only on the room it was decided in,
 //!   and only while the registry still holds that very room: a deferred
 //!   purge whose room a newer ticket replaced ends nothing, and the room that
@@ -43,6 +52,8 @@ use std::time::{Duration, Instant};
 const GRACE: Duration = Duration::from_secs(30);
 const ACK_TTL: Duration = Duration::from_secs(30);
 const REQUEST_WINDOW: Duration = Duration::from_secs(180);
+/// How long a room a ticket brought back waits for its members.
+const CARRY_OVER: Duration = Duration::from_secs(60);
 const MAX_IDS: usize = 16;
 const ROOM_ID: [u8; 16] = [9; 16];
 
@@ -91,15 +102,21 @@ struct MSet {
 /// each room a ticket brings back.
 #[derive(Default)]
 struct Model {
+    /// Counts joins and requests, so one can be told to come after another
+    /// at the same reading of the clock.
+    order: u64,
+    joined: HashMap<Id, u64>,
+    /// The earliest shred request relayed with no departure window open.
+    sound_request: Option<u64>,
     acked_any: HashSet<Id>,
     /// Every ack ever counted, by request id.
     acks_ever: HashMap<String, HashSet<Id>>,
     /// The first counted ack of each request id: when, who was connected,
     /// and who was connected at the latest request in its window.
     first_ack: HashMap<String, (Duration, HashSet<Id>, Option<HashSet<Id>>)>,
-    /// The latest relayed shred request: when, and who was connected after
-    /// it.
-    request: Option<(Duration, HashSet<Id>)>,
+    /// The latest relayed shred request: when, who was connected after it,
+    /// and whether a departure window was open then.
+    request: Option<(Duration, HashSet<Id>, bool)>,
     last_departure: Option<Duration>,
     departing: HashSet<Id>,
     ledger: HashMap<String, MSet>,
@@ -109,6 +126,26 @@ struct Model {
 }
 
 impl Model {
+    /// A room a ticket brings back at `t`: everyone it had is out, and they
+    /// count as having just left until the room is `CARRY_OVER` old.
+    fn carried_over(t: Duration) -> Model {
+        Model { last_departure: Some(t + (CARRY_OVER - GRACE)), ..Model::default() }
+    }
+
+    fn next(&mut self) -> u64 {
+        self.order += 1;
+        self.order
+    }
+
+    /// Whether the latest request still says who a set opened at `t` waits
+    /// for: it is recent, nobody had just left, and everyone it reached is
+    /// still here.
+    fn request_decides(&self, connected: &HashSet<Id>, t: Duration) -> bool {
+        self.request.as_ref().is_some_and(|(rt, reached, voided)| {
+            !voided && !reached.is_empty() && t.saturating_sub(*rt) < REQUEST_WINDOW && reached.is_subset(connected)
+        })
+    }
+
     fn window_open(&self, t: Duration) -> bool {
         !self.departing.is_empty() || self.last_departure.is_some_and(|d| t.saturating_sub(d) < GRACE)
     }
@@ -141,15 +178,22 @@ impl Model {
         // P2
         assert!(self.departing.is_empty(), "P2: purge of {id:?} while a dropped member is still closing");
         if let Some(d) = self.last_departure {
-            assert!(t.saturating_sub(d) >= GRACE, "P2: purge of {id:?} at {t:?}, {:?} after a departure", t - d);
+            assert!(t.saturating_sub(d) >= GRACE, "P2: purge of {id:?} at {t:?}, {:?} after a departure", t.saturating_sub(d));
         }
         // P3
         if !self.ledger_unsure {
             if let Some(set) = self.ledger.get(id) {
                 if set.held {
-                    assert!(connected.is_subset(&set.acks), "P3: a deferred purge of {id:?} completed without everyone");
+                    assert!(connected.is_subset(&set.acks), "P3: a held purge of {id:?} completed without everyone");
                 }
             }
+        }
+        // P4
+        for p in connected.difference(acked) {
+            assert!(
+                self.sound_request.is_some_and(|r| r < self.joined[p]),
+                "P4: purge of {id:?} at {t:?} with someone connected who never agreed and could have been asked",
+            );
         }
     }
 }
@@ -214,14 +258,18 @@ impl World<'_> {
         self.issued = issued;
         self.purged = false;
         self.peers.clear();
-        self.model = Model::default();
+        self.model = Model::carried_over(self.clock);
     }
 
     /// Carry out a purge the room in `room` decided, as `bifrost` does.
     fn purge(&mut self, room: &Arc<Room>) {
         let current = self.reg.get(&ROOM_ID);
         let ours = current.as_ref().is_some_and(|c| Arc::ptr_eq(c, room));
-        let was_live = room.current_state() == runa_server::runar::room::RoomState::Active;
+        // A room everyone has left is Draining, and is purged like any other.
+        let live = |r: &Room| {
+            matches!(r.current_state(), runa_server::runar::room::RoomState::Active | runa_server::runar::room::RoomState::Draining)
+        };
+        let was_live = live(room);
         let done = block_on(runa_server::surtr::purge::purge_room(self.reg, room, "fuzz"));
         assert_eq!(done, ours && was_live, "purge_room ended a room that was not the registry's, or refused its own");
         match (done, current) {
@@ -235,11 +283,7 @@ impl World<'_> {
                 let after = self.reg.get(&ROOM_ID).expect("a refused purge took the room out");
                 assert!(Arc::ptr_eq(&after, &c), "a refused purge changed which room the registry holds");
                 if !Arc::ptr_eq(&c, room) {
-                    assert_eq!(
-                        c.current_state(),
-                        runa_server::runar::room::RoomState::Active,
-                        "the room that replaced this one was touched",
-                    );
+                    assert!(live(&c), "the room that replaced this one was touched");
                 }
             }
             (false, None) => {}
@@ -284,7 +328,7 @@ impl World<'_> {
             let m = &mut self.model;
             m.acked_any.insert(pid);
             m.acks_ever.entry(id.to_string()).or_default().insert(pid);
-            let at_request = m.request.as_ref().filter(|(rt, _)| t.saturating_sub(*rt) < REQUEST_WINDOW).map(|(_, c)| c.clone());
+            let at_request = m.request.as_ref().filter(|(rt, _, _)| t.saturating_sub(*rt) < REQUEST_WINDOW).map(|(_, c, _)| c.clone());
             m.first_ack.entry(id.to_string()).or_insert_with(|| (t, connected.clone(), at_request));
             // The ledger, as `note_purge_ack_at` keeps it.
             m.ledger.retain(|_, s| s.scheduled || t.saturating_sub(s.opened) < ACK_TTL);
@@ -304,9 +348,10 @@ impl World<'_> {
                 }
             }
             if !refused {
+                let held = !m.request_decides(&connected, t);
                 m.ledger
                     .entry(id.to_string())
-                    .or_insert_with(|| MSet { opened: t, scheduled: false, held: false, acks: HashSet::new() })
+                    .or_insert_with(|| MSet { opened: t, scheduled: false, held, acks: HashSet::new() })
                     .acks
                     .insert(pid);
             }
@@ -358,7 +403,7 @@ fuzz_target!(|data: &[u8]| {
         issued: 1,
         max_peers,
         peers: Vec::new(),
-        model: Model::default(),
+        model: Model::carried_over(Duration::ZERO),
         old: Vec::new(),
         timers: Vec::new(),
     };
@@ -386,6 +431,8 @@ fuzz_target!(|data: &[u8]| {
                 let res = if arg & 4 == 0 { w.room.join(0, None, None, ptx).map(|(e, _)| e) } else { w.room.add_peer(None, None, ptx) };
                 match res {
                     Ok(e) => {
+                        let order = w.model.next();
+                        w.model.joined.insert(e.peer_id, order);
                         let rx = if arg & 0x18 == 0x18 { None } else { Some(rx) };
                         w.peers.push(Peer { id: e.peer_id, flag, rx, ended: false });
                     }
@@ -432,7 +479,12 @@ fuzz_target!(|data: &[u8]| {
                 if w.room.relay_shred_request(&Bytes::from(vec![0x20; 100]), w.peers[k].id) {
                     w.note_drops(&before, t);
                     let after = w.connected();
-                    w.model.request = Some((t, after));
+                    let voided = w.model.window_open(t);
+                    let order = w.model.next();
+                    if !voided && w.model.sound_request.is_none() {
+                        w.model.sound_request = Some(order);
+                    }
+                    w.model.request = Some((t, after, voided));
                 } else {
                     assert_eq!(before, w.connected(), "a refused request moved the room");
                 }
