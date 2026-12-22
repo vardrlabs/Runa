@@ -101,6 +101,25 @@ describe("what a member can write that the editor cannot hold", () => {
     expect([a.binding.repairs, b.binding.repairs]).toEqual([0, 0]);
   });
 
+  it("an emoji split by a write that no event reports is shown as every other tab has it", () => {
+    const a = tab("ab😀cd");
+    const item = a.text._start!;
+    const evil = new Y.Doc();
+    Y.applyUpdate(evil, Y.encodeStateAsUpdate(a.ydoc));
+    // An item that starts in the middle of the pair and ends at something
+    // already gone is gone itself, and the pair stays split.
+    evil.transact((tr) => {
+      new Y.GC(Y.createID(9, 0), 1).integrate(tr, 0);
+      const origin = Y.createID(item.id.client, item.id.clock + 2);
+      evil.store.clients.get(9)!.push(
+        new Y.Item(Y.createID(9, 1), null, origin, null, Y.createID(9, 0), evil.getText("content"), null, new Y.ContentString("Z")),
+      );
+    });
+    Y.applyUpdate(a.ydoc, Y.encodeStateAsUpdate(evil, Y.encodeStateVector(a.ydoc)), "remote");
+    expect(a.text.toString()).toBe("ab\uFFFD\uFFFDcd");
+    expect(a.model.getValue()).toBe(a.text.toString());
+  });
+
   it("deleting everything takes what cannot be seen with it", () => {
     const a = tab("one two");
     remote(a.ydoc, (t) => { t.insert(3, "\r"); t.insertEmbed(2, { a: 1 }); });
@@ -185,6 +204,129 @@ describe("what a member can write that the editor cannot hold", () => {
       expect(open(late).model.getValue()).toBe(a.model.getValue());
     }
   });
+});
+
+/// One item of `content` at `at`, as a changed client can write it: Yjs has no
+/// call that puts most of these kinds into a text.
+function itemAt(ydoc: Y.Doc, at: number, content: unknown): Uint8Array {
+  return written(ydoc, (t, tr) => {
+    // Splits the text there, so that the item can sit between.
+    t.insert(at, "|");
+    let bar = t._start!;
+    for (let i = 0; ; bar = bar.right!) {
+      if (bar.deleted || !bar.countable) continue;
+      if (i === at) break;
+      i += bar.length;
+    }
+    const id = Y.createID(tr.doc.clientID, Y.getState(tr.doc.store, tr.doc.clientID));
+    new Y.Item(id, bar, bar.lastId, bar.right, bar.right && bar.right.id, t, null, content as never).integrate(tr, 0);
+    bar.delete(tr);
+  });
+}
+
+describe("a deletion takes what was selected and nothing after it", () => {
+  // Yjs counts these when it looks for a place and does not when it deletes,
+  // so a length that allowed for them took that much visible text as well.
+  const UNCOUNTED: [string, () => unknown][] = [
+    ["a list of values", () => new Y.ContentAny(Array.from({ length: 200 }, () => 0))],
+    ["a list of JSON values", () => new Y.ContentJSON(Array.from({ length: 200 }, () => 0))],
+    ["binary content", () => new Y.ContentBinary(new Uint8Array(1))],
+    ["a subdocument", () => new Y.ContentDoc(new Y.Doc())],
+  ];
+  const LINE = "Dear all, the budget is 100. ";
+  it.each(UNCOUNTED)("across %s", (_name, content) => {
+    const a = tab(LINE + "Keep this line. ".repeat(20));
+    Y.applyUpdate(a.ydoc, itemAt(a.ydoc, 1, content()), "remote");
+    const other = new Y.Doc();
+    Y.applyUpdate(other, Y.encodeStateAsUpdate(a.ydoc));
+    const b = open(other);
+    const before = a.model.getValue();
+    type(a.model, 0, "", 9);
+    Y.applyUpdate(b.ydoc, Y.encodeStateAsUpdate(a.ydoc, Y.encodeStateVector(b.ydoc)), "remote");
+    expect([a.model.getValue(), b.model.getValue()]).toEqual([before.slice(9), before.slice(9)]);
+    // Replaced across it, and put back.
+    type(a.model, 0, "Now ", 8);
+    expect(a.model.getValue()).toBe("Now " + before.slice(17));
+    (a.model as unknown as { undo(): void }).undo();
+    expect(a.model.getValue()).toBe(a.text.toString());
+    expect([a.binding.repairs, b.binding.repairs]).toEqual([0, 0]);
+  });
+});
+
+describe("three tabs, any kind of content, several cursors", () => {
+  const CONTENT: Record<string, (r: (n: number) => number) => unknown> = {
+    any: (r) => new Y.ContentAny(Array.from({ length: 1 + r(5) }, (_, i) => i)),
+    json: (r) => new Y.ContentJSON(Array.from({ length: 1 + r(5) }, (_, i) => i)),
+    binary: () => new Y.ContentBinary(new Uint8Array(3)),
+    doc: () => new Y.ContentDoc(new Y.Doc()),
+    embed: () => new Y.ContentEmbed({ a: 1 }),
+    type: () => new Y.ContentType(new Y.Text("hidden") as never),
+    format: () => new Y.ContentFormat("b", true as never),
+    deleted: () => new Y.ContentDeleted(3),
+    string: () => new Y.ContentString("q\r\nw😀\uFEFF\r\r"),
+  };
+  const BITS = ["a", "\n", "\r", "\r\n", "\uFEFF", "😀", "xyz", "\u2028", "e\u0301", "\u0000", "👩‍👩‍👧", ""];
+  const shown = (t: Y.Text) => t.toString().replace(/\r/g, "");
+  const seeds = [1, 2, 3, 4];
+
+  it.each([...Object.keys(CONTENT), "all"].flatMap((kind) => seeds.map((seed) => [kind, seed] as const)))(
+    "%s, seed %i: every edit does what a plain string would",
+    (kind, seed) => {
+      let state = seed * 7919 + 13;
+      const r = (n: number) => (state = (state * 48271) % 2147483647) % n;
+      const kinds = kind === "all" ? Object.keys(CONTENT) : [kind];
+      for (let round = 0; round < 6; round++) {
+        const tabs = [tab("one\ntwo 😀 three\nfour five\n")];
+        for (let k = 0; k < 2; k++) {
+          const d = new Y.Doc();
+          Y.applyUpdate(d, Y.encodeStateAsUpdate(tabs[0].ydoc));
+          tabs.push(open(d));
+        }
+        const pass = (from: Y.Doc) => {
+          for (const x of tabs) if (x.ydoc !== from) Y.applyUpdate(x.ydoc, Y.encodeStateAsUpdate(from, Y.encodeStateVector(x.ydoc)), "remote");
+        };
+        for (let step = 0; step < 25; step++) {
+          const t = tabs[r(3)];
+          const act = r(10);
+          if (act < 3) {
+            const u = itemAt(t.ydoc, r(t.text.length + 1), CONTENT[kinds[r(kinds.length)]](r));
+            for (const x of tabs) Y.applyUpdate(x.ydoc, u, "remote");
+          } else if (act < 5) {
+            pass(t.ydoc);
+          } else {
+            const have = t.model.getValue();
+            const inPair = (i: number) => /^[\ud800-\udbff][\udc00-\udfff]$/.test(have.slice(Math.max(0, i - 1), i + 1));
+            const edits: { at: number; len: number; s: string }[] = [];
+            for (let from = 0, k = 1 + r(3); k > 0 && from <= have.length; k--) {
+              const at = from + r(have.length - from + 1);
+              const len = Math.min(r(6), have.length - at);
+              if (inPair(at) || inPair(at + len)) break;
+              edits.push({ at, len, s: BITS[r(BITS.length)] });
+              from = at + len + 1;
+            }
+            let want = have;
+            for (const e of [...edits].reverse()) want = want.slice(0, e.at) + e.s.replace(/\r\n?/g, "\n") + want.slice(e.at + e.len);
+            t.model.pushEditOperations([], edits.map(({ at, len, s }) => {
+              const a = t.model.getPositionAt(at);
+              const b = t.model.getPositionAt(at + len);
+              return { range: new monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column), text: s };
+            }), () => null);
+            expect(t.model.getValue()).toBe(want);
+          }
+          for (const x of tabs) expect(x.model.getValue()).toBe(shown(x.text));
+        }
+        for (const x of [...tabs, ...tabs]) pass(x.ydoc);
+        for (const x of tabs) {
+          expect(x.model.getValue()).toBe(tabs[0].model.getValue());
+          expect(x.binding.repairs).toBe(0);
+        }
+        for (const x of tabs) {
+          x.binding.dispose();
+          x.model.dispose();
+        }
+      }
+    },
+  );
 });
 
 describe("a tab does not answer what another member writes with a write of its own", () => {

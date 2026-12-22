@@ -91,15 +91,46 @@ export function remoteSplices(
 interface Places {
   before(offset: number): number;
   after(offset: number): number;
+  /// The parts of the shared text from `start` to `end` that `text.delete` can
+  /// be given, last first.
+  deletable(start: number, end: number): Stretch[];
 }
 
-const SAME_PLACES: Places = { before: (o) => o, after: (o) => o };
+/// From the first place to the one after the last, in the shared text.
+interface Stretch {
+  from: number;
+  to: number;
+}
+
+const SAME_PLACES: Places = { before: (o) => o, after: (o) => o, deletable: (from, to) => [{ from, to }] };
+
+/// Whether `text.delete` counts this item, and deletes it. Every other call
+/// counts whatever is countable, but a deletion passes over lists of values,
+/// binary content and subdocuments without taking them off its length, and
+/// takes that much of the text after them instead. They cannot be deleted, so
+/// a deletion goes round them and they stay.
+const deleteCounts = (item: Y.Item): boolean =>
+  item.content instanceof Y.ContentString || item.content instanceof Y.ContentEmbed || item.content instanceof Y.ContentType;
+
+/// How many at the start of an ascending list pass.
+const leading = <T,>(list: readonly T[], passes: (one: T) => boolean): number => {
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (passes(list[mid])) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+};
 
 function placesIn(text: Y.Text): Places {
   // For each run of unseen places: the editor offset it sits at, and how many
   // there are up to the end of it.
   const at: number[] = [];
   const upTo: number[] = [];
+  /// What a deletion has to go round.
+  const kept: Stretch[] = [];
   let shown = 0;
   let unseen = 0;
   const note = (offset: number, count: number): void => {
@@ -113,6 +144,7 @@ function placesIn(text: Y.Text): Places {
   for (let item = text._start; item !== null; item = item.right) {
     if (item.deleted || !item.countable) continue;
     if (!(item.content instanceof Y.ContentString)) {
+      if (!deleteCounts(item)) kept.push({ from: shown + unseen, to: shown + unseen + item.length });
       note(shown, item.length);
       continue;
     }
@@ -127,18 +159,22 @@ function placesIn(text: Y.Text): Places {
   }
   /// How many unseen places there are in the runs whose offset passes.
   const count = (passes: (runAt: number) => boolean): number => {
-    let lo = 0;
-    let hi = at.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (passes(at[mid])) lo = mid + 1;
-      else hi = mid;
-    }
-    return lo === 0 ? 0 : upTo[lo - 1];
+    const runs = leading(at, passes);
+    return runs === 0 ? 0 : upTo[runs - 1];
   };
   return {
     before: (o) => o + count((runAt) => runAt < o),
     after: (o) => o + count((runAt) => runAt <= o),
+    deletable: (start, end) => {
+      const out: Stretch[] = [];
+      let from = start;
+      for (let i = leading(kept, (k) => k.to <= start); i < kept.length && kept[i].from < end; i++) {
+        if (kept[i].from > from) out.push({ from, to: kept[i].from });
+        from = kept[i].to;
+      }
+      if (end > from) out.push({ from, to: end });
+      return out.reverse();
+    },
   };
 }
 
@@ -250,7 +286,8 @@ export function bindMonaco(
     for (const change of changes) {
       const start = places.after(change.rangeOffset);
       if (change.rangeLength > 0) {
-        text.delete(start, places.before(change.rangeOffset + change.rangeLength) - start);
+        const end = places.before(change.rangeOffset + change.rangeLength);
+        for (const { from, to } of places.deletable(start, end)) text.delete(from, to - from);
       }
       if (change.text.length > 0) {
         // Defensive: with the EOL pinned Monaco already reports LF, but a
@@ -278,6 +315,18 @@ export function bindMonaco(
 
   text.observe(observer);
 
+  // A write can split an emoji here without an event for this text, when what
+  // it inserts is gone as soon as it arrives or belongs elsewhere. Only a
+  // transaction that brought something new can, so a replay of what this tab
+  // already has costs nothing.
+  const afterTransaction = (tr: Y.Transaction): void => {
+    if (tr.origin === "local" || tr.changed.has(text as never)) return;
+    for (const [client, clock] of tr.afterState) {
+      if (clock !== (tr.beforeState.get(client) ?? 0)) return reconcile();
+    }
+  };
+  ydoc.on("afterTransaction", afterTransaction);
+
   return {
     get repairs(): number {
       return repairs;
@@ -285,6 +334,7 @@ export function bindMonaco(
     dispose(): void {
       onChange.dispose();
       text.unobserve(observer);
+      ydoc.off("afterTransaction", afterTransaction);
     },
   };
 }
