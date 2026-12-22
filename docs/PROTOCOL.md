@@ -1557,7 +1557,11 @@ nobody can give it to them (audit SC-1, December 2026).
   opened the room with holds no key for it and never will. It does not count
   the entry as taken in, so it never sends a snapshot that covers it, and it
   says that earlier text is missing until a snapshot under its root has covered
-  the entry.
+  the entry. If a restart brings the room back first (amendment I), the new log
+  has none of that text and no such entry either. The client then goes on
+  saying so until the first update or snapshot from another client arrives,
+  since each one sends its whole document as it comes back. That client can be
+  a newcomer missing the same text, and then the line goes too soon.
 
 *The removed member.* Its client stops reconnecting on 4014 and says it was
 removed. Every connection still open under its signing key gets 4014, the

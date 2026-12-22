@@ -50,6 +50,7 @@ class Server {
   root = 0;
   verifier = "";
   config = "";
+  logId = "log";
   base = 0;
   snapshot: Entry | null = null;
   entries: Entry[] = [];
@@ -107,7 +108,7 @@ class Server {
         buildJsonFrame(FT.JOIN_ACK, ROOM, 0, {
           peer_id: toB64(c.id), epoch: this.epoch, root_epoch: this.root, log_len: this.len, base_index: this.base,
           has_snapshot: this.snapshot !== null, older_root: this.beforeRoot !== null, ttl: { kind: "none", secs: 0 }, elapsed_secs: 1,
-          ceiling_optout: false, config_blob: this.config, roster: this.roster(), acks: true, indexed: true, heartbeat: true, log_id: "log",
+          ceiling_optout: false, config_blob: this.config, roster: this.roster(), acks: true, indexed: true, heartbeat: true, log_id: this.logId,
         }),
       );
       this.event(FT.PEER_JOIN, this.roster().at(-1)!, c);
@@ -821,4 +822,47 @@ describe("a member who agreed to a change and lost the connection before hearing
     expect(b.leftOut).toEqual([]);
     expect(b.gone).toEqual([4001]);
   });
+});
+
+describe("a newcomer still missing the earlier text when a restart brings the room back (review C)", () => {
+  /// A has the text but the server never gets its copy under the new link,
+  /// and N joined with that link.
+  async function missing(): Promise<{ a: Page; n: Page }> {
+    const a = await open(await makeRoom());
+    type(a, "Earlier text.");
+    await until("stored", () => server.len === 1);
+    server.deaf = a.conn();
+    await relink(a);
+    await until("A has the new link", () => a.fragments.length === 1);
+    const n = await open(after(a));
+    await until("told", () => n.missing.at(-1) === true);
+    return { a, n };
+  }
+  /// Everyone is cut off, and the room comes back with an empty log.
+  function restart(): Conn[] {
+    const old = server;
+    server = Server.current = new Server();
+    Object.assign(server, { epoch: old.epoch, root: old.root, verifier: old.verifier, config: old.config, logId: "log after" });
+    const were = [...old.conns];
+    return were;
+  }
+
+  it("is still told so while nobody who has the text is back, and no longer once they are", async () => {
+    const { a, n } = await missing();
+    const text = a.text();
+    const [ofA, ofN] = restart();
+    ofN.close();
+    await until("N is back alone", () => server.conns.length === 1 && server.len === 1);
+    await sleep(100);
+    expect(n.missing).toEqual([true]);
+    expect(n.text()).toBe("");
+    // Its own copy read again on another connection is not the missing text.
+    n.conn().close();
+    await until("N is back again", () => server.conns.length === 1 && n.session.socket.isConnected);
+    await sleep(100);
+    expect(n.missing).toEqual([true]);
+    ofA.close();
+    await until("the text", () => n.text() === text);
+    expect(n.missing).toEqual([true, false]);
+  }, 20_000);
 });

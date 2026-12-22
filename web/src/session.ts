@@ -585,7 +585,12 @@ export class Session {
   private rootSaid: "owed" | "too-large" | null = null;
   /// One past the highest log index sealed before the root this tab opened
   /// the room with, while no snapshot under it has covered that index.
+  /// Infinity in a room brought back after a restart, whose log has none of it
+  /// until someone's whole copy comes in.
   private missingBelow = 0;
+  /// Every peer id this tab has had in the room, so that its own entries, read
+  /// back on a later connection, are not taken for someone else's.
+  private ownPeerIds = new Set<string>();
   /// The room removed this tab (amendment K).
   private removedSaid = false;
   /// This tab was left out of a re-root (amendment K): it has stopped, like a
@@ -761,8 +766,10 @@ export class Session {
         },
         onRefused: (code) => sessionRef?.connectionRefused(code),
         onUnsent: (state) => sessionRef?.unsentChanged(state),
-        onDocUpdate: (sender, envelope) =>
-          sessionRef?.handleRemoteUpdate(envelope) ?? void sender,
+        onDocUpdate: (sender, envelope) => {
+          sessionRef?.handleRemoteUpdate(envelope);
+          sessionRef?.copyArrived(sender);
+        },
         onSnapshot: (sender, covers, blob, epoch) => sessionRef?.handleSnapshot(sender, covers, blob, epoch),
         onAwareness: (sender, pt) => sessionRef?.awareness?.receive(sender, pt),
         onOpened: (sender, epoch) => sessionRef?.coordinator?.memberReads(sender, epoch),
@@ -1159,13 +1166,19 @@ export class Session {
         wrapWithLengthAndPad(Y.encodeStateAsUpdate(this.doc.ydoc), 256, this.steady ? STEADY_MIN_BYTES : 0),
       );
       this.events.onRoomCarriedOver?.();
-      this.earlierArrived();
+      // The earlier text this tab was missing is not in a log that starts
+      // empty. Whoever has it sends a whole copy as they come back, as this tab
+      // has just done, so the notice goes with the first copy from someone
+      // else. Through review C it went at once, with nobody there to bring
+      // the text.
+      if (this.missingBelow > 0) this.missingBelow = Infinity;
     }
     // Before any await too: an old edit relayed right behind this one makes
     // it out of date.
     if (typeof ack.older_root === "boolean") this.olderRoot(ack.older_root);
     const previousPeerId = this.internals.myPeerId;
     this.internals.myPeerId = ack.peer_id;
+    this.ownPeerIds.add(ack.peer_id);
     // Joined again under a new peer id: a vote that named the previous one
     // cannot finish (amendment K).
     if (previousPeerId && previousPeerId !== ack.peer_id) void this.evict?.rejoined(fromB64(previousPeerId));
@@ -1709,6 +1722,12 @@ export class Session {
     this.missingBelow = end;
   }
 
+  /// Something someone else wrote came in, in a room brought back after a
+  /// restart: their whole copy is the first thing each of them sends there.
+  private copyArrived(sender: Uint8Array): void {
+    if (this.missingBelow === Infinity && !this.ownPeerIds.has(toB64(sender))) this.earlierArrived();
+  }
+
   private earlierArrived(): void {
     if (this.missingBelow === 0) return;
     this.missingBelow = 0;
@@ -2046,7 +2065,7 @@ export class Session {
   }
 
   /// `epoch` is the epoch the snapshot was sealed under, from its frame.
-  private handleSnapshot(_sender: Uint8Array, covers: bigint, blobWithPrefix: Uint8Array, epoch?: number): void {
+  private handleSnapshot(sender: Uint8Array, covers: bigint, blobWithPrefix: Uint8Array, epoch?: number): void {
     try {
       this.doc.applyRemote(blobWithPrefix);
     } catch {
@@ -2054,6 +2073,7 @@ export class Session {
     }
     const c = Number(covers);
     this.doc.cursor.noteBelow(c);
+    this.copyArrived(sender);
     // Only one sealed under the current root is any use to someone who has
     // only the new way in (amendment K). One sealed under the old root, sent
     // just before the commit and delivered after it, is not.
