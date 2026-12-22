@@ -4,10 +4,10 @@
 // differently, or not at all. Each of these used to put every later edit, by
 // anyone, that many characters to the left of where it was typed, in a way
 // nobody could see.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api";
 import * as Y from "yjs";
-import { bindMonaco } from "./binding";
+import { bindMonaco, deleteStretches } from "./binding";
 import { RunaDoc, wrapWithLengthAndPad } from "./ydoc";
 
 type Model = monaco.editor.ITextModel;
@@ -116,6 +116,20 @@ describe("what a member can write that the editor cannot hold", () => {
       );
     });
     Y.applyUpdate(a.ydoc, Y.encodeStateAsUpdate(evil, Y.encodeStateVector(a.ydoc)), "remote");
+    expect(a.text.toString()).toBe("ab\uFFFD\uFFFDcd");
+    expect(a.model.getValue()).toBe(a.text.toString());
+  });
+
+  it("and one split by a deletion of nothing", () => {
+    const a = tab("ab😀cd");
+    const { client, clock } = a.text._start!.id;
+    // No structs, and one deleted range: at the middle of the pair, 0 long.
+    const update = [0, 1];
+    for (let n of [client, 1, clock + 3, 0]) {
+      for (; n > 127; n = Math.floor(n / 128)) update.push(128 | n % 128);
+      update.push(n);
+    }
+    Y.applyUpdate(a.ydoc, Uint8Array.from(update), "remote");
     expect(a.text.toString()).toBe("ab\uFFFD\uFFFDcd");
     expect(a.model.getValue()).toBe(a.text.toString());
   });
@@ -250,6 +264,82 @@ describe("a deletion takes what was selected and nothing after it", () => {
     (a.model as unknown as { undo(): void }).undo();
     expect(a.model.getValue()).toBe(a.text.toString());
     expect([a.binding.repairs, b.binding.repairs]).toEqual([0, 0]);
+  });
+});
+
+describe("the work one edit takes", () => {
+  /// A text with an unseen item after each letter, and formatting, which makes
+  /// Yjs look for every place from the start of the text.
+  function sown(items: number, formatted: boolean) {
+    const a = tab("");
+    a.ydoc.transact((tr) => {
+      let last: Y.Item | null = null;
+      const put = (content: unknown) => {
+        const id = Y.createID(tr.doc.clientID, Y.getState(tr.doc.store, tr.doc.clientID));
+        last = new Y.Item(id, last, last && last.lastId, null, null, a.text, null, content as never);
+        last.integrate(tr, 0);
+      };
+      if (formatted) put(new Y.ContentFormat("b", true as never));
+      for (let i = 0; i < items; i++) {
+        put(new Y.ContentString("x"));
+        put(new Y.ContentBinary(new Uint8Array(1)));
+      }
+    }, "remote");
+    return a;
+  }
+
+  // Counted and not timed. A call for each stretch took 10 seconds in a text
+  // of 40,000 such items, which one frame can hold.
+  it.each([true, false])("is one deletion for each change, however much lies between (formatting: %s)", (formatted) => {
+    const a = sown(2_000, formatted);
+    const calls = vi.spyOn(a.text, "delete");
+    type(a.model, 1_500, "", 400);
+    expect(calls).toHaveBeenCalledTimes(1);
+    a.model.pushEditOperations([], [0, 1, 2].map((i) => ({ range: new monaco.Range(1, 1 + i * 500, 1, 101 + i * 500), text: "-" })), () => null);
+    expect(calls).toHaveBeenCalledTimes(4);
+    type(a.model, 0, "", a.model.getValue().length);
+    expect(calls).toHaveBeenCalledTimes(5);
+    expect(a.text.toString()).toBe("");
+    expect(a.binding.repairs).toBe(0);
+  });
+
+  it("does not use a place Yjs remembered from before a deletion that went round something", () => {
+    const a = sown(400, false);
+    let want = a.model.getValue();
+    const edit = (at: number, s: string, len = 0) => {
+      type(a.model, at, s, len);
+      want = want.slice(0, at) + s + want.slice(at + len);
+      expect(a.model.getValue()).toBe(want);
+      expect(a.text.toString()).toBe(want);
+    };
+    for (let at = 20; at < 380; at += 40) edit(at, "k");
+    edit(50, "", 250);
+    for (const at of [60, 49, 90, 52, 100]) edit(at, "z");
+    expect(a.binding.repairs).toBe(0);
+  });
+
+  it("rests on what this version of Yjs keeps, and says so when an upgrade changes it", () => {
+    const t = new Y.Doc().getText("content") as Y.Text & { _searchMarker?: unknown };
+    t.insert(0, "abc");
+    t.insert(2, "x");
+    expect(t._searchMarker).toEqual([expect.objectContaining({ index: expect.any(Number) })]);
+    t.format(0, 2, { b: true });
+    expect(t._searchMarker).toBeNull();
+  });
+
+  it("is still right when Yjs keeps it no more", () => {
+    const calls: number[][] = [];
+    deleteStretches({ delete: (at, n) => void calls.push([at, n]) }, [{ from: 8, to: 9 }, { from: 2, to: 5 }]);
+    expect(calls).toEqual([[8, 1], [2, 3]]);
+  });
+
+  it("is no reading of the whole text for a transaction that brought nothing", () => {
+    const a = tab("ab😀cd");
+    const known = Y.encodeStateAsUpdate(a.ydoc);
+    const reads = vi.spyOn(a.text as { toString(): string }, "toString");
+    for (let i = 0; i < 5; i++) Y.applyUpdate(a.ydoc, known, "remote");
+    a.ydoc.transact(() => undefined, "remote");
+    expect(reads).not.toHaveBeenCalled();
   });
 });
 

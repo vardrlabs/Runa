@@ -124,6 +124,27 @@ const leading = <T,>(list: readonly T[], passes: (one: T) => boolean): number =>
   return lo;
 };
 
+/// Deletes the stretches, last first, that make up one deletion.
+///
+/// In one call, whatever lies between them: `text.delete` goes round it, so
+/// only the length has to leave it out. A call for each stretch looks for its
+/// place anew, from the start of the text once that holds any formatting, and
+/// deleting across 40,000 items a member had put there took ten seconds.
+///
+/// Yjs remembers where some places are, and does not allow for what it went
+/// round, so that memory has to go, as Yjs itself drops it after a remote
+/// change or an undo. The field is private. It is null once the text holds
+/// formatting; if a later Yjs has it no more, the slow way is still right.
+export function deleteStretches(text: Pick<Y.Text, "delete">, stretches: readonly Stretch[]): void {
+  const remembered = (text as { _searchMarker?: unknown })._searchMarker;
+  if (stretches.length > 1 && (remembered === null || Array.isArray(remembered))) {
+    text.delete(stretches[stretches.length - 1].from, stretches.reduce((n, { from, to }) => n + to - from, 0));
+    if (remembered) remembered.length = 0;
+    return;
+  }
+  for (const { from, to } of stretches) text.delete(from, to - from);
+}
+
 function placesIn(text: Y.Text): Places {
   // For each run of unseen places: the editor offset it sits at, and how many
   // there are up to the end of it.
@@ -287,7 +308,7 @@ export function bindMonaco(
       const start = places.after(change.rangeOffset);
       if (change.rangeLength > 0) {
         const end = places.before(change.rangeOffset + change.rangeLength);
-        for (const { from, to } of places.deletable(start, end)) text.delete(from, to - from);
+        deleteStretches(text, places.deletable(start, end));
       }
       if (change.text.length > 0) {
         // Defensive: with the EOL pinned Monaco already reports LF, but a
@@ -315,16 +336,25 @@ export function bindMonaco(
 
   text.observe(observer);
 
-  // A write can split an emoji here without an event for this text, when what
-  // it inserts is gone as soon as it arrives or belongs elsewhere. Only a
-  // transaction that brought something new can, so a replay of what this tab
-  // already has costs nothing.
+  // A write can split an emoji here without an event for this text: when what
+  // it inserts is gone as soon as it arrives or belongs elsewhere, or when it
+  // deletes an empty range in the middle of one. Any split leaves Yjs with one
+  // more struct until the transaction is over, so the text is read again only
+  // then, and not for a replay of what this tab already has.
+  const structs = new WeakMap<Y.Transaction, number>();
+  const structCount = (): number => {
+    let n = 0;
+    for (const of of ydoc.store.clients.values()) n += of.length;
+    return n;
+  };
+  const beforeTransaction = (tr: Y.Transaction): void => {
+    if (tr.origin !== "local") structs.set(tr, structCount());
+  };
   const afterTransaction = (tr: Y.Transaction): void => {
     if (tr.origin === "local" || tr.changed.has(text as never)) return;
-    for (const [client, clock] of tr.afterState) {
-      if (clock !== (tr.beforeState.get(client) ?? 0)) return reconcile();
-    }
+    if (structs.get(tr) !== structCount()) reconcile();
   };
+  ydoc.on("beforeTransaction", beforeTransaction);
   ydoc.on("afterTransaction", afterTransaction);
 
   return {
@@ -334,6 +364,7 @@ export function bindMonaco(
     dispose(): void {
       onChange.dispose();
       text.unobserve(observer);
+      ydoc.off("beforeTransaction", beforeTransaction);
       ydoc.off("afterTransaction", afterTransaction);
     },
   };
