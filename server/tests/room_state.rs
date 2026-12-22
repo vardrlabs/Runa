@@ -28,10 +28,12 @@ fn state() -> AppState {
 }
 
 fn room(state: &AppState, a: &[u8; 32]) -> Arc<Room> {
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).unwrap();
     let v: [u8; 32] = Sha256::digest(a).into();
     state
         .rooms
-        .create_unlisted(Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, false, v, 65536, 3, 1, [5u8; 16], None, 32 << 20, 5, 32)
+        .create_unlisted(Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, false, v, 65536, 3, 1, salt, None, 32 << 20, 5, 32)
         .unwrap()
 }
 

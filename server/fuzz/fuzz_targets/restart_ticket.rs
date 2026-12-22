@@ -35,7 +35,7 @@ use runa_server::config::Config;
 use runa_server::heimdall::verifier::hash_auth_key;
 use runa_server::runar::evict::Refusal;
 use runa_server::runar::room::{
-    fuzz_clock, unix_now, JoinError, PeerKx, PeerTx, ReRoot, RestoreError, RestoreOutcome, Room, RoomClass, RoomRegistry, RoomState, Ttl, TtlKind,
+    test_salt, fuzz_clock, unix_now, JoinError, PeerKx, PeerTx, ReRoot, RestoreError, RestoreOutcome, Room, RoomClass, RoomRegistry, RoomState, Ttl, TtlKind,
 };
 use runa_server::runar::ticket::{self, RestartKey, TicketError, TICKET_LIFETIME_SECS};
 use std::future::Future;
@@ -108,7 +108,11 @@ fn room_from(input: &mut Input<'_>) -> Room {
         KDF_M_KIB,
         KDF_T,
         KDF_P,
-        [input.byte(); 16],
+        {
+            // The seeds spend a byte here.
+            input.byte();
+            test_salt()
+        },
         blob,
         1 << 16,
         100,

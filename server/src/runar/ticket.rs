@@ -291,7 +291,7 @@ mod tests {
             u32::MAX,
             u32::MAX,
             u32::MAX,
-            [0xff; 16],
+            crate::runar::room::test_salt(),
             Some(bytes::Bytes::from(vec![0xff; largest])),
             1 << 20,
             5,

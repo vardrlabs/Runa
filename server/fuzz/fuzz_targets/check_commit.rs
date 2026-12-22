@@ -33,7 +33,7 @@ use runa_server::bytes::Bytes;
 use runa_server::heimdall::verifier::hash_auth_key;
 use runa_server::runar::epoch::Offer;
 use runa_server::runar::evict::{key_digest, Refusal, Target};
-use runa_server::runar::room::{fuzz_clock, JoinError, PeerKx, PeerTx, ReRoot, Room, RoomClass, Ttl, TtlKind};
+use runa_server::runar::room::{fuzz_clock, test_salt, JoinError, PeerKx, PeerTx, ReRoot, Room, RoomClass, Ttl, TtlKind};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -82,7 +82,7 @@ fuzz_target!(|data: &[u8]| {
         65536,
         3,
         1,
-        [1; 16],
+        test_salt(),
         None,
         1 << 20,
         1000,

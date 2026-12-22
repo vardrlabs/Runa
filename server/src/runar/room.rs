@@ -3145,9 +3145,10 @@ pub fn unix_now() -> u64 {
 
 /// A KDF salt for tests, drawn at random like a real one. Tests used fixed
 /// literals, which no test ever asserted on, and which read to a scanner as
-/// exactly what they would be in production code: a hard-coded salt.
-#[cfg(test)]
-pub(crate) fn test_salt() -> [u8; 16] {
+/// exactly what they would be in production code: a hard-coded salt. The fuzz
+/// targets use it too; nothing they check depends on its value.
+#[cfg(any(test, feature = "fuzzing"))]
+pub fn test_salt() -> [u8; 16] {
     let mut s = [0u8; 16];
     getrandom::fill(&mut s).expect("system RNG unavailable");
     s

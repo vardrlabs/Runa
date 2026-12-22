@@ -41,7 +41,7 @@
 use libfuzzer_sys::fuzz_target;
 use runa_server::bytes::Bytes;
 use runa_server::runar::room::{
-    fuzz_clock, DropFlag, PeerTx, PurgeAckStatus, RestoreOutcome, Room, RoomRegistry, Ttl, TtlKind,
+    test_salt, fuzz_clock, DropFlag, PeerTx, PurgeAckStatus, RestoreOutcome, Room, RoomRegistry, Ttl, TtlKind,
 };
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -237,7 +237,7 @@ impl World<'_> {
             65536,
             3,
             1,
-            [1; 16],
+            test_salt(),
             None,
             1 << 20,
             1000,
@@ -388,7 +388,7 @@ fuzz_target!(|data: &[u8]| {
     let t0 = Instant::now();
     fuzz_clock::set(Some(t0));
     let first = match reg.restore(
-        ROOM_ID, None, 1_800_000_000, Ttl { kind: TtlKind::None, secs: 0 }, 0, false, [2; 32], 65536, 3, 1, [1; 16],
+        ROOM_ID, None, 1_800_000_000, Ttl { kind: TtlKind::None, secs: 0 }, 0, false, [2; 32], 65536, 3, 1, test_salt(),
         None, 1 << 20, 1000, max_peers, 0, 0, 1, 0,
     ) {
         Ok(RestoreOutcome::Restored(r)) => r,

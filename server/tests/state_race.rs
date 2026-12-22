@@ -38,10 +38,12 @@ fn queue() -> (PeerTx, tokio::sync::mpsc::Receiver<Bytes>) {
 fn fresh(st: &AppState) -> (Arc<Room>, [u8; 32]) {
     let mut a = [0u8; 32];
     getrandom::fill(&mut a).unwrap();
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).unwrap();
     let v: [u8; 32] = Sha256::digest(a).into();
     let r = st
         .rooms
-        .create_unlisted(Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, false, v, 65536, 3, 1, [5u8; 16], None, 1 << 20, 1000, 32)
+        .create_unlisted(Ttl { kind: TtlKind::IdlePeers, secs: 3600 }, false, v, 65536, 3, 1, salt, None, 1 << 20, 1000, 32)
         .unwrap();
     (r, a)
 }
