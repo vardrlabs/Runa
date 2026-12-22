@@ -89,8 +89,11 @@ key has been checked, the server turns it away, with one of two codes:
   the first JOIN shows the same notice in place of "connecting"; before the
   room has said its level, a 0.6.0 page uses the Highest wording for an
   unlisted room, since its key is then in the tab's memory only. 0.6.0 pages
-  send `reload_notice` too and handle 4016 exactly as 0.5.6 pages do, with
-  the same words, for later upgrades.
+  send `reload_notice` too and handle 4016 as 0.5.6 pages do, with the same
+  words, for later upgrades. They also take down the restart's "keep this tab
+  open" notice, which a 0.5.6 page leaves standing above this one, and put
+  away everything that would ask the server for something (Steady, Remove
+  someone, Change link, Shred, Extend), keeping Copy link and Export.
 - 4004, as an ERROR and then as the close code, when it does not (0.5.5 and
   earlier). Those pages know no answer that asks for a reload, and an unknown
   code makes them retry in silence. With 4004 they say "This room is full and

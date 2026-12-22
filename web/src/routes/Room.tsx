@@ -172,6 +172,7 @@ function JoinableRoom(props: RoomProps) {
   // The session's events are bound once, when it is created, so what they
   // need to know about the page is read from refs.
   const strandedRef = useRef<Stranded | null>(null);
+  const reloadRequiredRef = useRef(false);
   const evictOpenRef = useRef(false);
   const shredOpenRef = useRef(false);
   // The requests this tab was asked about, so each one's ending can be said
@@ -304,17 +305,15 @@ function JoinableRoom(props: RoomProps) {
     };
   }, []);
 
-  /// The room removed this tab, or moved on without it. The editor turns
+  /// This tab can act on the room no longer: it was removed or left out, or
+  /// the server will not take it until it is reloaded. The editor turns
   /// read-only rather than going away, so its text can still be selected,
   /// copied and exported; every dialog that would act on the room closes.
   ///
   /// A shred request this tab made is withdrawn the way closing the shred
   /// dialog withdraws it. A request to remove someone that is still being
   /// prepared is withdrawn by the dialog's own wrapper once it has gone out.
-  const strand = useCallback((why: Stranded) => {
-    if (strandedRef.current === "removed") return;
-    strandedRef.current = why;
-    setStranded(why);
+  const closeRoomActions = useCallback(() => {
     editorRef.current?.updateOptions({ readOnly: true });
     evictOpenRef.current = false;
     evictAskedRef.current.clear();
@@ -333,8 +332,16 @@ function JoinableRoom(props: RoomProps) {
     setShredOpen(false);
     setShredPrompt(null);
     setMenuOpen(false);
-    if (why === "removed") setReRoot(null);
   }, []);
+
+  /// The room removed this tab, or moved on without it.
+  const strand = useCallback((why: Stranded) => {
+    if (strandedRef.current === "removed") return;
+    strandedRef.current = why;
+    setStranded(why);
+    closeRoomActions();
+    if (why === "removed") setReRoot(null);
+  }, [closeRoomActions]);
 
   const startSession = useCallback(
     async (args: {
@@ -388,6 +395,7 @@ function JoinableRoom(props: RoomProps) {
             setTemper(t);
           },
           onShredPrompt: (req) => {
+            if (strandedRef.current || reloadRequiredRef.current) return;
             setShredFailure(null);
             setShredPrompt(req);
             setShredOpen(true);
@@ -426,7 +434,7 @@ function JoinableRoom(props: RoomProps) {
             if (text) announce(text);
           },
           onShredFailed: (why) => {
-            if (strandedRef.current) return;
+            if (strandedRef.current || reloadRequiredRef.current) return;
             const text = shredFailureText(why);
             // An answer to someone else's request is said in passing. A shred
             // that everyone agreed to, or that this person asked for, is said
@@ -446,7 +454,7 @@ function JoinableRoom(props: RoomProps) {
           // Either way the session found out, this tab was left out of the
           // room's latest re-root.
           onLeftOut: () => strand("left-out"),
-          onDivergence: (d) => setDiverged(d),
+          onDivergence: (d) => setDiverged(d && !reloadRequiredRef.current),
           onPurge: () => setPhase({ kind: "purged" }),
           // A tab that was removed or left out keeps its document on screen;
           // the room ending under it changes nothing it can do.
@@ -469,9 +477,18 @@ function JoinableRoom(props: RoomProps) {
           onReloadRequired: () => {
             // Keep the editor and its text exactly where they are, so the
             // person can copy what they wrote. Nothing is wiped and the key is
-            // kept; only typing stops, since nothing typed can be sent.
-            editorRef.current?.updateOptions({ readOnly: true });
+            // kept; typing stops, since nothing typed can be sent, and so does
+            // everything else that would ask the server for something. The
+            // restart's "keep this tab open" goes too: it said the opposite
+            // of the notice, right above it.
+            reloadRequiredRef.current = true;
+            closeRoomActions();
             setConnRefused(null);
+            setRestartAt(null);
+            setAwaitingRoom(false);
+            setDiverged(false);
+            // Nobody can hand this tab a key any more; an alarm still stands.
+            setKeyStatus((k) => (k?.alarming ? k : null));
             setReloadRequired(true);
           },
           onEvictPrompt: (p) => {
@@ -479,7 +496,7 @@ function JoinableRoom(props: RoomProps) {
             // out, so the vote may already be over by the time it arrives:
             // the queue drops a prompt whose vote it saw end. A prompt never
             // closes the ask dialog; it waits behind it.
-            if (strandedRef.current) return;
+            if (strandedRef.current || reloadRequiredRef.current) return;
             const asked = evictAskedRef.current;
             asked.add(p.id);
             for (const id of asked) {
@@ -781,9 +798,9 @@ function JoinableRoom(props: RoomProps) {
   // request open, it opens again on where that request stands.
   const openEvict = useCallback(async (relink: boolean) => {
     setMenuOpen(false);
-    if (strandedRef.current) return;
+    if (strandedRef.current || reloadRequiredRef.current) return;
     const candidates = (await sessionRef.current?.evictCandidates()) ?? [];
-    if (strandedRef.current) return;
+    if (strandedRef.current || reloadRequiredRef.current) return;
     setEvictCandidates(candidates);
     // What an earlier vote ended in is old news; one still open is not.
     if (!evictInFlight(evictStateRef.current)) {
@@ -963,6 +980,9 @@ function JoinableRoom(props: RoomProps) {
   // reader cannot distinguish from the one they are looking at.
   const shownMode: ViewMode = isNarrow && mode === "split" ? "editor" : mode;
 
+  // Nothing this tab asks of the room can reach the server.
+  const cutOff = stranded !== null || reloadRequired;
+
   const showLadderBanner = ladder.kind === "watch" || ladder.kind === "armed" || ladder.kind === "burn";
 
   return (
@@ -995,11 +1015,13 @@ function JoinableRoom(props: RoomProps) {
           </span>
           {ladder.kind !== "burn" && (
             <>
-              <button onClick={() => sessionRef.current?.extendExpiry(1800)}>Extend +30m</button>
+              {!cutOff && <button onClick={() => sessionRef.current?.extendExpiry(1800)}>Extend +30m</button>}
               <button onClick={() => void printPdf("normal")}>Export</button>
-              <button className="danger" onClick={startShred}>
-                Shred now
-              </button>
+              {!cutOff && (
+                <button className="danger" onClick={startShred}>
+                  Shred now
+                </button>
+              )}
             </>
           )}
         </div>
@@ -1129,8 +1151,9 @@ function JoinableRoom(props: RoomProps) {
             passphrase in a shared room) fold behind ⋯ on a narrow screen.
             Copy link and Shred stay out because they are the two anyone
             reaches for under pressure, and burying Shred behind a menu would
-            be the wrong thing to make slower. A stranded tab shows only
-            Layout and Export here. On a wide screen `display: contents` drops
+            be the wrong thing to make slower. A tab that is cut off shows
+            only Layout and Export here, and one that only needs a reload
+            keeps Copy link, which its notice asks for. On a wide screen `display: contents` drops
             the wrapper entirely, so these lay out inline exactly as before and
             there is only ever one set of buttons to keep in sync. */}
         <div className={`tool-menu${menuOpen ? " is-open" : ""}`} ref={menuRef}>
@@ -1164,7 +1187,7 @@ function JoinableRoom(props: RoomProps) {
                 </button>
               ))}
             </div>
-            {!stranded && (
+            {!cutOff && (
             <button
               aria-pressed={steady}
               title="Sends one padded frame every 400 ms, so your keystroke timing and cursor moves don't show on the network. The server, and anyone watching its replies to you, can still tell which ticks carried an edit, and a large paste still shows its size."
@@ -1187,7 +1210,7 @@ function JoinableRoom(props: RoomProps) {
             >
               Export
             </button>
-            {!stranded && (
+            {!cutOff && (
               <>
                 <button onClick={() => void openEvict(false)}>{EVICT_COPY.removeButton}</button>
                 <button onClick={() => void openEvict(true)}>{words.relinkButton}</button>
@@ -1195,7 +1218,7 @@ function JoinableRoom(props: RoomProps) {
             )}
           </div>
         </div>
-        {!stranded && (
+        {!cutOff && (
           <button className="danger" onClick={startShred}>
             Shred
           </button>
@@ -1225,7 +1248,7 @@ function JoinableRoom(props: RoomProps) {
                 title={a.title}
                 className="mono"
                 style={{ padding: "2px 8px", fontSize: 12 }}
-                disabled={!!stranded}
+                disabled={cutOff}
                 onClick={() => editorRef.current && applyTool(editorRef.current, a)}
               >
                 {a.label}
@@ -1245,7 +1268,7 @@ function JoinableRoom(props: RoomProps) {
           >
             <Editor
               defaultLanguage="markdown"
-              options={stranded || ladder.kind === "burn" ? MONACO_READ_ONLY_OPTIONS : MONACO_OPTIONS}
+              options={cutOff || ladder.kind === "burn" ? MONACO_READ_ONLY_OPTIONS : MONACO_OPTIONS}
               onMount={(editor) => void onEditorMount(editor)}
               theme="vs-dark"
             />
