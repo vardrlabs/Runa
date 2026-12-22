@@ -724,12 +724,7 @@ export class Session {
             });
           }
         },
-        onRefused: (code) =>
-          events.onConnectionRefused(
-            code === 4007
-              ? "Your network already has as many connections to this server as one address may. Retrying…"
-              : "This server is at its connection limit. Retrying…",
-          ),
+        onRefused: (code) => sessionRef?.connectionRefused(code),
         onUnsent: (state) => sessionRef?.unsentChanged(state),
         onDocUpdate: (sender, envelope) =>
           sessionRef?.handleRemoteUpdate(envelope) ?? void sender,
@@ -752,6 +747,8 @@ export class Session {
         onTtlExtended: (remaining, added, addedBy, kind) =>
           sessionRef?.handleTtlExtended(remaining, added, addedBy, kind),
         onError: (code) => {
+          // Any other answer means that the room is not merely full.
+          if (code !== 4003) events.onConnectionRefused(null);
           // Removed from the room (amendment K): its old key opens nothing,
           // so trying again would only ever be refused.
           if (code === 4014) {
@@ -790,12 +787,9 @@ export class Session {
             return;
           }
           if (action === "room-full") {
-            // Cleared by the next JOIN_ACK. Through 0.5.6 the page stayed on
-            // "connecting", or in the room with a cold dot, and gave no reason.
-            events.onConnectionRefused(
-              "This room is full: as many people as it can hold are connected. " +
-                "This tab keeps trying, and nothing you write here reaches the others until it gets in.",
-            );
+            // Through 0.5.6 the page stayed on "connecting", or in the room
+            // with a cold dot, and gave no reason.
+            sessionRef?.connectionRefused(code);
             return;
           }
           if (action === "history-full") {
@@ -817,7 +811,10 @@ export class Session {
               "Editing still works, but consider splitting it across rooms.",
           );
         },
-        onDisconnected: () => events.onTemper("COLD"),
+        onDisconnected: () => {
+          sessionRef?.connectionEnded();
+          events.onTemper("COLD");
+        },
       },
     });
 
@@ -958,6 +955,28 @@ export class Session {
     this.unsentSaidAt = now;
     this.events.onHistoryPressure(UNSENT_TEXT[state]);
     this.events.onTemper("WATCH");
+  }
+
+  /// Why the server turned the current connection away, if it did.
+  private turnedAway = false;
+
+  private connectionRefused(code: number): void {
+    this.turnedAway = true;
+    this.events.onConnectionRefused(
+      code === 4003
+        ? "This room is full: as many people as it can hold are connected. " +
+            "This tab keeps trying, and nothing you write here reaches the others until it gets in."
+        : code === 4007
+          ? "Your network already has as many connections to this server as one address may. Retrying…"
+          : "This server is at its connection limit. Retrying…",
+    );
+  }
+
+  /// The connection ended. If the server did not turn it away, what it said to
+  /// an earlier one is no longer what keeps this tab out.
+  private connectionEnded(): void {
+    if (!this.turnedAway) this.events.onConnectionRefused(null);
+    this.turnedAway = false;
   }
 
   /// A join refused as "no such room" while holding a restart ticket is the

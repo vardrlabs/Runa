@@ -137,7 +137,8 @@ export interface SocketEvents {
   /// The server's current roster, sent with every PONG.
   onRoster?(roster: WireRoster): void;
   /// The server turned this connection away: 4007 when this address holds as
-  /// many connections as one address may, 4008 when the server is full.
+  /// many connections as one address may, 4008 when the server is full, 4003
+  /// when the room is.
   onRefused?(code: number): void;
   /// Whether the log has refused something of this client's that it still does
   /// not have, raised at each refusal and each time it is found too large to
@@ -791,7 +792,7 @@ export class RunaSocket {
     ws.onclose = (ev) => {
       if (this.ws === ws) this.connectionLost();
       const code = (ev as CloseEvent | undefined)?.code;
-      if (code === 4007 || code === 4008) this.events.onRefused?.(code);
+      if (code === 4003 || code === 4007 || code === 4008) this.events.onRefused?.(code);
       // Removed from the room: the ERROR before this close says so, but a
       // close that arrives alone means the same.
       if (code === 4014) {

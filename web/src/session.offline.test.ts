@@ -743,6 +743,27 @@ describe("what the page is told while the room does not have this tab's edits (a
     expect(seen.refused.at(-1)).toBeNull();
   });
 
+  it("stops saying that once something else keeps it out", async () => {
+    for (const end of [4001, 4014, 1006]) {
+      FakeWS.all = [];
+      const { session, seen } = await open();
+      (await join(session)).serverClose(1006);
+      await waitFor(() => expect(FakeWS.all.length).toBe(2));
+      const full = lastWS();
+      full.open();
+      // The close alone says it too, should the ERROR be lost.
+      full.serverClose(4003);
+      expect(seen.refused.at(-1), String(end)).toContain("This room is full");
+      await waitFor(() => expect(FakeWS.all.length).toBe(3));
+      const next = lastWS();
+      next.open();
+      if (end !== 1006) next.deliver(server(FT.ERROR, { code: end }));
+      if (end !== 1006) expect(seen.refused.at(-1), String(end)).toBeNull();
+      next.serverClose(end);
+      expect(seen.refused.at(-1), String(end)).toBeNull();
+    }
+  });
+
   it("does not call an offline copy different after a resync it could not ask for", async () => {
     const { session, seen } = await open();
     const ws = await join(session);

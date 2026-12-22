@@ -894,8 +894,10 @@ function JoinableRoom(props: RoomProps) {
               setPhase({ kind: "auth-failed" });
               return;
             }
-            // Nothing was learned about the passphrase or the room.
-            return code === "RATE_LIMITED" ? NAME_LOOKUP_BUSY : NAME_LOOKUP_FAILED;
+            // Nothing was learned about the passphrase or the room. An answer
+            // that is not one (a 5xx, or a page in its place) is still one.
+            if (code === "RATE_LIMITED") return NAME_LOOKUP_BUSY;
+            return code !== "" || e instanceof SyntaxError ? NAME_LOOKUP_FAILED : NAME_LOOKUP_SILENT;
           }
           if (!resolved.found || !resolved.kdf || !resolved.room_id) {
             setPhase({ kind: "auth-failed" });
@@ -1625,7 +1627,8 @@ const LIMIT_COPY =
   "This destroys the shared copy and the keys. It cannot reach copies other people already made.";
 
 /// Said when a shared room's passphrase was not tried.
-const NAME_LOOKUP_FAILED = "The server did not answer, so the passphrase was not tried. Try again in a moment.";
+const NAME_LOOKUP_SILENT = "The server did not answer, so the passphrase was not tried. Try again in a moment.";
+const NAME_LOOKUP_FAILED = "The server could not look this room up, so the passphrase was not tried. Try again in a moment.";
 const NAME_LOOKUP_BUSY =
   "The server has had too many requests from your network, so the passphrase was not tried. Try again in a minute.";
 

@@ -367,6 +367,14 @@ describe("the passphrase page", () => {
     await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
     expect(page()).toContain("too many requests from your network");
     expect(page()).not.toContain("did not answer");
+    // An answer all the same: a fault, or a proxy's page in place of one.
+    for (const answer of [() => new Response(null, { status: 502 }), () => new Response("<html>", { status: 200 })]) {
+      vi.stubGlobal("fetch", () => Promise.resolve(answer()));
+      await click("Enter room");
+      await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+      expect(page()).toContain("The server could not look this room up, so the passphrase was not tried.");
+      expect(page()).not.toContain("did not answer");
+    }
   });
 
   it("still says so when the server knows no such room", async () => {
