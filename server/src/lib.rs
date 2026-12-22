@@ -52,8 +52,6 @@ pub struct AppState {
     /// network, may take of the process's: half, as for websockets.
     pub name_lookup_block: Arc<RateLimiter<String>>,
     pub name_lookup_global: Arc<RateLimiter<String>>,
-    /// Vote signatures checked for each client address (`bifrost::vote_budget`).
-    pub vote_checks: Arc<RateLimiter<String>>,
 }
 
 impl AppState {
@@ -86,7 +84,6 @@ impl AppState {
             name_lookup_ip: Arc::new(RateLimiter::new(cfg.name_lookups_per_ip_per_min, Duration::from_secs(60), 100_000)),
             name_lookup_block: Arc::new(RateLimiter::new((cfg.name_lookups_global_per_min / 2).max(cfg.name_lookups_per_ip_per_min), Duration::from_secs(60), 100_000)),
             name_lookup_global: Arc::new(RateLimiter::new(cfg.name_lookups_global_per_min, Duration::from_secs(60), 8)),
-            vote_checks: Arc::new(crate::bifrost::vote_budget(crate::bifrost::VOTE_BUDGETS_PER_ADDRESS, 10_000)),
         }
     }
 }
@@ -126,7 +123,6 @@ impl AppState {
             &self.name_lookup_ip,
             &self.name_lookup_block,
             &self.name_lookup_global,
-            &self.vote_checks,
         ] {
             limiter.sweep();
         }

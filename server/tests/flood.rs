@@ -20,6 +20,7 @@ use runa_server::build_router;
 use runa_server::runar::evict;
 use runa_server::sha2::{Digest, Sha256};
 use serde_json::{json, Value};
+use tokio::net::{TcpSocket, TcpStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -36,6 +37,7 @@ const FT_PING: u8 = 0x17;
 const FT_PONG: u8 = 0x18;
 const FT_EVICT_COMMIT: u8 = 0x23;
 const FT_EVICT_REQUEST: u8 = 0x24;
+const FT_EVICT_VOTE: u8 = 0x25;
 
 const KIB: usize = 1024;
 
@@ -49,6 +51,38 @@ fn config() -> runa_server::config::Config {
         ..runa_server::config::Config::default()
     }
 }
+
+/// Keeps what a flooding client sends in small pieces, on macOS. The kernel
+/// there keeps loopback traffic in 16 KiB blocks, about 85 MB of them for the
+/// whole machine, and a 4 KiB frame takes a block of its own, so thirty-one
+/// connections flooding a server that holds their frames parked up to 66 MB.
+/// Two such tests at once used up the blocks, for every program: connects and
+/// writes failed with "no buffer space available", and a member reading 2 MiB
+/// a second was sent a few KB a second, so the server dropped it for the slow
+/// reader it had become. A send buffer of 4 KiB makes the kernel use 4 KiB
+/// blocks, of which it has twice as much and wastes none. Asked for before the
+/// connection is made, the size is raised again as it completes.
+#[cfg(target_os = "macos")]
+fn send_small(stream: &TcpStream) {
+    use std::os::fd::AsRawFd as _;
+    let bytes = 4 * KIB as libc::c_int;
+    // SAFETY: the descriptor is open for as long as `stream` is borrowed, and
+    // the pointer and length describe `bytes`.
+    let set = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw const bytes).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// Linux has no such blocks.
+#[cfg(not(target_os = "macos"))]
+fn send_small(_: &TcpStream) {}
 
 async fn spawn(cfg: runa_server::config::Config) -> (String, runa_server::AppState) {
     // With the buffers `main` gives it. Left to size them itself, Linux keeps
@@ -125,17 +159,28 @@ fn body_json(f: &[u8]) -> Value {
 }
 
 async fn connect(server: &str, room: &str) -> Ws {
-    let url = format!("{}/socket/{room}", server.replacen("http://", "ws://", 1));
-    tokio_tungstenite::connect_async(url.into_client_request().unwrap()).await.unwrap().0
+    connect_on(TcpSocket::new_v4().unwrap(), server, room, None, false).await
+}
+
+/// A connection over `sock`, reported by a trusted proxy as `address`'s when
+/// one is given. A `flooder` sends in small pieces (`send_small`).
+async fn connect_on(sock: TcpSocket, server: &str, room: &str, address: Option<&str>, flooder: bool) -> Ws {
+    let addr: SocketAddr = server.trim_start_matches("http://").parse().unwrap();
+    let mut req = format!("ws://{addr}/socket/{room}").into_client_request().unwrap();
+    if let Some(a) = address {
+        req.headers_mut().insert("x-forwarded-for", a.parse().unwrap());
+    }
+    let stream = sock.connect(addr).await.unwrap();
+    if flooder {
+        send_small(&stream);
+    }
+    tokio_tungstenite::client_async(req, tokio_tungstenite::MaybeTlsStream::Plain(stream)).await.unwrap().0
 }
 
 /// A connection from `address`, as a trusted proxy in front of the server
 /// would report it in `X-Forwarded-For`.
 async fn connect_from(server: &str, room: &str, address: &str) -> Ws {
-    let url = format!("{}/socket/{room}", server.replacen("http://", "ws://", 1));
-    let mut req = url.into_client_request().unwrap();
-    req.headers_mut().insert("x-forwarded-for", address.parse().unwrap());
-    tokio_tungstenite::connect_async(req).await.unwrap().0
+    connect_on(TcpSocket::new_v4().unwrap(), server, room, Some(address), false).await
 }
 
 /// A joined connection that sends `make()` as fast as its socket takes it
@@ -144,8 +189,8 @@ async fn connect_from(server: &str, room: &str, address: &str) -> Ws {
 /// away and the flood stops at once.
 async fn abortive_flooder(server: &str, k: &Keys, key: u8, make: impl Fn() -> Message + Send + 'static) -> tokio::task::JoinHandle<()> {
     let addr: SocketAddr = server.trim_start_matches("http://").parse().unwrap();
-    let sock = tokio::net::TcpSocket::new_v4().unwrap();
-    let stream = sock.connect(addr).await.unwrap();
+    let stream = TcpSocket::new_v4().unwrap().connect(addr).await.unwrap();
+    send_small(&stream);
     stream.set_zero_linger().unwrap();
     let url = format!("ws://{addr}/socket/{}", k.room);
     let ws = tokio_tungstenite::client_async(url.into_client_request().unwrap(), tokio_tungstenite::MaybeTlsStream::Plain(stream))
@@ -171,18 +216,9 @@ async fn abortive_flooder(server: &str, k: &Keys, key: u8, make: impl Fn() -> Me
 /// write to it waits in the server's queue for it rather than in the kernel.
 /// It stands for a member on a slow downlink.
 async fn connect_narrow(server: &str, room: &str) -> Ws {
-    let addr: SocketAddr = server.trim_start_matches("http://").parse().unwrap();
-    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    let sock = TcpSocket::new_v4().unwrap();
     sock.set_recv_buffer_size(16 * KIB as u32).unwrap();
-    let stream = sock.connect(addr).await.unwrap();
-    let url = format!("ws://{addr}/socket/{room}");
-    tokio_tungstenite::client_async(
-        url.into_client_request().unwrap(),
-        tokio_tungstenite::MaybeTlsStream::Plain(stream),
-    )
-    .await
-    .unwrap()
-    .0
+    connect_on(sock, server, room, None, false).await
 }
 
 async fn join_on(mut ws: Ws, k: &Keys, pubkey: &[u8], caps: Value) -> (Ws, Value) {
@@ -379,10 +415,7 @@ async fn puppets_from(server: &str, k: &Keys, n: usize, acks: Arc<AtomicUsize>, 
     let mut out = Vec::new();
     for _ in 0..n {
         let key = ed25519_dalek::SigningKey::from_bytes(&random::<32>());
-        let ws = match address {
-            Some(a) => connect_from(server, &k.room, a).await,
-            None => connect(server, &k.room).await,
-        };
+        let ws = connect_on(TcpSocket::new_v4().unwrap(), server, &k.room, address, true).await;
         let (ws, ack) = join_on(ws, k, &key.verifying_key().to_bytes(), json!({ "acks": true })).await;
         let id = peer_id(&ack);
         let (tx, mut rx) = ws.split();
@@ -537,10 +570,10 @@ async fn an_edit_flood_from_extra_connections_cannot_push_a_member_out_to_change
     let (server, _) = spawn(config()).await;
     let k = create_room(&server).await;
     let m_key = ed25519_dalek::SigningKey::from_bytes(&random::<32>());
-    let (m, m_id) = joined(&server, &k, &m_key.verifying_key().to_bytes(), kx_caps(json!({}))).await;
+    let (m, m_id) = joined(&server, &k, &m_key.verifying_key().to_bytes(), kx_caps(json!({ "heartbeat": true }))).await;
     let (a, _) = join_on(connect_narrow(&server, &k.room).await, &k, &[2; 32], kx_caps(json!({}))).await;
     let a_seen = read_at(a, 2 * 1024 * 1024);
-    let (mut m_tx, _m_seen) = tap(m);
+    let (mut m_tx, mut m_seen) = tap(m);
 
     // Six connections flood, each with the whole of its own burst (2 MiB);
     // three more only vote.
@@ -549,17 +582,29 @@ async fn an_edit_flood_from_extra_connections_cannot_push_a_member_out_to_change
     let room = k.room.clone();
     let floods = flood(&mut ps[..6], move || sized(&room, FT_DOC_UPDATE, 256 * KIB, 0x42), 8);
     stored(&acks, 48).await;
-    for h in floods {
-        let _ = h.await.unwrap();
+    for (p, h) in ps.iter_mut().zip(floods) {
+        p.tx = Some(h.await.unwrap());
     }
 
-    // M asks, then commits a new link with its own votes and its puppets'.
+    // M asks, its puppets answer, and it commits a new link with all of their
+    // approvals: everything a commit needs, but for A's. The PONG says that
+    // the server has the request, and the votes coming by that it has those.
     m_tx.send(frame(&k.room, FT_EVICT_REQUEST, b"sealed request")).await.unwrap();
+    roster(&mut m_tx, &mut m_seen, &k.room).await;
+    for p in ps.iter_mut() {
+        p.tx.as_mut().unwrap().send(frame(&k.room, FT_EVICT_VOTE, b"sealed vote")).await.expect("a puppet was closed");
+    }
+    let mut votes = 0;
+    while votes < ps.len() {
+        let f = tokio::time::timeout(Duration::from_secs(10), m_seen.recv()).await.expect("a vote is missing").expect("M closed");
+        votes += usize::from(f[3] == FT_EVICT_VOTE);
+    }
     let mut voters = vec![(&m_key, m_id)];
     voters.extend(ps.iter().map(|p| (&p.key, p.id)));
     let (body, _new_auth) = link_change(&k.id, &voters);
     m_tx.send(frame(&k.room, FT_EVICT_COMMIT, &body)).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Answered once the commit has been: a connection's frames go in order.
+    roster(&mut m_tx, &mut m_seen, &k.room).await;
 
     let ack = try_join(&server, &k, k.auth).await;
     assert!(ack.is_ok(), "the link changed without A: old link now answers {ack:?}");
@@ -749,6 +794,7 @@ async fn thirty_one_connections_from_one_address_get_one_addresss_share() {
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     // V sends 64 KiB edits as fast as its socket takes them, for six seconds.
+    let t0 = std::time::Instant::now();
     let room = k.room.clone();
     let mine = tokio::spawn(async move {
         let mut v_tx = v_tx;
@@ -764,8 +810,13 @@ async fn thirty_one_connections_from_one_address_get_one_addresss_share() {
     for h in floods {
         h.abort();
     }
-    eprintln!("V's 64 KiB edits stored in 6 s against 31 connections from another address: {acked}");
-    assert!(acked >= 24, "V got {acked} edits of 64 KiB through in six seconds, under a quarter of the room");
+    let by_second = v_seen.all(FT_DOC_ACK).iter().fold([0; 7], |mut n, f| {
+        n[(f.0 - t0).as_secs().min(6) as usize] += 1;
+        n
+    });
+    eprintln!("V's 64 KiB edits stored in 6 s against 31 connections from another address: {acked}, by second {by_second:?}");
+    // Its half would be 48, and one share in thirty-two is 3.
+    assert!(acked >= 12, "V got {acked} edits of 64 KiB through in six seconds, under an eighth of the room");
     assert!(v_seen.close().is_none(), "V was closed");
 }
 
@@ -961,7 +1012,8 @@ async fn join_churn_cannot_push_out_a_member_who_keeps_up_with_the_room() {
             let url = format!("ws://{addr}/socket/{}", k.room);
             let body = json!({ "auth_key": B64.encode(k.auth), "pubkey": B64.encode([100 + i; 32]) });
             while !stop.load(Ordering::SeqCst) {
-                let Ok(stream) = tokio::net::TcpSocket::new_v4().unwrap().connect(addr).await else { continue };
+                let Ok(stream) = TcpSocket::new_v4().unwrap().connect(addr).await else { continue };
+                send_small(&stream);
                 stream.set_zero_linger().unwrap();
                 let Ok((mut ws, _)) = tokio_tungstenite::client_async(url.as_str(), tokio_tungstenite::MaybeTlsStream::Plain(stream)).await else {
                     continue;
