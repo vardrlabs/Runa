@@ -139,6 +139,31 @@ touch "$PREV/PENDING"
 deploy a > /dev/null
 check "a deploy that worked but lost its connection counts as working" kept d
 
+echo "── files macOS's tar adds ──"
+# A build that was packed on a Mac, as every deploy up to 0.5.6 was, over one
+# that lists such files as its own. Linux's tar knows nothing special about
+# them, and on macOS this makes tar behave the same.
+if command tar --no-mac-metadata -cf /dev/null -C "$T/build" dist 2>/dev/null; then
+  tar() { command tar --no-mac-metadata "$@"; }
+fi
+make_build e
+echo mac > "$T/build/dist/assets/._main-e.js"; echo mac > "$T/build/dist/._index.html"
+tar -cf - -C "$T/build" dist | gzip > "$T/e.tar.gz"
+echo mac > "$APP/dist/assets/._main-a.js"; echo dist/assets/._main-a.js >> "$APP/FILES"
+rm -f "$PREV/FOR" "$PREV/PENDING"
+strays() { find "$1" -name '._*' | grep -q .; }
+deploy e > /dev/null
+check "a build packed on a Mac is installed" installed e
+check "without them" not strays "$APP/dist"
+check "nor does its list name any" not grep -q '/\._' "$APP/FILES"
+check "the earlier build's are not carried over" serves a
+check "or kept for a rollback" not strays "$PREV"
+rm -f "$APP/FILES"; echo mac > "$APP/dist/assets/._main-e.js"
+rollback_previous > /dev/null
+check "a rollback brings none back" not strays "$APP"
+check "and still serves the left version's files" serves e
+unset -f tar
+
 rm "$PREV/runa-server"
 if (rollback_previous) > "$T/out" 2>&1; then R=0; else R=1; fi
 check "an incomplete copy is refused" test "$R" = 1
@@ -250,6 +275,29 @@ RUNA_HOST=\$1; vhost_is_live
 S
 check "a live vhost is seen in a long config" bash "$T/live.sh" runa.example.com
 check "and a missing one is not" not bash "$T/live.sh" other.example.com
+
+echo "── the bundle's archive ──"
+eval "$(sed -n '/^pack_bundle() {/,/^}/p' "$REPO/scripts/deploy-oracle.sh")"
+mkdir -p "$T/web/dist/assets"
+echo shell > "$T/web/dist/index.html"; echo chunk > "$T/web/dist/assets/main.js"
+if command -v xattr >/dev/null; then xattr -w com.example.note x "$T/web/dist/assets/main.js" "$T/web/dist/index.html"; fi
+pack_bundle "$T/web" "$T/web.tar.gz"
+# What Linux's tar would see: every entry's name and any attribute headers.
+names() { gzip -dc "$1" | python3 -I -c '
+import sys, tarfile
+for m in tarfile.open(fileobj=sys.stdin.buffer, mode="r|"):
+    print(m.name, *(k for k in m.pax_headers if "xattr" in k.lower()))'; }
+names "$T/web.tar.gz" > "$T/names"
+check "holds the bundle" has "$T/names" "dist/assets/main.js"
+check "and no attribute files or headers" not grep -qiE '/\._|xattr' "$T/names"
+check "with every file in it once" test "$(grep -c . "$T/names")" = 4
+# GNU tar from before the option existed refuses it.
+OLD=$T/old; mkdir -p "$OLD"
+printf '#!/usr/bin/env bash\nfor a; do [ "$a" != --no-xattrs ] || exit 64; done\nexec %s "$@"\n' "$(command -v tar)" > "$OLD/tar"
+chmod +x "$OLD/tar"
+(PATH="$OLD:$PATH"; pack_bundle "$T/web" "$T/old.tar.gz")
+check "a tar without the option packs it too" test "$(tar -tzf "$T/old.tar.gz" | grep -c .)" = 4
+check "the deploy packs with it" has "$REPO/scripts/deploy-oracle.sh" 'pack_bundle web "$PACKAGE/runa-dist.tar.gz"'
 
 for f in "$REPO"/scripts/*.sh; do check "bash -n $(basename "$f")" bash -n "$f"; done
 

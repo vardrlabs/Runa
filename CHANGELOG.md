@@ -241,6 +241,12 @@ under the fixed handover.
   It now writes your host name, once. If you ran it before, look in
   `/etc/caddy/Caddyfile` for blocks that start with `runa.example.com` and
   delete them. This was in every release since 0.2.0-rc.2.
+- **A deploy from a Mac no longer installs stray files.** macOS puts small
+  attributes on files, its `tar` packed them with the page, and Linux unpacked
+  each one as a `._` file next to the real one. A deploy of this version put 105
+  of them on the box, where they were served and copied along by the next
+  deploy. They held nothing private. The deploy now packs the page without them
+  and removes any that an earlier deploy left. 0.5.6 had this too.
 - **A join could in principle lock up the server.** The server built its reply
   to a join while holding the room log's read lock and asking for it twice
   more in the same statement. Rust's standard lock makes a new reader wait

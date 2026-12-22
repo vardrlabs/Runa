@@ -32,10 +32,14 @@ running_build() {
   fi
 }
 
+# The files under $1/dist, as dist/... paths. A ._name file is not part of any
+# bundle: it is what a bundle packed on a Mac left behind up to 0.5.6.
+dist_files() { (cd "$1" && find dist -type f ! -name '._*'); }
+
 # The files install $1 brought itself, as dist/... paths. An install from
 # before FILES existed never held anyone else's.
 own_files() {
-  if [ -f "$1/FILES" ]; then cat "$1/FILES"; else (cd "$1" && find dist -type f); fi
+  if [ -f "$1/FILES" ]; then grep -v '/\._[^/]*$' "$1/FILES" || true; else dist_files "$1"; fi
 }
 
 # Copy the files listed in $3 from install $1 to install $2.
@@ -55,7 +59,7 @@ carry_assets() {
   local list
   [ -d "$1/dist/assets" ] || return 0
   list=$(mktemp)
-  { if [ -n "${3:-}" ]; then (cd "$1" && find dist -type f); else own_files "$1"; fi; } \
+  { if [ -n "${3:-}" ]; then dist_files "$1"; else own_files "$1"; fi; } \
     | while IFS= read -r f; do
         case "$f" in dist/assets/*) [ -e "$2/$f" ] || printf '%s\n' "$f" ;; esac
       done > "$list"
@@ -118,7 +122,8 @@ stage_bundle() {
   sudo mkdir -p "$STAGED"
   sudo tar -xzf "$1" -C "$STAGED" --no-same-owner
   if ! [ -f "$STAGED/dist/index.html" ]; then echo "no index.html in $1" >&2; return 1; fi
-  (cd "$STAGED" && find dist -type f) | sudo tee "$STAGED/FILES" >/dev/null
+  sudo find "$STAGED/dist" -name '._*' -type f -delete
+  dist_files "$STAGED" | sudo tee "$STAGED/FILES" >/dev/null
   echo "$2" | sudo tee "$STAGED/BUILD" >/dev/null
   # From the kept copy rather than the live one: when this build is deployed
   # a second time, the live one is this build and the pages to look after are

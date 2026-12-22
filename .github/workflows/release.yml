@@ -216,7 +216,8 @@ jobs:
           mkdir "$dir"
           cp "target/${{ matrix.target }}/release/runa-server" "$dir/" 2>/dev/null || \
             cp "target/${{ matrix.target }}/release/runa" "$dir/"
-          tar czf "$dir.tar.gz" "$dir"
+          # macOS's tar would add the attributes its files carry.
+          COPYFILE_DISABLE=1 tar czf "$dir.tar.gz" "$dir"
           shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
 
       - name: Install cosign

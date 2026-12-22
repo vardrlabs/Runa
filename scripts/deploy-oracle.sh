@@ -116,6 +116,16 @@ if [ "$MODE" = rollback ]; then
   exit 0
 fi
 
+# Pack $1/dist into $2. macOS's tar also packs the attributes macOS puts on
+# files, and Linux's tar unpacks those as a ._name file beside each: the box
+# then served 105 files the bundle's digest knows nothing of. GNU tar packs
+# no attributes unless asked, and older ones refuse the option.
+pack_bundle() {
+  local plain=()
+  if tar --no-xattrs -cf /dev/null -C "$1" dist/index.html 2>/dev/null; then plain=(--no-xattrs); fi
+  COPYFILE_DISABLE=1 tar ${plain[@]+"${plain[@]}"} -czf "$2" -C "$1" dist
+}
+
 # ── 1. Local preflight ───────────────────────────────────────────────────
 bold "1/8  Preflight"
 ok "ssh key present"
@@ -182,7 +192,7 @@ bold "3/8  Package"
 PACKAGE="$(mktemp -d)"
 trap 'rm -rf "$PACKAGE"' EXIT
 git archive --format=tar.gz -o "$PACKAGE/runa-src.tar.gz" HEAD
-tar -czf "$PACKAGE/runa-dist.tar.gz" -C web dist
+pack_bundle web "$PACKAGE/runa-dist.tar.gz"
 ok "source + bundle packaged"
 
 # ── 4. Ship ──────────────────────────────────────────────────────────────
