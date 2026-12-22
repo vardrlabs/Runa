@@ -278,9 +278,9 @@ The proxy's own sockets are not RÚNA's to size, so the oracle deploy caps
 the kernel's autotuning for every socket on the box, in
 `/etc/sysctl.d/60-runa-tcp.conf`: `net.ipv4.tcp_rmem` and `tcp_wmem` at most
 1 MB, and `net.core.rmem_max` and `wmem_max` 1 MB, against Ubuntu's 6 MB,
-4 MB and 208 KB. That keeps Caddy's and tor's connections to slow clients
-from taking the box's TCP memory to its limit, which stops every TCP socket
-on the host. It leaves loopback untouched (13.6 GB/s in the test above) and
+4 MB and 208 KB. That makes it take many more of Caddy's and tor's connections
+to slow clients to reach the box's TCP memory limit, which stops every TCP
+socket on the host. It leaves loopback untouched (13.6 GB/s in the test above) and
 an autotuned connection at 7 MB/s at a 100 ms round trip and 2.2 MB/s at
 300 ms, against 30 and 3.8 without the cap, well above what a visitor's
 page needs. The default 208 KB of `rmem_max` would otherwise also cap a
@@ -305,6 +305,22 @@ sudo sysctl -q -p /etc/runa/sysctl-tcp.before
 the script has no switch to leave it out. Stock Ubuntu's values are `tcp_rmem
 4096 131072 6291456`, `tcp_wmem 4096 16384 4194304`, `rmem_max 212992` and
 `wmem_max 212992`; the box's own may differ, which is why the file is saved.
+
+The cap alone doesn't stop someone who means it. Caddy sets no limit on how long
+a client may take to read an answer or how many connections one may open, and
+RÚNA can't see either. On a 4 GB box I measured 1.3 MB of kernel memory for each
+connection that asked for the editor and never read it, against 352 MB for the
+whole host, so about 280 connections from one address were enough. If the box
+faces the internet directly, limit connections per address in its firewall. This
+is what mine has, before the rule that accepts port 443, with the send cap at
+256 KB in a drop-in that sorts after `60-`:
+
+```
+-A INPUT -p tcp --syn --dport 443 -m connlimit --connlimit-above 96 --connlimit-mask 32 -j REJECT --reject-with tcp-reset
+```
+
+With both, 120 such connections from one address got 96 places and 32 MB. An
+office behind one address shares those 96.
 
 `RUNA_MAX_CONFIG_BLOB` (4096 bytes by default) is the most encrypted room
 settings a room may keep for its life. The server holds it to 32768 at most:
@@ -675,8 +691,11 @@ curl -s https://runa.example.com/version
   over 0.5.x (see "Upgrading from 0.5.x to 0.6.0").
 - **Check it is on** with `sudo journalctl -u runa | grep 'restart key'`: the
   process says at startup whether it will hand rooms over.
-- **Reboots destroy rooms.** Kernel updates included. Schedule them, and tell
-  whoever is using it.
+- **A reboot carries open rooms over too**, kernel updates included, as long as
+  RÚNA stops before the proxy does. The unit's `After=` line sees to that for
+  Caddy and tor; with another proxy, add its unit there. The machine has to be
+  back within ten minutes, which is how long a ticket lasts. Losing power, or a
+  killed process, still ends every room.
 - **Rooms are not backed up, ever.** That is the product, not an omission.
 
 ## Backing out

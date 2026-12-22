@@ -1,7 +1,12 @@
 [Unit]
 Description=RUNA - ephemeral E2EE collaborative markdown
 Documentation=https://github.com/vardrlabs/Runa
-After=network-online.target
+# systemd stops units in the reverse of the order they start in. At a reboot
+# Caddy and tor used to go in the same instant as RUNA, which cut every open
+# page off before it could be handed its restart ticket, and open rooms ended.
+# Now they stay up until RUNA has stopped. A name that isn't installed is
+# ignored; add your own proxy here if it is another one.
+After=network-online.target caddy.service tor@default.service
 Wants=network-online.target
 
 [Service]
