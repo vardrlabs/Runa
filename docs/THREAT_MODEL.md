@@ -157,7 +157,12 @@ and then needs everyone connected, so a member cannot make the server drop the
 others and ack before they are back. A member the server drops counts as
 leaving until its connection has actually closed, which the server does at
 once, so a slow link that takes a long time to close does not eat into those
-30 seconds. The server cannot read a request, so
+30 seconds. A restart puts everyone out at once, so for the first minute after
+a ticket brings a room back the server treats everyone as having just left: a
+shred agreed in that minute ends the server's copy when the minute is over,
+and only if everyone connected by then has agreed. Otherwise the first member
+back could end the room before the others had reconnected. Someone who takes
+longer than that minute to come back is not waited for. The server cannot read a request, so
 three edges remain. A member alone in the room when it sends a request, with
 nobody having left in the 30 seconds before or kept being turned away from
 the full room since, can purge the room alone for the

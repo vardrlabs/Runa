@@ -90,7 +90,9 @@ pub const TICKET_SEND_WAIT: Duration = Duration::from_secs(2);
 /// their room is gone (measured 4 of 4 against a 20 ms poller). A page shows
 /// the 503 RESTARTING a create gets meanwhile as "try again in a minute".
 /// Restores, and unlisted rooms, whose ids the server chooses, are not held.
-pub const NAME_HOLD_AFTER_BOOT: Duration = Duration::from_secs(60);
+/// It is the time members are given to come back to a room after a restart,
+/// so it is the same constant the room itself waits for them by.
+pub const NAME_HOLD_AFTER_BOOT: Duration = runar::room::CARRY_OVER_WINDOW;
 
 /// How often per-client limiter state that no longer limits anything is
 /// dropped. Short beside every window it serves (a minute to an hour), so a

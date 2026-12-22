@@ -799,6 +799,8 @@ struct ShredOpened {
 #[derive(Default)]
 struct Shred {
     opened: Option<ShredOpened>,
+    /// Ahead of the clock in a room a restart ticket has just brought back
+    /// (`carried_over`), so it only ever moves later (`note_departure`).
     last_departure: Option<Instant>,
     /// Connections the room dropped without their having acked, whose
     /// sockets are still open (`DropFlag`). Until a socket has ended, its
@@ -814,10 +816,25 @@ impl Shred {
     /// connection the room dropped is still closing.
     fn departure(&self, now: Instant) -> Option<Instant> {
         if self.departing > 0 {
-            Some(now)
+            Some(self.last_departure.map_or(now, |at| at.max(now)))
         } else {
             self.last_departure
         }
+    }
+
+    /// Someone who had not acked left at `at`. Never moves the stamp back: a
+    /// member who leaves a second after a restart must not cut short the
+    /// minute everyone else has to come back in.
+    fn note_departure(&mut self, at: Instant) {
+        self.last_departure = Some(self.last_departure.map_or(at, |last| last.max(at)));
+    }
+
+    /// The bookkeeping of a room a restart ticket brought back at `now`. The
+    /// handover was a departure of everyone, and it counts as still going on
+    /// until `SHRED_DEPARTURE_GRACE` before the end of `CARRY_OVER_WINDOW`,
+    /// so what it holds back is held for the whole window.
+    fn carried_over(now: Instant) -> Shred {
+        Shred { last_departure: Some(now + (CARRY_OVER_WINDOW - SHRED_DEPARTURE_GRACE)), ..Shred::default() }
     }
 }
 
@@ -923,6 +940,23 @@ const SHRED_REQUEST_WINDOW: Duration = Duration::from_secs(180);
 /// within the client's longest reconnect delay, 15 seconds plus jitter, under
 /// 20 seconds in all, and is then in any cohort counted after that.
 const SHRED_DEPARTURE_GRACE: Duration = Duration::from_secs(30);
+
+/// How long after a restart ticket brings a room back its members count as
+/// still on their way to it. The handover puts every one of them out at once,
+/// by the server's own doing, and their pages come back on a backoff of up to
+/// 15 seconds plus jitter from when the process is up. A minute is three of
+/// those, which leaves room for a page that has to try more than once.
+///
+/// Until it is over the first member back is not taken for the whole room:
+/// it counts as a departure that is still happening, so a shred waits for the
+/// end of it and then needs everyone connected (Mythos audit, MP-2). A shared
+/// room's name is held for the same minute, for the same members and the same
+/// reason (`NAME_HOLD_AFTER_BOOT`).
+pub const CARRY_OVER_WINDOW: Duration = Duration::from_secs(60);
+
+// A departure counts for `SHRED_DEPARTURE_GRACE` from its stamp, so the
+// window is a stamp that much short of its end (`Shred::carried_over`).
+const _: () = assert!(CARRY_OVER_WINDOW.as_secs() >= SHRED_DEPARTURE_GRACE.as_secs());
 
 /// Whether a set of acks is still kept (`PURGE_ACK_TTL`, or a timer will
 /// settle it).
@@ -1434,7 +1468,7 @@ impl Room {
                 let mut shred = self.shred.lock().unwrap();
                 if let Some(at) = shred.departure(now) {
                     if now.saturating_duration_since(at) < SHRED_DEPARTURE_GRACE {
-                        shred.last_departure = Some(at.max(now));
+                        shred.note_departure(at.max(now));
                     }
                 }
             }
@@ -1492,7 +1526,7 @@ impl Room {
             let now = clock();
             let mut shred = self.shred.lock().unwrap();
             shred.departing = shred.departing.saturating_sub(1);
-            shred.last_departure = Some(shred.last_departure.map_or(now, |at| at.max(now)));
+            shred.note_departure(now);
         }
     }
 
@@ -1550,7 +1584,7 @@ impl Room {
         }
         if unacked.contains(&true) {
             let mut shred = self.shred.lock().unwrap();
-            shred.last_departure = Some(now);
+            shred.note_departure(now);
             shred.departing += departing;
         }
         true
@@ -2641,6 +2675,7 @@ impl RoomRegistry {
         room.restore_epochs(epoch, root_epoch);
         room.restored_from.store(issued, Ordering::SeqCst);
         room.newest_ticket.store(rank, Ordering::SeqCst);
+        *room.shred.lock().unwrap() = Shred::carried_over(clock());
         match self.rooms.entry(id) {
             dashmap::mapref::entry::Entry::Vacant(slot) => {
                 // Checked again under the entry. The check above ran with no
@@ -5347,5 +5382,174 @@ mod newest_ticket_tests {
         assert!(!reg.retired_contains(&id));
         assert!(crate::surtr::purge_room(&reg, &new, "shred-consensus").await);
         assert!(reg.retired_contains(&id));
+    }
+}
+
+/// A room brought back by a restart ticket, in its first minute and after it
+/// (`CARRY_OVER_WINDOW`): the handover put every member out at once, and the
+/// first one back must not be taken for the whole room.
+#[cfg(test)]
+mod carry_over_tests {
+    use super::*;
+
+    const ID: [u8; 16] = [0x71; 16];
+    const AUTH: [u8; 32] = [0xA1; 32];
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    fn restore_as(reg: &RoomRegistry, id: [u8; 16], name: Option<&str>, issued: u64) -> Result<RestoreOutcome, RestoreError> {
+        reg.restore(
+            id,
+            name,
+            unix_now(),
+            Ttl::default(),
+            0,
+            false,
+            crate::heimdall::verifier::hash_auth_key(&AUTH),
+            65536,
+            3,
+            1,
+            test_salt(),
+            None,
+            1 << 20,
+            5,
+            3,
+            0,
+            0,
+            issued,
+            0,
+        )
+    }
+
+    fn restored(reg: &RoomRegistry, issued: u64) -> std::sync::Arc<Room> {
+        match restore_as(reg, ID, None, issued) {
+            Ok(RestoreOutcome::Restored(r) | RestoreOutcome::Replaced(r)) => r,
+            _ => panic!("the ticket did not bring the room back"),
+        }
+    }
+
+    fn connect_with(r: &Room, max_bytes: usize) -> ([u8; 16], DropFlag, mpsc::Receiver<Bytes>) {
+        let (tx, rx) = mpsc::channel(16);
+        let tx = PeerTx::new(tx, max_bytes);
+        let flag = tx.drop_flag();
+        let kx = Some(PeerKx { pubkey: vec![4u8; 65], sig: vec![1u8; 64] });
+        (r.add_peer(Some(vec![1; 32]), kx, tx).unwrap().peer_id, flag, rx)
+    }
+
+    fn connect(r: &Room) -> [u8; 16] {
+        let (id, _, rx) = connect_with(r, 1 << 20);
+        std::mem::forget(rx);
+        id
+    }
+
+    /// Mythos audit MP-2, one tab: the first member back acked at once, was
+    /// everyone connected, and ended the room for good, tombstone and all,
+    /// a second before the others were back.
+    #[test]
+    fn the_first_member_back_after_a_restart_cannot_shred_the_room_alone() {
+        let reg = RoomRegistry::new();
+        for issued in [1_000, 2_000] {
+            // The second ticket replaces the first one's room, which starts
+            // the minute again.
+            let r = restored(&reg, issued);
+            let t = Instant::now();
+            let m = connect(&r);
+            let PurgeAckStatus::Deferred(_, after) = r.note_purge_ack_at("x", m, t + secs(1)) else {
+                panic!("the first member back purged the room alone");
+            };
+            let a = connect(&r);
+            // The timer runs until the minute is up, and then the member who
+            // came back meanwhile has to agree.
+            let mut at = t + secs(1) + after;
+            assert!(at < t + secs(59));
+            let PurgeAckStatus::Deferred(_, after) = r.settle_purge_at("x", at) else {
+                panic!("settled inside the first minute");
+            };
+            at += after;
+            assert!(at >= t + secs(59) && at <= t + secs(62));
+            assert_eq!(r.settle_purge_at("x", at + secs(1)), PurgeAckStatus::Pending);
+            assert_eq!(r.note_purge_ack_at("x", a, at + secs(2)), PurgeAckStatus::AllAcked("x".into()));
+        }
+    }
+
+    /// MP-2, a request sent alone: nobody has "left" the new room, so the
+    /// request used to be recorded as reaching everyone there was, and one
+    /// ack purged for the next three minutes.
+    #[test]
+    fn a_shred_request_in_the_first_minute_after_a_restart_is_recorded_as_reaching_nobody() {
+        let reg = RoomRegistry::new();
+        let r = restored(&reg, 1_000);
+        let t = Instant::now();
+        let m = connect(&r);
+        r.note_shred_request_at(t + secs(50));
+        let a = connect(&r);
+        assert_eq!(r.note_purge_ack_at("x", m, t + secs(70)), PurgeAckStatus::Pending);
+        assert_eq!(r.note_purge_ack_at("x", a, t + secs(71)), PurgeAckStatus::AllAcked("x".into()));
+        // After the minute a request counts as in any room.
+        let r = restored(&reg, 2_000);
+        let t = Instant::now();
+        let m = connect(&r);
+        r.note_shred_request_at(t + secs(61));
+        let _later = connect(&r);
+        assert_eq!(r.note_purge_ack_at("x", m, t + secs(62)), PurgeAckStatus::AllAcked("x".into()));
+    }
+
+    /// Everyone who is back agrees in the first minute, acks, wipes and
+    /// leaves: the room ends when the minute does.
+    #[test]
+    fn an_honest_shred_in_the_first_minute_after_a_restart_completes_when_it_is_over() {
+        let reg = RoomRegistry::new();
+        let r = restored(&reg, 1_000);
+        let t = Instant::now();
+        let a = connect(&r);
+        let b = connect(&r);
+        r.note_shred_request_at(t + secs(5));
+        assert_eq!(r.note_purge_ack_at("consensus", a, t + secs(10)), PurgeAckStatus::Pending);
+        r.remove_peer(&a);
+        assert!(matches!(r.note_purge_ack_at("consensus", b, t + secs(10)), PurgeAckStatus::Deferred(..)));
+        r.remove_peer(&b);
+        assert!(matches!(r.settle_purge_at("consensus", t + secs(40)), PurgeAckStatus::Deferred(..)));
+        assert_eq!(r.settle_purge_at("consensus", t + secs(61)), PurgeAckStatus::AllAcked("consensus".into()));
+    }
+
+    /// A departure in the first minute, whichever way it is noted, only ever
+    /// extends the wait. Stamped as it is in any other room it would have cut
+    /// it short: the member who leaves a second after the restart would let
+    /// the next purge through at 31 seconds.
+    #[test]
+    fn a_departure_in_the_first_minute_does_not_end_it_early() {
+        // Everyone still connected acks at 55 seconds.
+        let holds = |r: &Room, t: Instant, how: &str| {
+            let last = r.roster().iter().map(|p| r.note_purge_ack_at("x", p.peer_id, t + secs(55))).last();
+            assert!(matches!(last, Some(PurgeAckStatus::Deferred(..))), "{how} cut the first minute short");
+        };
+        let generation = 0;
+        let knock = |r: &Room, at: Instant| {
+            let (tx, _rx) = mpsc::channel(4);
+            r.join_at(generation, None, None, PeerTx::new(tx, 1 << 20), at).err()
+        };
+
+        let reg = RoomRegistry::new();
+        let r = restored(&reg, 1_000);
+        let t = Instant::now();
+        let _m = connect(&r);
+        let gone = connect(&r);
+        r.remove_peer(&gone);
+        holds(&r, t, "a member leaving");
+
+        // Dropped by the room, turned away from the full room, and its socket
+        // then ending.
+        let r = restored(&reg, 2_000);
+        let t = Instant::now();
+        let m = connect(&r);
+        let (_, dropped, _rx) = connect_with(&r, 1);
+        let _filler = connect(&r);
+        assert!(r.relay_shred_request(&Bytes::from(vec![0x5A; 96]), m));
+        let _filler = connect(&r);
+        assert_eq!(knock(&r, t + secs(2)), Some(JoinError::Full));
+        r.connection_ended(&dropped);
+        holds(&r, t, "a dropped member");
     }
 }

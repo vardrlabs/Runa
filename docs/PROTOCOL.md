@@ -392,7 +392,21 @@ room full is not waited for, as one still away would not be. Someone able to
 keep a member out for longer than 30 seconds in another way, by using up the
 connections one address or the whole server may hold, can still purge without
 them. When the wait is over the server purges that room only if it still holds
-it under its id. A partial set of acks is dropped after 30 seconds, counted again
+it under its id.
+
+A room brought back by a restart ticket (amendment I) treats its first 60
+seconds the same way, since the handover put every member out at once: a
+departure counts as still going on until 30 seconds after the restore. A
+SHRED_REQUEST in that minute is recorded as reaching nobody, and a purge that
+would complete in it waits until it is over and then needs an ack from
+everyone connected. Before the audit of December 2026 (MP-2) nobody had "left"
+the new room, so the first member back could ack alone and end it for the
+others before their pages had reconnected. A shred that everyone agrees in
+that minute therefore ends the server's copy when the minute is over. A member
+who takes longer than the minute to come back is not waited for, as with any
+departure.
+
+A partial set of acks is dropped after 30 seconds, counted again
 from when such a wait ends: a real decision's acks all arrive within a round
 trip, and a stale set would otherwise hold its cohort over the next one.
 
@@ -681,8 +695,9 @@ members had shredded.
   zero. Yjs merges every member's copy and drops what repeats. A member that
   was offline at the restart and has no ticket catches up the same way once
   anyone has restored the room.
-- A restored room's idle clocks start at the restore: its last edit and its
-  last departure count from then. So a room that ends after a stretch with no
+- A restored room's idle clocks start at the restore: its last edit and the
+  moment its last member left count from then. (Who a shred waits for after a
+  restore is in amendment A.) So a room that ends after a stretch with no
   edits, with someone connected at every restart, lives past that stretch if
   restarts come more often than it. This is deliberate. A ticket describes
   the room only as it stood when it was issued, and one issued after a commit
