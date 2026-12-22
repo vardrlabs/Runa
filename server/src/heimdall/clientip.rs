@@ -16,7 +16,9 @@ use axum::http::HeaderMap;
 /// the only one it observed itself; everything to its left was supplied by the
 /// client and is trivially forged. Trusting the leftmost entry is the classic
 /// way to build a rate limiter that anyone can bypass with one header, so the
-/// direction of this parse is a security control, not a detail.
+/// direction of this parse is a security control, not a detail. A proxy may
+/// instead add a header line of its own after the client's, so the last line
+/// is the one read (`forwarded_for`).
 ///
 /// Off by default for the same reason: with no proxy in front, an attacker
 /// could otherwise send their own `X-Forwarded-For` and get a fresh bucket per
@@ -54,13 +56,20 @@ pub fn client_groups(trusted_proxy: bool, headers: &HeaderMap, peer: SocketAddr)
     ]
 }
 
+/// What the trusted proxy says the client's address is: the last entry of
+/// the last `X-Forwarded-For` line. `HeaderMap::get` gives the first line,
+/// which is the client's own when the proxy adds a line rather than
+/// appending to it.
+fn forwarded_for(headers: &HeaderMap) -> Option<&str> {
+    let line = headers.get_all("x-forwarded-for").iter().next_back()?.to_str().ok()?;
+    line.rsplit(',').map(str::trim).find(|s| !s.is_empty())
+}
+
 /// The address a client is limited as, when it is one.
 fn client_ip(trusted_proxy: bool, headers: &HeaderMap, peer: SocketAddr) -> Option<std::net::IpAddr> {
     if trusted_proxy {
-        if let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(last) = forwarded.rsplit(',').map(str::trim).find(|s| !s.is_empty()) {
-                return last.parse().ok();
-            }
+        if let Some(last) = forwarded_for(headers) {
+            return last.parse().ok();
         }
     }
     Some(peer.ip())
@@ -70,13 +79,11 @@ fn client_ip(trusted_proxy: bool, headers: &HeaderMap, peer: SocketAddr) -> Opti
 /// pseudonym is.
 fn client_identity(trusted_proxy: bool, headers: &HeaderMap, peer: SocketAddr) -> String {
     if trusted_proxy {
-        if let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(last) = forwarded.rsplit(',').map(str::trim).find(|s| !s.is_empty()) {
-                return match last.parse::<std::net::IpAddr>() {
-                    Ok(ip) => key_for(ip),
-                    Err(_) => last.to_string(),
-                };
-            }
+        if let Some(last) = forwarded_for(headers) {
+            return match last.parse::<std::net::IpAddr>() {
+                Ok(ip) => key_for(ip),
+                Err(_) => last.to_string(),
+            };
         }
     }
     key_for(peer.ip())
@@ -173,6 +180,23 @@ mod tests {
         let c = rate_limit_key(true, &headers_with("a, b, c, 9.9.9.9"), peer());
         assert_eq!(a, b);
         assert_eq!(b, c);
+    }
+
+    /// A proxy may add what it saw as a header line of its own instead of
+    /// appending to the line the client sent. Read from the first line, the
+    /// address was then whatever the client had written there.
+    #[test]
+    fn a_proxy_that_adds_its_own_header_line_is_read_from_that_line() {
+        for forged in ["1.2.3.4", "1.2.3.4, 5.6.7.8", "2001:db8:9:9::1", ""] {
+            let mut h = headers_with(forged);
+            h.append("x-forwarded-for", "9.9.9.9".parse().unwrap());
+            assert_eq!(client_identity(true, &h, peer()), "9.9.9.9", "forged line {forged:?}");
+            assert_eq!(client_groups(true, &h, peer()), client_groups(true, &headers_with("9.9.9.9"), peer()), "forged line {forged:?}");
+        }
+        // The line the proxy added is still read from its right end.
+        let mut h = headers_with("1.2.3.4");
+        h.append("x-forwarded-for", "5.6.7.8, 9.9.9.9".parse().unwrap());
+        assert_eq!(client_identity(true, &h, peer()), "9.9.9.9");
     }
 
     #[test]
