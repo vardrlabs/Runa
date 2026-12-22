@@ -2921,9 +2921,15 @@ impl RoomRegistry {
                     }
                 }
                 TtlKind::None => {
+                    // Left empty and unedited, both for the whole ceiling:
+                    // counted from the last edit alone, a room people had
+                    // open all day without typing ended the moment the last
+                    // of them closed the tab.
+                    let ceiling = idle_ceiling.max(drain_grace);
                     if !room.ceiling_optout
                         && room.peer_count() == 0
-                        && room.last_edit.lock().unwrap().elapsed() >= idle_ceiling.max(drain_grace)
+                        && room.last_edit.lock().unwrap().elapsed() >= ceiling
+                        && room.last_peer_left.lock().unwrap().elapsed() >= ceiling
                     {
                         Some("idle-ceiling")
                     } else {
@@ -3229,6 +3235,22 @@ mod tests {
         let after = r.extend_ttl(60);
         assert_eq!(after, 660);
         assert_eq!(r.effective_ttl_secs(), 4260);
+    }
+
+    #[test]
+    fn a_room_without_expiry_is_kept_for_the_ceiling_after_the_last_person_leaves() {
+        let registry = RoomRegistry::new();
+        let r = registry
+            .create_unlisted(Ttl { kind: TtlKind::None, secs: 0 }, false, [1; 32], 65536, 3, 1, test_salt(), None, 1 << 20, 5, 8)
+            .unwrap();
+        let day = Duration::from_secs(24 * 3600);
+        let (grace, ceiling) = (Duration::from_secs(60), Duration::from_secs(12 * 3600));
+        let Some(long_ago) = Instant::now().checked_sub(day) else { return };
+        // Open all day with nobody typing, and closed a moment ago.
+        *r.last_edit.lock().unwrap() = long_ago;
+        assert!(registry.sweep_candidates(grace, ceiling).is_empty(), "ended as the last person left");
+        *r.last_peer_left.lock().unwrap() = long_ago;
+        assert_eq!(registry.sweep_candidates(grace, ceiling).len(), 1, "empty and unedited for a day");
     }
 
     #[test]
