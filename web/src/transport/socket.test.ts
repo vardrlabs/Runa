@@ -746,6 +746,24 @@ describe("the log index of every entry", () => {
   });
 });
 
+describe("an ack that answers nothing", () => {
+  it("counts no entry as taken, so a server cannot move this page past entries it never sent", async () => {
+    const taken: number[] = [];
+    const { socket } = await makeSocket({ events: { onEntriesTaken: (i) => void taken.push(...i) } });
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck({ indexed: true }));
+    const ack = (index: number) => ws.deliver(buildJsonFrame(FT.DOC_ACK, ROOM, 0, { ok: true, index }));
+    for (let i = 0; i < 5; i++) ack(i);
+    expect(taken).toEqual([]);
+    await socket.sendUpdate(text("mine"));
+    await waitFor(() => docFrames(ws).length === 1);
+    ack(5);
+    ack(6);
+    expect(taken).toEqual([5]);
+  });
+});
+
 describe("a split update that does not arrive whole", () => {
   /// An entry from `sender`, sealed under `key`, as the relay delivers it to a
   /// connection that asked for indexes.

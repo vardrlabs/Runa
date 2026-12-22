@@ -1381,12 +1381,16 @@ export class RunaSocket {
       this.abandonConnection();
       return;
     }
+    // An ack answers a frame of ours. Through 0.5.6 one that answered
+    // nothing still had its index counted as taken, so a server could move
+    // this page's place in the log past entries it had never sent, and the
+    // next sync, or a snapshot from here, would have left them out.
+    const entry = this.inflight.shift();
+    if (!entry) return;
     const index = parsed.index;
     // Our own update is in our own document already, so its entry is taken
     // in the moment the server says where it went.
     if (ok && this.indexed && typeof index === "number") this.events.onEntriesTaken?.([index]);
-    const entry = this.inflight.shift();
-    if (!entry) return;
     if (this.inflight[0]) this.inflight[0].oldestAt = performance.now();
     const { item } = entry;
     if (item.refused) return;
