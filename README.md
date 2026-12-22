@@ -24,7 +24,7 @@
 > passes were written with AI assistance, reviewed line by line before merge.
 >
 > This is stated plainly because it should inform how you read the rest.
-> The security claims here do not rest on who typed them — they rest on
+> The security claims here do not rest on who typed them. They rest on
 > `docs/THREAT_MODEL.md` saying what is and is not defended, on a test suite
 > you can run yourself, and on `/version` letting you check that the code you
 > audited is the code being served. Verify rather than trust; that advice
@@ -71,7 +71,7 @@ docker run -d --name runa -p 127.0.0.1:3000:3000 \
   ghcr.io/vardrlabs/runa:latest
 ```
 
-Then open <http://127.0.0.1:3000>. That is a complete, working RÚNA — no Rust,
+Then open <http://127.0.0.1:3000>. That is a complete, working RÚNA, with no Rust,
 no Node, no build.
 
 It is bound to `127.0.0.1` on purpose. Browsers refuse `ws://` on anything but
@@ -86,7 +86,7 @@ curl -s http://127.0.0.1:3000/version
 ```
 
 `commit` and `bundle_sha256` should match the release you intended to run. If
-`commit` reads `dev`, the image carries no provenance — do not trust it with
+`commit` reads `dev`, the image carries no provenance: do not trust it with
 anything that matters.
 
 Prefer a binary to a container? Signed builds for Linux and macOS are on the
@@ -142,11 +142,11 @@ time, like Google Docs.
 The difference is **privacy**. When you type into Google Docs, Google's servers
 read every character. With RÚNA, your text is **encrypted inside your browser**
 before it ever leaves your computer. The server that passes messages between
-users sees only scrambled ciphertext — it mathematically cannot read what you
+users sees only scrambled ciphertext. It mathematically cannot read what you
 wrote.
 
 When everyone is done, anyone can press **Shred**. This destroys the encryption
-keys and wipes the server's copy. The document is gone — permanently, by design.
+keys and wipes the server's copy. The document is gone, permanently and by design.
 
 Think of it like passing locked envelopes between friends. The postal worker
 (the server) delivers them but cannot open them. When you're done, everyone
@@ -243,7 +243,7 @@ version this project is pinned to.
 1. Go to [https://rustup.rs](https://rustup.rs)
 2. Download and run `rustup-init.exe`
 3. Press `1` (or Enter) when prompted
-4. You may also need to install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) — the installer will tell you if so
+4. You may also need to install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/). The installer will tell you if so
 5. Close and reopen Command Prompt or PowerShell
 
 Verify in your new terminal window:
@@ -420,16 +420,16 @@ You should see the RÚNA landing page with a dark background, a choice between
 2. Pick an expiry time (how long until the room self-destructs):
    - **30 min / 1 hour / 8 hours** after last activity
    - **24 hours** from creation
-   - **No expiry** — until it is shredded, or has sat empty with no edits for
+   - **No expiry**: until it is shredded, or has sat empty with no edits for
      12 hours (`RUNA_IDLE_CEILING`)
 
    Whichever you pick, a room also ends the moment you shred it. A server
-   restart no longer has to end it — see
+   restart no longer has to end it: see
    [Running the server behind it](#running-the-server-behind-it).
 
 3. Pick the room's **Security**:
-   - **Everyday** (default) — a refresh keeps you in the room.
-   - **Highest security** — choose this when someone could be harmed by being
+   - **Everyday** (default): a refresh keeps you in the room.
+   - **Highest security**: choose this when someone could be harmed by being
      linked to the room.
      - *Private room:* the key is never stored on anyone's device, even for
        the open tab. A refresh forgets it; coming back means pasting the link
@@ -442,7 +442,7 @@ You should see the RÚNA landing page with a dark background, a choice between
    Either way, a private room's key never sits in the address bar or the
    browser's history, and a shared room's passphrase is never stored. The
    setting is sealed inside the room's encrypted configuration, so it applies
-   to everyone who opens the room — and the server cannot tell which rooms
+   to everyone who opens the room, and the server cannot tell which rooms
    chose which.
 
 4. Click **Create private room** or fill in a name + passphrase and click
@@ -465,7 +465,7 @@ key, and won't open the room.
 > after the `#`. Always test the link yourself before sharing it, or copy-paste
 > it manually rather than clicking a preview.
 
-For **named rooms**, share the name and passphrase separately — like telling
+For **named rooms**, share the name and passphrase separately, like telling
 someone "go to copper-lantern and the password is harbor thistle quartz nine."
 
 ### Joining a room
@@ -480,7 +480,7 @@ accepts:
 - stray spaces and capitals
 
 It tells you what it found before opening anything, and warns you if a private
-link has lost its key — in which case ask for the link again, whole.
+link has lost its key. In that case ask for the link again, whole.
 
 ### Editing together
 
@@ -496,17 +496,17 @@ who is in the room.
 ### Editor settings you can change
 
 The editor is [Monaco](https://microsoft.github.io/monaco-editor/), the one
-from VS Code, and its options live in one object — `MONACO_OPTIONS` at the
+from VS Code, and its options live in one object, `MONACO_OPTIONS`, at the
 bottom of `web/src/routes/Room.tsx`. Change a value there, rebuild the web app,
 and it takes effect. Every option Monaco supports is listed in
 [its documentation](https://microsoft.github.io/monaco-editor/typedoc/interfaces/editor.IEditorOptions.html).
 
 Two that are deliberately not at their defaults:
 
-**Sticky scroll** — off. Monaco turns this on by default: it pins the header
+**Sticky scroll** is off. Monaco turns this on by default: it pins the header
 of whatever foldable block you are inside to the top of the editor. That is
 useful in code, where a block is a function. Markdown has no folding rules in
-the standalone editor, so Monaco falls back to folding by indentation — and in
+the standalone editor, so Monaco falls back to folding by indentation, and in
 prose, indentation means a list, a fenced code block, or pasted terminal
 output, none of which are containers for what follows them. The result was
 arbitrary lines pinned to the top, costing up to 90 px of editor height. Turn
@@ -519,7 +519,7 @@ stickyScroll: { enabled: true },
 You can also keep it and bound the cost with `{ enabled: true, maxLineCount: 1 }`,
 which pins one line rather than the whole enclosing chain.
 
-**Layer hinting** — left at Monaco's default. It was briefly disabled to chase
+**Layer hinting** is left at Monaco's default. It was briefly disabled to chase
 a rendering fault that turned out to be sticky scroll, and putting it back
 restored GPU-composited scrolling on large documents.
 
@@ -545,7 +545,7 @@ falls. If it matters to you, run the server yourself.
 
 When the shred completes, every browser is redirected to a tombstone page that
 says *"Gone. Reduced to atoms."* The encryption keys are gone. There is no undo.
-The page names neither the room nor the time — it is served with
+The page names neither the room nor the time. It is served with
 `Clear-Site-Data`, and putting the room's address on its own tombstone would
 write it into a history that was just wiped for exactly that reason.
 
@@ -557,7 +557,7 @@ The fastest check is the verification script. It runs the server tests, clippy,
 the Linux cross-compile check, the deploy scripts against a pretend box, the web
 suite, type checking, linting, the production build, a check that the built page loads nothing from third-party
 origins, an end-to-end smoke test against a real server, and a real-browser
-test — stopping at the first failure:
+test, stopping at the first failure:
 
 ```sh
 ./scripts/verify.sh
@@ -653,12 +653,12 @@ This runs the server with:
 - Memory capped at 512 MB, with swap disabled and the process's memory locked
   so key material cannot reach swap
 - Process count limited to 256
-- 90 seconds to stop, so the 60-second restart countdown is never cut short —
+- 90 seconds to stop, so the 60-second restart countdown is never cut short;
   Docker's default of 10 would kill it mid-warning
 - A restart key, so open rooms carry over a `docker restart` or an upgrade
 
 It listens on `127.0.0.1:3000` only, for a reverse proxy to put TLS in front of
-it — see [Behind a reverse proxy](#behind-a-reverse-proxy). Without a proxy,
+it: see [Behind a reverse proxy](#behind-a-reverse-proxy). Without a proxy,
 drop `-e RUNA_TRUSTED_PROXY=1`. `./scripts/deploy-docker.sh` does all of this,
 plus the proxy, in one command.
 
@@ -722,9 +722,9 @@ the shared half again.
 | `RUNA_IDLE_CEILING` | `43200` | Seconds an unattended `ttl: none` room survives |
 | `RUNA_ONION_BIND` | unset | A second listener, loopback only, for a Tor onion service. Expects tor's `HiddenServiceExportCircuitID haproxy`, treats each circuit as its own client, and believes no forwarded-for header. See [DEPLOY.md](docs/DEPLOY.md#onion-service) |
 | `RUNA_ONION_URL` | unset | `http://<56 characters>.onion`. Sent to Tor Browser on clearnet pages as `Onion-Location` |
-| `RUNA_ALLOW_CEILING_OPTOUT` | unset | Set to `1` to let clients create rooms that never expire. **Off by default** — an immortal room is a permanent memory reservation any anonymous caller could make |
+| `RUNA_ALLOW_CEILING_OPTOUT` | unset | Set to `1` to let clients create rooms that never expire. **Off by default**, because an immortal room is a permanent memory reservation any anonymous caller could make |
 
-Sizing for a small shared VM — say 1 GB, with other services on it:
+Sizing for a small shared VM, say 1 GB with other services on it:
 
 ```sh
 RUNA_MAX_TOTAL_LOG_MB=128 RUNA_MAX_ROOMS=64 RUNA_MAX_PEERS=16 \
@@ -783,7 +783,7 @@ doesn't fit.
 
 > On Linux the server calls `mlockall(MCL_CURRENT | MCL_FUTURE)` so key
 > material cannot reach swap. It needs a raised `RLIMIT_MEMLOCK` (or
-> `CAP_IPC_LOCK`) to take effect, and gets neither by default — under Docker's
+> `CAP_IPC_LOCK`) to take effect, and gets neither by default: under Docker's
 > 64 KB limit, or systemd's `DynamicUser=yes`, the call fails with `ENOMEM`.
 >
 > Both shipped deploy paths now raise it (`--ulimit memlock=-1:-1` for the
@@ -796,19 +796,19 @@ doesn't fit.
 > ```
 >
 > If you see the warning on a host with swap enabled, the no-swap guarantee is
-> not holding. Keep the log budget well under the host's RAM either way —
+> not holding. Keep the log budget well under the host's RAM either way:
 > locked pages cannot be reclaimed under pressure.
 
 ### Behind a reverse proxy
 
-Any real deployment needs HTTPS in front of RÚNA — the browser refuses `ws://`
+Any real deployment needs HTTPS in front of RÚNA, because the browser refuses `ws://`
 on anything but loopback, so without TLS the editor simply will not connect.
 
 > **Required behind any proxy: `RUNA_TRUSTED_PROXY=1`.**
 >
 > Every per-IP rate limit keys on the address RÚNA sees. Behind a proxy that
 > address is the loopback for *every* visitor, so all the limits in `config.rs`
-> collapse into one shared bucket — once 64 people are connected, the next is
+> collapse into one shared bucket: once 64 people are connected, the next is
 > refused a WebSocket because the whole server has "used up" one address's
 > allowance (`RUNA_MAX_CONNS_PER_IP`). With
 > this variable set, RÚNA keys the limits on the last `X-Forwarded-For` entry
@@ -901,7 +901,7 @@ and sets `RUNA_TRUSTED_PROXY=1`.
 > default), and the process waits it out. Then every member still connected is
 > handed a signed ticket for their room and disconnected. When the new process
 > comes up with the same key, their pages present the ticket, the room is
-> recreated under its old link, and each page sends its copy back — so nobody
+> recreated under its old link, and each page sends its copy back, so nobody
 > loses anything, and someone who joins afterwards sees everything written
 > before the restart. See amendment I in [PROTOCOL.md](docs/PROTOCOL.md).
 >
@@ -920,17 +920,17 @@ and sets `RUNA_TRUSTED_PROXY=1`.
 | Port 3000 already in use | Something else is listening on that port | Kill the other process or set `RUNA_BIND=127.0.0.1:3001` and update the Vite proxy target |
 | Browser shows blank page | The web app isn't running | Make sure `npm run dev` is still running in its own terminal |
 | Blank page from a deployed server | `RUNA_DIST` does not point at a built bundle | Run `npm run build` in `web/` and set `RUNA_DIST=web/dist`. The server logs a warning at startup when it cannot find `index.html` |
-| "This page is not on HTTPS" | Serving over plain `http://` on a public hostname | Browsers refuse `ws://` from such a page. Put TLS in front — see [Behind a reverse proxy](#behind-a-reverse-proxy). `localhost` is exempt |
+| "This page is not on HTTPS" | Serving over plain `http://` on a public hostname | Browsers refuse `ws://` from such a page. Put TLS in front: see [Behind a reverse proxy](#behind-a-reverse-proxy). `localhost` is exempt |
 | Room creation fails with `AT_CAPACITY` | The server is at `RUNA_MAX_ROOMS` | Raise it if the host has the memory, or wait for rooms to expire |
 | Only one client can connect behind a proxy | `RUNA_TRUSTED_PROXY` is not set | Every request appears to come from the proxy, so all clients share one rate-limit bucket. Set `RUNA_TRUSTED_PROXY=1` |
 | "Your network already has as many connections to this server as one address may" | More than `RUNA_MAX_CONNS_PER_IP` sockets from one address: many people behind one office or carrier address, or `RUNA_TRUSTED_PROXY` missing behind a proxy | Set `RUNA_TRUSTED_PROXY=1` behind a proxy; raise `RUNA_MAX_CONNS_PER_IP` if many people genuinely share an address |
 | Browser shows "Connection refused" | The Rust server isn't running | Check that `cargo run --release -p runa-server` is still active |
-| "This link is missing its key" | You refreshed a **Highest security** room, which forgets its key by design — or the `#k=…&s=…` part was stripped from the link | Paste the full link into **Join a room**. If you don't have it, ask whoever shared the room for the whole link, including everything after the `#` |
+| "This link is missing its key" | You refreshed a **Highest security** room, which forgets its key by design, or the `#k=…&s=…` part was stripped from the link | Paste the full link into **Join a room**. If you don't have it, ask whoever shared the room for the whole link, including everything after the `#` |
 | Copying the address bar gives a link that doesn't open the room | RÚNA keeps the key out of the address bar | Use **Copy link** in the room's status bar |
-| "This server is at its connection limit. Retrying…" | The server is at `RUNA_MAX_CONNECTIONS` | It retries on its own. On your own server, raise the limit if the host has the memory — see [Sizing it for the host](#sizing-it-for-the-host) |
+| "This server is at its connection limit. Retrying…" | The server is at `RUNA_MAX_CONNECTIONS` | It retries on its own. On your own server, raise the limit if the host has the memory: see [Sizing it for the host](#sizing-it-for-the-host) |
 | "This server is restarting for an update. Try again in a minute." | You tried to create a room during a restart countdown | Wait a minute. Rooms that were open carry over if the server has `RUNA_RESTART_KEY` set |
 | "This browser could not run Argon2…" | The browser cannot run the WebAssembly that protects a named room's passphrase, or ran out of memory doing it | Use an up-to-date browser and close other tabs. RÚNA refuses rather than falling back to a weaker key |
-| A self-hosted page cannot create or join rooms; the server answers `403` | The request came from a different site than the server's own address — for example a dev page on another port without the Vite proxy | Open the page from the server's own address, or through `npm run dev`, whose proxy keeps the same host |
+| A self-hosted page cannot create or join rooms; the server answers `403` | The request came from a different site than the server's own address, for example a dev page on another port without the Vite proxy | Open the page from the server's own address, or through `npm run dev`, whose proxy keeps the same host |
 | Compilation errors mentioning OpenSSL | Missing system libraries | macOS: `brew install openssl` · Ubuntu: `sudo apt install libssl-dev pkg-config` · Fedora: `sudo dnf install openssl-devel` |
 | `npm ERR!` during install | Corrupt cache or network issue | Try `rm -rf node_modules package-lock.json && npm install`, or check your internet connection |
 
@@ -964,10 +964,10 @@ are the two sentences that matter most:
 | Threat | Why not |
 |---|---|
 | Someone screenshots the document | RÚNA controls its own page, not other applications |
-| Malware on a participant's computer | Out of scope — use a clean machine |
-| Traffic correlation (who talks to whom, when) | Use Tor Browser if this matters to you — see [If your safety depends on it](#if-your-safety-depends-on-it) |
+| Malware on a participant's computer | Out of scope: use a clean machine |
+| Traffic correlation (who talks to whom, when) | Use Tor Browser if this matters to you: see [If your safety depends on it](#if-your-safety-depends-on-it) |
 | Someone with access to your browser history | A link you clicked may be recorded there, key included. Paste links into **Join a room** instead, or use a private window or Tor Browser |
-| The server serving modified JS | See [the honest limit](docs/THREAT_MODEL.md#the-honest-limit-a-malicious-server-can-serve-you-bad-javascript) in THREAT_MODEL — this is inherent to browser-delivered apps |
+| The server serving modified JS | See [the honest limit](docs/THREAT_MODEL.md#the-honest-limit-a-malicious-server-can-serve-you-bad-javascript) in THREAT_MODEL. This is inherent to browser-delivered apps |
 
 ---
 
@@ -988,7 +988,7 @@ people. Read this before relying on it.
 - It logs no IP addresses, and does not keep them in readable form even in
   memory: rate limits work on a keyed pseudonym, forgotten about an hour
   after you leave at most. Someone who captures the running server could
-  still test whether a particular address used it recently — which is why
+  still test whether a particular address used it recently, which is why
   Tor, below, matters.
 - No accounts, no email, no phone number, no analytics, no cookies.
 - Shred destroys the shared copy for everyone, on everyone's agreement.
@@ -1001,8 +1001,8 @@ people. Read this before relying on it.
 - **The link is the key.** Anyone who gets the full link can read the room.
   That includes anyone who can read the chat where it was sent.
 - **A clicked link may already be in your history.** RÚNA never leaves the
-  key in the address bar, and a room opened from the front page — created
-  there, or joined by pasting the link — never puts it there at all. But when
+  key in the address bar, and a room opened from the front page, created
+  there, or joined by pasting the link, never puts it there at all. But when
   you *click* a link, your browser may record it, key included, before RÚNA's
   page has loaded. With browser sync on, that history can leave your device.
 - **Copies outside RÚNA.** Screenshots, the clipboard, exported PDFs, and
@@ -1014,7 +1014,7 @@ people. Read this before relying on it.
 
 1. **Open RÚNA in [Tor Browser](https://www.torproject.org/download/).** That
    hides that you connected, gets past simple blocking, and keeps no history.
-   If the server has an onion address, Tor Browser offers to switch to it —
+   If the server has an onion address, Tor Browser offers to switch to it:
    accept, and the server never learns an IP address for you at all.
    RÚNA needs JavaScript, so it will not run at Tor Browser's *Safest*
    security level. Failing Tor, at least use a private window, which also
@@ -1032,7 +1032,7 @@ people. Read this before relying on it.
 6. **Shred when you are done**, and close the browser.
 
 If you work in a place where this matters and something here is unclear or
-wrong for your situation, say so in a [private report](docs/SECURITY.md) —
+wrong for your situation, say so in a [private report](docs/SECURITY.md):
 it is treated as a security issue.
 
 ---
@@ -1088,7 +1088,7 @@ Runa/
 
 ## Licence and attribution
 
-RÚNA is licensed under the **Apache License 2.0** — see [`LICENSE`](LICENSE).
+RÚNA is licensed under the **Apache License 2.0**: see [`LICENSE`](LICENSE).
 Copyright 2026 Vardr Labs LLC.
 
 It derives from [Rustpad](https://github.com/ekzhang/rustpad) by Eric Zhang,

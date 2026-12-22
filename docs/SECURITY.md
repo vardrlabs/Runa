@@ -28,7 +28,7 @@ preferred because it keeps the report, the fix and the advisory in one place.
 
 ## Scope notes
 
-Read `docs/THREAT_MODEL.md` first — it defines exactly what RÚNA claims to
+Read `docs/THREAT_MODEL.md` first. It defines exactly what RÚNA claims to
 defend against. Findings outside that scope (endpoint malware, traffic
 correlation, or a malicious operator serving modified JavaScript) are
 documented limitations, not vulnerabilities, unless the documentation itself
@@ -36,9 +36,9 @@ is wrong.
 
 The highest-value targets, in order:
 
-1. The markdown render pipeline — any XSS there defeats E2EE.
+1. The markdown render pipeline: any XSS there defeats E2EE.
 2. The nonce/AEAD construction and its AAD binding.
-3. Consensus tallying — anything that lets a server forge outcomes.
+3. Consensus tallying: anything that lets a server forge outcomes.
 4. Anything that writes to disk (there must be nothing to find).
 
 ## Published advisories

@@ -25,7 +25,7 @@ body:
       label: Does this fit the constraints?
       description: >-
         These are the product rather than preferences, and a request that
-        needs one relaxed is worth discussing — but it should be discussed
+        needs one relaxed is worth discussing, but it should be discussed
         openly rather than discovered in review. See CONTRIBUTING.md.
       options:
         - label: It does not require the server to read document content.

@@ -13,7 +13,7 @@ written. See [`docs/SECURITY.md`](docs/SECURITY.md) for scope and safe-harbour.
 ## Getting set up
 
 You need Rust (the toolchain is pinned in `rust-toolchain.toml`), Node 22 or
-later, and a C toolchain — `rustc` shells out to `cc` for the final link, and
+later, and a C toolchain, because `rustc` shells out to `cc` for the final link, and
 minimal Linux images ship without one.
 
 ```sh
@@ -67,7 +67,7 @@ if it is otherwise good.
 - **The server never sees plaintext.** It relays opaque ciphertext. If a change
   requires the server to understand document content, it is the wrong change.
 - **No `Math.random` anywhere.** Use `crypto.getRandomValues`. Enforced by
-  eslint, deliberately without exceptions — an exception costs every future
+  eslint, deliberately without exceptions: an exception costs every future
   reader a judgement call.
 - **Resource ceilings stay closed-form.** Rooms live in RAM. Anything that can
   grow without a documented bound is a denial-of-service waiting to happen; see
@@ -77,7 +77,7 @@ if it is otherwise good.
 
 **Say what breaks if you are wrong.** The commit message is where the next
 person learns why the code is shaped this way. Prefer explaining the failure
-mode over describing the diff — the diff is already visible.
+mode over describing the diff. The diff is already visible.
 
 **Bring a test that fails without your change.** Then check that it does, by
 reverting your fix and watching it go red. A test that passes both before and
@@ -93,7 +93,7 @@ exist, it wants to be two pull requests.
 
 ## How this project is built
 
-RÚNA is written by a human working with AI assistance — see the note at the top
+RÚNA is written by a human working with AI assistance: see the note at the top
 of the README. Contributions written the same way are welcome, on exactly the
 same terms as any other: you are responsible for understanding what you submit,
 you have tested it, and you can explain why it is correct. Nobody reviewing a
@@ -105,5 +105,5 @@ answer questions about it.
 Contributions are accepted under [Apache-2.0](LICENSE), the licence of the
 project. Note section 4(b): if you modify existing files, they must carry
 notice that they were changed. For a security tool this matters more than the
-formality suggests — a build with the cryptography altered can look entirely
+formality suggests: a build with the cryptography altered can look entirely
 plausible.

@@ -7,7 +7,7 @@ Eric Zhang (ekzhang), which is licensed under the MIT Licence.
 
 RÚNA itself is licensed under Apache-2.0 (see `LICENSE`). MIT-licensed work
 may be distributed as part of an Apache-2.0 work provided the original notice
-is retained, and it is — reproduced in full in `NOTICE`, which also records
+is retained, and it is, reproduced in full in `NOTICE`, which also records
 what the relicence does and does not change. Upstream Rustpad remains
 available under its own MIT licence, unaffected by anything here.
 

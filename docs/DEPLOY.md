@@ -2,15 +2,15 @@
 
 This is the path for a small VM shared with other services. It is what the
 `scripts/deploy-oracle.sh` script automates; read this once, then use the
-script. Despite its name the script is not tied to Oracle Cloud — any Ubuntu
+script. Despite its name the script is not tied to Oracle Cloud: any Ubuntu
 VM you can SSH into with `sudo` will do.
 
 ## Two supported paths
 
 | | Command | Needs on the box |
 |---|---|---|
-| **Docker** — own image, own namespace, nothing else installed | `./scripts/deploy-docker.sh` | Docker |
-| **systemd** — no daemon added, tighter syscall confinement | `./scripts/deploy-oracle.sh` | rustup |
+| **Docker**: own image, own namespace, nothing else installed | `./scripts/deploy-docker.sh` | Docker |
+| **systemd**: no daemon added, tighter syscall confinement | `./scripts/deploy-oracle.sh` | rustup |
 
 Both bind to loopback and sit behind the same reverse proxy. Neither is
 obviously better; they isolate different things.
@@ -19,7 +19,7 @@ obviously better; they isolate different things.
 from whatever else the box runs, and `docker rm -f runa` leaves nothing
 behind. The honest cost is that installing Docker adds a root daemon and
 rewrites `iptables`. That is a real change to a shared machine, and it is why
-the deploy publishes to `127.0.0.1:3000` rather than `0.0.0.0:3000` — bound
+the deploy publishes to `127.0.0.1:3000` rather than `0.0.0.0:3000`: bound
 to loopback, the container is unreachable from outside whatever happens to
 the firewall rules.
 
@@ -36,11 +36,11 @@ Pick Docker for operational isolation, systemd for process confinement.
 - A reverse proxy terminating TLS. The browser refuses `ws://` on anything
   but loopback, so without TLS the editor will not connect at all.
 - SSH access with `sudo`.
-- Rust on the box (`rustup`), **and a C toolchain** — `rustc` shells out to
+- Rust on the box (`rustup`), **and a C toolchain**, because `rustc` shells out to
   `cc` as its linker driver, and Ubuntu Minimal images ship without one:
   `sudo apt install -y build-essential`. No dependency compiles C code; this
   is only needed for the final link.
-- Node on your **local** machine. The box never needs Node — the frontend is
+- Node on your **local** machine. The box never needs Node: the frontend is
   built locally and shipped as static files.
 
 The deploy script checks both before shipping anything, because otherwise a
@@ -53,7 +53,7 @@ small instance.
 RUNA_HOST=runa.example.com RUNA_BOX_IP=203.0.113.10 ./scripts/deploy-oracle.sh
 ```
 
-`RUNA_HOST` and `RUNA_BOX_IP` are **required** — there is deliberately no
+`RUNA_HOST` and `RUNA_BOX_IP` are **required**: there is deliberately no
 default, because the obvious default is whatever host you set up first, and
 deploying onto the wrong machine is not an error you want to make quietly.
 
@@ -69,7 +69,7 @@ Re-run it to ship an update; it is idempotent. Other knobs:
 | `RUNA_CONNS` / `RUNA_QUEUE_KB` | `168` / `2048` | the queue is never less than 2048 |
 | `RUNA_NEIGHBOUR_URL` | *(unset)* | a service to health-check afterwards |
 | `RUNA_SKIP_WEB_BUILD` | `0` | `1` ships the `web/dist` you already built instead of rebuilding it |
-| `RUNA_ONION` | `0` | `1` also serves RÚNA as a Tor onion service — see [Onion service](#onion-service) |
+| `RUNA_ONION` | `0` | `1` also serves RÚNA as a Tor onion service: see [Onion service](#onion-service) |
 
 The memory knobs have to move together, and on a first deploy they do: the
 script writes the `RUNA_MAX_*` values into `/etc/runa/runa.env` and
@@ -80,7 +80,7 @@ nothing on a redeploy and the two can drift apart. The script adds up what the
 kept file allows and warns if that is over `MemoryHigh`.
 
 It refuses to run on a dirty working tree. `git archive` ships the committed
-tree, so uncommitted work would be silently left behind — the script makes
+tree, so uncommitted work would be silently left behind. The script makes
 that a hard error rather than a surprise in production.
 
 ### What it does
@@ -391,7 +391,7 @@ Two variables must stay unset in production:
 - `RUNA_ALLOW_INSECURE`: it was meant to permit plain `ws://`, but all it does
   is log a warning. The page itself refuses `ws://` on any address but loopback,
   whatever this is set to, so put TLS in front instead.
-- `RUNA_ALLOW_CEILING_OPTOUT` — lets any anonymous caller create a room that
+- `RUNA_ALLOW_CEILING_OPTOUT` lets any anonymous caller create a room that
   never expires, which is a permanent memory reservation.
 
 ## HTTP limits
@@ -602,7 +602,7 @@ What the option does, and nothing else:
   Browser offers the onion address on its own.
 
 The onion address lives in `/var/lib/tor/runa/`. **Back that directory up**
-if the address is published anywhere — losing it means a new address. It is
+if the address is published anywhere: losing it means a new address. It is
 tor's private key, so keep the backup as carefully as the box itself.
 
 The onion service is for the systemd path; the Docker path does not set it up.

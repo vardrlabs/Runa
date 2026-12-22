@@ -19,7 +19,7 @@ body:
       label: What does /version report?
       description: >-
         Visit `https://<your-host>/version` and paste the whole thing. This is
-        the single most useful line in the report — it identifies the exact
+        the single most useful line in the report: it identifies the exact
         commit and web bundle you were running, which is otherwise guesswork.
         If it says "dev", say so; that is itself worth knowing.
       placeholder: '{"commit":"...","bundle_sha256":"...","server_started":...}'
@@ -65,7 +65,7 @@ body:
       label: Browsers and devices involved
       description: >-
         Engine matters more than brand. A bug in Safari frequently does not
-        reproduce in Chrome — one layout fault in this project's history was
+        reproduce in Chrome: one layout fault in this project's history was
         provably invisible to every Chromium-based test.
       placeholder: iOS 18 Safari on iPhone 13; Firefox 130 on Linux
 
@@ -74,6 +74,6 @@ body:
     attributes:
       label: Anything in the browser console or server log?
       description: >-
-        Please redact room IDs and any part of a link after the `#` — that
+        Please redact room IDs and any part of a link after the `#`: that
         fragment is the encryption key.
       render: shell
