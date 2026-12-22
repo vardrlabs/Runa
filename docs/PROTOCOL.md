@@ -212,8 +212,10 @@ known limits.
 - EVICT_REQUEST, EVICT_VOTE, EVICT_CANCEL: relay verbatim to other peers
   (sender excluded), like SHRED_*, held to the room's epoch. For an
   EVICT_REQUEST the server first notes who was connected, as it does for a
-  SHRED_REQUEST, and holds key changes in the room; an EVICT_CANCEL ends its
-  sender's hold (amendment K).
+  SHRED_REQUEST, and holds key changes in the room; for an EVICT_VOTE it notes
+  that its sender has answered; an EVICT_CANCEL ends its sender's hold
+  (amendment K). An EVICT_REQUEST is dropped in the first 60 seconds after a
+  restart ticket brought the room back (amendment I).
 - EVICT_COMMIT: check the votes and, if they pass, replace the room's verifier,
   salt and config, move it to a new root and close every connection still open
   that holds the target's signing key, all at once. See amendment K.
@@ -223,14 +225,14 @@ known limits.
   amendment J for the limits and the overlap window.
 - Any encrypted frame whose header epoch is below the room's is refused once
   the overlap window has passed (amendment J).
-- PURGE_ACK: mark requester as acked for `{request_id}`; when every currently
-  connected socket has acked the same id, execute surtr purge. An ack counts
-  only while the peer that sent it is still connected, and the ledger is
-  bounded (16 request ids, 128-byte ids, 5-minute expiry). Otherwise a peer
-  could bank approvals from throwaway sockets, drop them to shrink the
-  denominator, and purge a room the remaining occupants never voted on. There
-  is no
-  timeout path: an unacknowledged request leaves the room intact.
+- PURGE_ACK: count the sender's ack for `{request_id}`, and purge the room
+  once everyone who has to agree has acked the same id. Amendment A says who
+  that is. The server fixes it when the first ack for the id arrives, so a peer
+  cannot bank approvals from throwaway sockets and drop them to shrink the
+  count. An ack is taken only from a connected peer and still counts after that
+  peer has left, because every member acks, wipes and leaves. The ledger holds
+  at most 16 request ids of at most 128 bytes, and drops a set that has not
+  completed after 30 seconds. An unacknowledged request leaves the room intact.
 
 ## Flow limits
 
@@ -371,7 +373,14 @@ connection the request reached has gone (left, reloaded, reconnected after a
 network blip, or been dropped by the server), the record is void and every
 connected peer is in the cohort, as with no request in the last 180 seconds:
 the server cannot tell a departure from a reload, and a reload makes a new
-connection and a new signing key. A request that passes within 30 seconds
+connection and a new signing key. A cohort taken that way is only whoever was
+connected at the first ack, so when such a set completes, everyone connected
+at that moment has to have acked as well. Before the audit of December 2026
+(MP-1) only the first ack's cohort counted, and one member could ack from one
+tab while the others were out for a moment and from a second tab 30 seconds
+later, and purge the room with the others back in it and never asked. The cost
+is that when no record counts, someone who arrives between the first ack and
+the last keeps the room open. A request that passes within 30 seconds
 after any connection left the room, a wait that a JOIN refused because the
 room is full can keep open (below), is recorded as reaching nobody, which
 voids it in the same way: the member who left was not reached, and would come back
@@ -420,7 +429,21 @@ room full is not waited for, as one still away would not be. Someone able to
 keep a member out for longer than 30 seconds in another way, by using up the
 connections one address or the whole server may hold, can still purge without
 them. When the wait is over the server purges that room only if it still holds
-it under its id. A partial set of acks is dropped after 30 seconds, counted again
+it under its id.
+
+A room brought back by a restart ticket (amendment I) treats its first 60
+seconds the same way, since the handover put every member out at once: a
+departure counts as still going on until 30 seconds after the restore. A
+SHRED_REQUEST in that minute is recorded as reaching nobody, and a purge that
+would complete in it waits until it is over and then needs an ack from
+everyone connected. Before the audit of December 2026 (MP-2) nobody had "left"
+the new room, so the first member back could ack alone and end it for the
+others before their pages had reconnected. A shred that everyone agrees in
+that minute therefore ends the server's copy when the minute is over. A member
+who takes longer than the minute to come back is not waited for, as with any
+departure.
+
+A partial set of acks is dropped after 30 seconds, counted again
 from when such a wait ends: a real decision's acks all arrive within a round
 trip, and a stale set would otherwise hold its cohort over the next one.
 
@@ -673,8 +696,12 @@ members had shredded.
   id, name, creation time, TTL and extension, KDF parameters and salt,
   verifier and config blob, with an expiry ten minutes on.
 - Issued at the very end, not with the warning, so a room shredded during the
-  countdown leaves nobody holding a way back. Nothing is written to disk: the
-  key is configuration, and the tickets live in members' tabs.
+  countdown leaves nobody holding a way back. That includes one shredded while
+  the tickets are going out: its members are handed none, and one whose PURGE
+  is still queued behind a backlog is sent that in place of the ticket. The
+  one gap is a member who was written their ticket a moment before the last
+  ack landed. Nothing is written to disk: the key is configuration, and the
+  tickets live in members' tabs.
 - From the moment the tickets start going out, the stopping process takes
   nobody in. A new socket is closed with 1012 before anything on it is read,
   the same for every room id, and a JOIN for a room whose ticket has been
@@ -719,8 +746,9 @@ members had shredded.
   the room's own limit. Through 0.5.6 it took the first refusal as final and
   dropped the text seconds before the room was back. A first JOIN refused with
   4001 is final as before.
-- A restored room's idle clocks start at the restore: its last edit and its
-  last departure count from then. So a room that ends after a stretch with no
+- A restored room's idle clocks start at the restore: its last edit and the
+  moment its last member left count from then. (Who a shred waits for after a
+  restore is in amendment A.) So a room that ends after a stretch with no
   edits, with someone connected at every restart, lives past that stretch if
   restarts come more often than it. This is deliberate. A ticket describes
   the room only as it stood when it was issued, and one issued after a commit
@@ -733,7 +761,12 @@ members had shredded.
   ticket does not join the back of its member's outbound queue: the
   connection's writer takes it next, ahead of everything queued, and throws
   the queue away, since the room on the next process starts empty and every
-  page sends its whole copy again. A frame the socket has already begun to
+  page sends its whole copy again. The exception is an EVICT_COMMIT
+  (amendment K) still in the queue, which is sent first: the ticket is for the
+  room after that change, and the commit holds the member's only copy of the
+  new link or passphrase. Before the audit of December 2026 (MR-2) it was
+  thrown away with the rest, and that member was then refused by the room
+  their own ticket brought back. A frame the socket has already begun to
   take is finished first, so no frame is cut, and what the operating system
   has already buffered for the socket still arrives ahead of the ticket. The
   process waits up to 2 s for the writers to write the tickets, all members at
@@ -774,6 +807,18 @@ members had shredded.
   wall clock that steps back while a tombstone is alive therefore cannot let
   a ticket outlive it. Before the second restart audit (December 2026) a step
   back of more than about four minutes could.
+- For its first 60 seconds a room brought back by a ticket takes no removal
+  and no link change (amendment K). An EVICT_REQUEST in that time is neither
+  recorded nor relayed, so it opens no vote and holds no key change, and every
+  EVICT_COMMIT is dropped. Members' pages come back within about 20 seconds of
+  the process being up, so by the end of the minute whoever holds a newer
+  ticket has had time to present it. Before the audit of December 2026 (MR-1)
+  someone removed from the room could present the ticket they had kept, join
+  alone, and change the link on their own vote. The server then issued a
+  ticket for their copy of the room (below) that ranked above the one the
+  members who stayed held, so theirs got 200 instead of replacing the room,
+  and their key was refused. The minute is the one that shared names are held
+  for, and it starts again when a newer ticket replaces the room.
 - A process keeps a tombstone for 15 minutes, longer than any ticket it could
   refuse can still be presented (ten minutes from `issued`, which may be up to
   a minute ahead), and then drops it. Live rooms and tombstones together are
@@ -784,8 +829,11 @@ members had shredded.
 - After a commit (amendment K: a removal or a link change), in a room that
   has had a ticket issued in the last ten minutes plus a minute for clock
   skew (the one it was restored from, or one issued since), the server sends
-  every peer that gets the commit a RESTART_TICKET for the room's new state
-  right behind it (audit T1, December 2026). This is not a handover: the
+  every member who approved it a RESTART_TICKET for the room's new state
+  right behind it (audit T1, December 2026). A connection that arrived during
+  the vote gets the commit and no ticket: it was not given the new link, and
+  the ticket holds the new verifier and salt, which are enough to guess a
+  passphrase offline (audit MR-3). This is not a handover: the
   connection stays open, and the room keeps moving. A client takes it like
   any other ticket, keeps it across a JOIN_ACK with the same `log_id`, and
   presents it before its next JOIN as above, so after a crash the members
@@ -809,7 +857,13 @@ members had shredded.
   stops within ten minutes of the stop before it, the next process accepts
   the earlier stop's tickets for a room that was shredded in between, and the
   room comes back empty under its old way in. That cannot be refused without
-  writing to disk.
+  writing to disk. If the room's shared name was used for a new room in
+  between, both rooms' tickets name it, and the newer ticket has it. A restore
+  that finds its name held by a room brought back from an older ticket ends
+  that room, whose connections are closed with 1012 and whose tickets get 410
+  from then on, and takes the name. Before the audit of December 2026 (MR-4)
+  whichever ticket came first kept the name, and the other room's members got
+  409. A room created in this process keeps its name against any ticket.
 
 **J · Epochs, EPOCH_KEY (0x20) and key agreement.** The epoch field and the
 EPOCH_KEY frame type were in the first version of this protocol with nothing
@@ -1059,10 +1113,16 @@ current epoch's content key like the SHRED frames, relayed to the other
 members, held to the room's epoch like any frame that carries ciphertext, and
 never stored. When an EVICT_REQUEST passes through, the server records, for
 its sender, the time and the join sequence number the next peer would get. It
-cannot read the request, so
-the record is that sender's most recent request; one sender's request never
-replaces another's. A record counts for 150 seconds. A step leaves these
-records as they are, and a re-root clears them all.
+cannot read the request, so the record is that sender's most recent request;
+one sender's request never replaces another's. In the first 60 seconds after a
+restart ticket brings a room back it records and relays no request (amendment
+I). The proposer's page is not told: its vote runs out as unanswered, or, when
+nobody else had to approve, its commit is not echoed. A record counts for 150
+seconds. A step leaves these records as they are, and a re-root clears them
+all. For each connected member the server also notes when its latest
+EVICT_VOTE passed, as a count of the requests and votes the room has seen
+rather than a time. It cannot read whether a vote approves or refuses, or
+which request it answers.
 
 *The hold.* An EVICT_REQUEST from a connected sender also holds key changes in
 the room. For 150 seconds from when it passes, the server applies no EPOCH_KEY
@@ -1208,14 +1268,22 @@ anything else it refuses a clear part that names a target peer but no key
 digest, or a digest but no peer, a verifier whose bytes are all the same, as at
 room creation, and a config larger than a new room's. In one step with the
 room's epoch and peer list locked, the same lock as an EPOCH_KEY step, it then
-makes every check that needs no signature: the header epoch equals the room's
+makes every check that needs no signature: the room was not brought back by a
+restart ticket less than 60 seconds ago; the header epoch equals the room's
 current epoch; the new verifier differs from the room's current one, since a
 commit always makes a new way in and one that kept the old link would let
 whoever it shut out come back under that link; the sender is one of the voters; a request from the sender was
 recorded within the last 150 seconds; the named target, if it is still
 connected, holds the signing key whose digest the clear part names; the voters
 are distinct, connected, not the target, and connected before that request
-passed; and every member of that request's cohort is among them. The cohort is
+passed; every member of that request's cohort is among them; and every voter
+but the sender has had an EVICT_VOTE relayed since that request. The last rule
+keeps a proposer from using, in a later request, an approval it collected for
+one that was refused or ran out: the signature alone stays good until the next
+re-root (audit MP-3, December 2026). The sender's own approval is in its
+request. An honest proposer has every vote through the server before it can
+build its commit, and a commit sent again after a step counts against the same
+request and the same votes. The cohort is
 every connection that is connected now, was connected before that request
 passed, and is not the target. To the server the target is every connection
 whose signing key has the digest the clear part names, as well as the named

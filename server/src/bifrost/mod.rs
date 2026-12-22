@@ -411,7 +411,8 @@ enum Wrote {
     /// The write took longer than the write limit.
     Stalled,
     /// The process is stopping and the connection's restart ticket has
-    /// arrived: it goes next, and this frame is given up (audit T2). What is
+    /// arrived: it goes next, and this frame is given up (audit T2), unless
+    /// it is an EVICT_COMMIT, which is finished first. What is
     /// left of a frame the socket had begun to take stays in the websocket
     /// layer's buffer and goes out ahead of the ticket, so no frame is cut.
     Preempted,
@@ -421,6 +422,13 @@ enum Wrote {
 /// this connection with no final error queued: what is queued for it then
 /// is thrown away rather than drained (review r5 I1), and the member
 /// resyncs when it rejoins.
+///
+/// An EVICT_COMMIT is not given up for a restart ticket. It carries this
+/// member's only copy of the room's new link, which nobody sends again, and
+/// it goes ahead of the ticket anyway (`run_connection`). Given up here it
+/// was lost whenever the ticket was already in: the socket had then never
+/// been offered the frame (Mythos audit, MR-2). Nor is a PURGE, which goes
+/// instead of the ticket.
 async fn write_frame<S>(
     sink: &mut S,
     frame: Bytes,
@@ -432,6 +440,7 @@ async fn write_frame<S>(
 where
     S: futures_util::Sink<Message> + Unpin,
 {
+    let keep = matches!(frame.get(3), Some(&(FT_EVICT_COMMIT | FT_PURGE)));
     let send = timeout(limit, sink.send(Message::Binary(frame)));
     let result = if closing {
         send.await
@@ -439,7 +448,7 @@ where
         tokio::select! {
             biased;
             () = dropped.dropped() => return Wrote::Ended,
-            () = ticket.handed() => return Wrote::Preempted,
+            () = ticket.handed(), if !keep => return Wrote::Preempted,
             r = send => r,
         }
     };
@@ -869,12 +878,44 @@ async fn run_connection(
             // which is thrown away: the room on the next process starts
             // empty and the member's page sends its whole copy again. Then
             // the connection closes as a restart.
+            //
+            // Except for a removal or link change still queued: the ticket
+            // is for the room after it, and without the commit the member
+            // never gets the new link and is refused by the room its own
+            // ticket brings back (Mythos audit, MR-2). Those go first, in
+            // order. There are few: a commit needs the vote of every member
+            // who was there when it was asked for, so all but one of those
+            // queued here are ones this member approved. A key step is not
+            // kept. One before a commit has been read by a member who voted,
+            // since the request came after it and holds further steps, and
+            // one after it can be handed over again in the next process. All
+            // of it shares the one write limit the ticket had.
+            //
+            // And a PURGE still queued goes instead of the ticket: the room
+            // was shredded after its ticket was issued, and the ticket would
+            // bring it back on a process that never heard of the shred.
             () = ticket_slot.handed() => {
-                while let Ok(stale) = rx.try_recv() {
-                    queue_meter.release(stale.len());
+                let mut last_frames = Vec::new();
+                let mut purge = None;
+                while let Ok(queued) = rx.try_recv() {
+                    queue_meter.release(queued.len());
+                    match queued.get(3) {
+                        Some(&FT_EVICT_COMMIT) => last_frames.push(queued),
+                        Some(&FT_PURGE) => purge = Some(queued),
+                        _ => {}
+                    }
                 }
-                if let Some(frame) = ticket_slot.take() {
-                    match timeout(write_limit, sink.send(Message::Binary(frame))).await {
+                let purged = purge.is_some();
+                if let Some(last) = purge.or_else(|| ticket_slot.take()) {
+                    last_frames.push(last);
+                    let send_all = async {
+                        for frame in last_frames {
+                            sink.send(Message::Binary(frame)).await?;
+                        }
+                        Ok::<_, axum::Error>(())
+                    };
+                    match timeout(write_limit, send_all).await {
+                        Ok(Ok(())) if purged => conn_ok = Err(WireCode::Purged),
                         Ok(Ok(())) => {
                             ticket_slot.mark_written();
                             conn_ok = Err(WireCode::ServiceRestart);
@@ -1352,16 +1393,24 @@ async fn process_frame(
 
         // Amendment K: sealed under the room's content key and relayed like
         // the shred frames. The server reads none of it; it only notes when a
-        // request or a cancel passed, and the commit is where it checks the
-        // votes.
+        // request, a vote or a cancel passed, and the commit is where it
+        // checks the votes.
         FT_EVICT_REQUEST | FT_EVICT_VOTE | FT_EVICT_CANCEL => {
             // Before relaying, as for SHRED_REQUEST: who could see this
             // request is the cohort its sender's commit is counted against,
             // and the request holds key changes in the room. A cancel from
-            // the same sender ends that hold.
+            // the same sender ends that hold. A request the room takes no
+            // note of (a restart brought it back less than a minute ago) is
+            // not relayed either: its commit would be refused, so nobody is
+            // asked to vote on it.
             match header.frame_type {
-                FT_EVICT_REQUEST => room.note_evict_request(sender),
+                FT_EVICT_REQUEST => {
+                    if !room.note_evict_request(sender) {
+                        return Ok(());
+                    }
+                }
                 FT_EVICT_CANCEL => room.note_evict_cancel(sender),
+                FT_EVICT_VOTE => room.note_evict_vote(sender),
                 _ => {}
             }
             gjallarhorn::relay(room, &frame_bytes, sender).await;
@@ -1397,7 +1446,10 @@ async fn process_frame(
             // Signatures are checked outside the room's locks, against the
             // keys the voters joined with. `commit_eviction` then checks
             // everything again under the locks, the root among it, and that
-            // every voter is still connected with that key.
+            // every voter is still connected with that key, so the room may
+            // move while the checks give way to other tasks: 32 of them in
+            // one go held a worker for a few milliseconds, and a small
+            // server has only one or two.
             for (v, (_, key)) in clear.votes.iter().zip(&voters) {
                 // The statement names the target's peer id and key digest
                 // exactly as the clear part gives them; the room then treats
@@ -1414,6 +1466,7 @@ async fn process_frame(
                 if !evict::verify_vote(key, &msg, &v.sig) {
                     return Ok(());
                 }
+                tokio::task::yield_now().await;
             }
             let reroot = ReRoot {
                 at_epoch: header.epoch,
@@ -1426,7 +1479,7 @@ async fn process_frame(
             };
             match room.commit_eviction(
                 &reroot,
-                now,
+                std::time::Instant::now(),
                 &frame_bytes,
                 sender,
                 &error_frame(room.id, WireCode::Evicted),
@@ -1792,6 +1845,9 @@ mod closing_sender_tests {
             config_blob: None,
         };
         r.note_evict_request(sender);
+        for (p, _) in voters {
+            r.note_evict_vote(p.id);
+        }
         r.commit_eviction(
             &rr,
             std::time::Instant::now(),
@@ -1969,6 +2025,7 @@ mod closing_sender_tests {
         let a = peer(&r, 1, true);
         let b = peer(&r, 2, true);
         r.note_evict_request(a.id);
+        r.note_evict_vote(b.id);
         let mut new_verifier = [0u8; 32];
         for (i, x) in new_verifier.iter_mut().enumerate() {
             *x = i as u8 + 1;
@@ -1998,6 +2055,59 @@ mod closing_sender_tests {
         assert_eq!(r.epoch(), 0);
     }
 
+    /// A full commit asks for 32 signature checks, a few milliseconds of
+    /// work. Done in one go it held the worker for all of it, and the
+    /// machines this runs on have one or two. Between checks everything else
+    /// that is ready gets its turn.
+    #[tokio::test]
+    async fn a_commits_signature_checks_let_other_tasks_run_between_them() {
+        use ed25519_dalek::Signer as _;
+        let s = state();
+        let r = room();
+        let keys: Vec<_> = (1..=evict::MAX_VOTES as u8).map(|n| ed25519_dalek::SigningKey::from_bytes(&[n; 32])).collect();
+        let mut rxs = Vec::new();
+        let voters: Vec<[u8; 16]> = keys
+            .iter()
+            .map(|k| {
+                let (tx, rx) = mpsc::channel(64);
+                rxs.push(rx);
+                let kx = Some(PeerKx { pubkey: vec![4u8; 65], sig: vec![1u8; 64] });
+                r.add_peer(Some(k.verifying_key().to_bytes().to_vec()), kx, PeerTx::new(tx, 1 << 20)).unwrap().peer_id
+            })
+            .collect();
+        r.note_evict_request(voters[0]);
+        for v in &voters {
+            r.note_evict_vote(*v);
+        }
+        let new_verifier = hash_auth_key(&[0x22; 32]);
+        let votes = keys
+            .iter()
+            .zip(&voters)
+            .map(|(k, v)| evict::Vote { voter: *v, sig: k.sign(&evict::statement(&ROOM, &[9; 16], 0, None, v, &new_verifier)).to_bytes() })
+            .collect();
+        let clear =
+            evict::CommitClear { request_id: [9; 16], target: None, new_verifier, new_salt: [3; 16], config_blob: b"", votes, tail: &[] };
+        let mut body = evict::encode_clear(&clear);
+        body.extend_from_slice(b"tail");
+
+        // What another task on the same worker sees of the checks' progress.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let other = tokio::spawn({
+            let (r, seen) = (r.clone(), seen.clone());
+            async move {
+                loop {
+                    seen.lock().unwrap().insert(r.vote_checks());
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        process(&s, &r, voters[0], &frame(FT_EVICT_COMMIT, 0, &body)).await;
+        other.abort();
+        assert_eq!((r.vote_checks(), r.epoch()), (32, 1), "the commit was checked and applied");
+        let turns = seen.lock().unwrap().iter().filter(|n| (1..32).contains(*n)).count();
+        assert!(turns >= 30, "another task ran {turns} times between the 32 checks");
+    }
+
     #[tokio::test]
     async fn a_peer_a_commit_closes_with_4005_is_not_heard_and_leaves_the_roster() {
         let s = state();
@@ -2014,6 +2124,37 @@ mod closing_sender_tests {
         assert!(!r.roster().iter().any(|p| p.peer_id == k.id), "a peer closed with 4005 is out of the roster at once");
         assert_eq!(r.peer_count(), 2);
         assert_nothing_lands(&s, &r, k.id, &mut [&mut a, &mut b]).await;
+    }
+}
+
+/// What `write_frame` does with the frame in its hand when the restart ticket
+/// arrives (audit T2, and Mythos audit MR-2).
+#[cfg(test)]
+mod preempted_write_tests {
+    use super::*;
+    use crate::runar::room::PeerTx;
+
+    /// The ticket was already in when the writer took the frame off the
+    /// queue: the write was given up before the socket had been offered the
+    /// frame, so the frame was gone. An edit may go that way, since the
+    /// member sends its whole copy again. A commit may not, and nor may a
+    /// PURGE, or the ticket would go out for a shredded room.
+    #[tokio::test]
+    async fn a_commit_taken_off_the_queue_as_the_ticket_arrives_is_still_written() {
+        let (tx, _rx) = mpsc::channel(4);
+        let peer = PeerTx::new(tx, 1 << 20);
+        assert!(!peer.hand_ticket(Bytes::from_static(b"ticket"), Duration::ZERO).await);
+        for (ft, kept) in [(FT_DOC_UPDATE, false), (FT_EVICT_COMMIT, true), (FT_PURGE, true)] {
+            let mut written = Vec::new();
+            let mut sink = std::pin::pin!(futures_util::sink::unfold(&mut written, |w, m: Message| async move {
+                w.push(m);
+                Ok::<_, std::convert::Infallible>(w)
+            }));
+            let frame = Bytes::from(Header::new(ft, [1; 16], 0, [0; 4], 0).encode());
+            let wrote = write_frame(&mut sink, frame, Duration::from_secs(1), &peer.drop_flag(), &peer.ticket_slot(), false).await;
+            assert_eq!(matches!(wrote, Wrote::Ok), kept, "frame {ft:#x}");
+            assert_eq!(written.len(), usize::from(kept), "frame {ft:#x}");
+        }
     }
 }
 

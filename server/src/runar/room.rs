@@ -178,8 +178,9 @@ impl DropFlag {
 /// process exited, and never got it. At a handover the backlog is worthless:
 /// the room on the next process starts empty and every page sends its whole
 /// copy again. So the connection's writer takes the ticket ahead of anything
-/// queued, throws the queue away, and says once the ticket is written, which
-/// is what the handover counts. Shared between the room's `PeerTx` and the
+/// queued but an EVICT_COMMIT, which carries the link the ticket's room opens
+/// with, throws the rest of the queue away, and says once the ticket is
+/// written, which is what the handover counts. Shared between the room's `PeerTx` and the
 /// connection, like `CloseFlag`.
 #[derive(Clone, Default)]
 pub struct TicketSlot(std::sync::Arc<TicketSlotState>);
@@ -246,6 +247,9 @@ pub struct ConnectedPeer {
     pub kx: Option<PeerKx>,
     pub joined_at_seq: u64,
     pub tx: PeerTx,
+    /// When this connection's latest EVICT_VOTE passed, by the room's count
+    /// (`Room::evict_order`); 0 for none.
+    evict_voted: u64,
 }
 
 /// What a peer's queue charges for one frame on top of its bytes: the slot
@@ -546,7 +550,7 @@ struct Epochs {
     /// For each peer that has sent an EVICT_REQUEST lately: when the server
     /// relayed it, and the join sequence number the next peer would have had
     /// then. A commit from that peer counts only the peers that joined before
-    /// it (amendment K). The server cannot read a request's id, so this is
+    /// it, and only votes that passed after it (amendment K). The server cannot read a request's id, so this is
     /// that sender's most recent request. Kept per sender, so a request from
     /// someone else (the target, say) cannot move the cohort of a vote already
     /// open. Under this lock because `commit_eviction` reads it beside the
@@ -554,7 +558,7 @@ struct Epochs {
     /// senders are kept (`note_evict_request_at`). A step leaves these alone
     /// and a re-root clears them: a vote names the room's root, so it
     /// survives a step.
-    evict_opened: std::collections::HashMap<[u8; 16], (Instant, u64)>,
+    evict_opened: std::collections::HashMap<[u8; 16], EvictOpened>,
     /// For each connected peer whose EVICT_REQUEST started a hold: the holds
     /// it has started lately. While any of them is open the room applies no
     /// EPOCH_KEY step (amendment K): the person being removed could otherwise
@@ -571,6 +575,28 @@ struct Epochs {
     /// neither a step nor a commit may move them: the room the ticket brings
     /// back must still open with the key its members hold.
     handed_over: bool,
+    /// Until when a room a restart ticket brought back takes no removal and
+    /// no link change (`CARRY_OVER_WINDOW`). None for a room made here.
+    carried_over_until: Option<Instant>,
+}
+
+/// One sender's most recent EVICT_REQUEST, as the server saw it pass.
+#[derive(Clone, Copy)]
+struct EvictOpened {
+    at: Instant,
+    /// The join sequence number the next peer would have had.
+    seq: u64,
+    /// Where it stands among the requests and votes the room has seen
+    /// (`Room::evict_order`).
+    order: u64,
+}
+
+impl Epochs {
+    /// Whether the room is still in the first minute after a ticket brought
+    /// it back.
+    fn carrying_over(&self, now: Instant) -> bool {
+        self.carried_over_until.is_some_and(|until| now < until)
+    }
 }
 
 /// How long a recorded EVICT_REQUEST decides a commit's cohort: the longest
@@ -733,6 +759,11 @@ pub struct Room {
     /// `last_edit` (through `extend_ttl`).
     pub peers: Mutex<Vec<ConnectedPeer>>,
     pub next_seq: AtomicU64,
+    /// Counts the EVICT_REQUESTs and EVICT_VOTEs that have passed, so a
+    /// commit can tell whether a vote came after its sender's request
+    /// (amendment K). A count and not a time: a vote may follow its request
+    /// within one tick of the clock.
+    evict_order: AtomicU64,
     /// The room's epoch, the epoch of its current root (amendment J), and its
     /// way in (amendment K). Lock order everywhere: this, then `peers`, then
     /// `log`.
@@ -763,8 +794,9 @@ pub struct Room {
     /// nor brings it back once it has ended here. Moved only under `epochs`,
     /// so tickets issued for one room are strictly ordered.
     newest_ticket: AtomicU64,
-    /// Set once a newer ticket has replaced this room in the registry. Its
-    /// connections are closed as a restart, and nobody can join it again.
+    /// Set once a newer ticket has replaced this room in the registry, or
+    /// taken its name for another room. Its connections are closed as a
+    /// restart, and nobody can join it again.
     replaced: std::sync::atomic::AtomicBool,
     /// What all of the room's connections may send between them (see
     /// `heimdall::roombudget`). Made by the first connection, from the
@@ -799,6 +831,8 @@ struct ShredOpened {
 #[derive(Default)]
 struct Shred {
     opened: Option<ShredOpened>,
+    /// Ahead of the clock in a room a restart ticket has just brought back
+    /// (`carried_over`), so it only ever moves later (`note_departure`).
     last_departure: Option<Instant>,
     /// Connections the room dropped without their having acked, whose
     /// sockets are still open (`DropFlag`). Until a socket has ended, its
@@ -814,10 +848,25 @@ impl Shred {
     /// connection the room dropped is still closing.
     fn departure(&self, now: Instant) -> Option<Instant> {
         if self.departing > 0 {
-            Some(now)
+            Some(self.last_departure.map_or(now, |at| at.max(now)))
         } else {
             self.last_departure
         }
+    }
+
+    /// Someone who had not acked left at `at`. Never moves the stamp back: a
+    /// member who leaves a second after a restart must not cut short the
+    /// minute everyone else has to come back in.
+    fn note_departure(&mut self, at: Instant) {
+        self.last_departure = Some(self.last_departure.map_or(at, |last| last.max(at)));
+    }
+
+    /// The bookkeeping of a room a restart ticket brought back at `now`. The
+    /// handover was a departure of everyone, and it counts as still going on
+    /// until `SHRED_DEPARTURE_GRACE` before the end of `CARRY_OVER_WINDOW`,
+    /// so what it holds back is held for the whole window.
+    fn carried_over(now: Instant) -> Shred {
+        Shred { last_departure: Some(now + (CARRY_OVER_WINDOW - SHRED_DEPARTURE_GRACE)), ..Shred::default() }
     }
 }
 
@@ -838,9 +887,15 @@ struct PurgeAckSet {
     /// have to ack.
     cohort: std::collections::HashSet<[u8; 16]>,
     opened: Instant,
-    /// Someone left without acking within `SHRED_DEPARTURE_GRACE` of when
-    /// this set would have completed. From then on everyone connected has to
-    /// have acked too, so the member who left, once back, has to agree.
+    /// Everyone connected when the set completes has to have acked too, not
+    /// only the cohort. Set from the start when no valid shred request says
+    /// who the vote reached: the cohort is then only whoever was connected
+    /// at the first ack, and one member's two tabs could ack 30 seconds
+    /// apart, the first while everyone else was out for a moment, and purge
+    /// the room with them back in it (Mythos audit, MP-1). Set later, on any
+    /// set, once someone has left without acking within
+    /// `SHRED_DEPARTURE_GRACE` of when it would have completed, so the
+    /// member who left, once back, has to agree.
     held: bool,
     /// A timer will settle this set (`settle_purge`). Kept past
     /// `PURGE_ACK_TTL` until it has.
@@ -918,6 +973,28 @@ const SHRED_REQUEST_WINDOW: Duration = Duration::from_secs(180);
 /// 20 seconds in all, and is then in any cohort counted after that.
 const SHRED_DEPARTURE_GRACE: Duration = Duration::from_secs(30);
 
+/// How long after a restart ticket brings a room back its members count as
+/// still on their way to it. The handover puts every one of them out at once,
+/// by the server's own doing, and their pages come back on a backoff of up to
+/// 15 seconds plus jitter from when the process is up. A minute is three of
+/// those, which leaves room for a page that has to try more than once.
+///
+/// Until it is over the first member back is not taken for the whole room:
+/// it counts as a departure that is still happening, so a shred waits for the
+/// end of it and then needs everyone connected (Mythos audit, MP-2), and the
+/// room takes no removal and no link change (MR-1). Someone removed before
+/// the restart can bring the room back first, from an older ticket. Alone in
+/// it they were everyone their own link change had to ask, and the ticket
+/// that change issues ranked above the one the members who stayed hold, so
+/// the members' ticket no longer replaced the room. A shared
+/// room's name is held for the same minute, for the same members and the same
+/// reason (`NAME_HOLD_AFTER_BOOT`).
+pub const CARRY_OVER_WINDOW: Duration = Duration::from_secs(60);
+
+// A departure counts for `SHRED_DEPARTURE_GRACE` from its stamp, so the
+// window is a stamp that much short of its end (`Shred::carried_over`).
+const _: () = assert!(CARRY_OVER_WINDOW.as_secs() >= SHRED_DEPARTURE_GRACE.as_secs());
+
 /// Whether a set of acks is still kept (`PURGE_ACK_TTL`, or a timer will
 /// settle it).
 fn kept(set: &PurgeAckSet, now: Instant) -> bool {
@@ -948,6 +1025,9 @@ fn check_commit(
     if epochs.handed_over {
         return Err(Refusal::HandedOver);
     }
+    if epochs.carrying_over(now) {
+        return Err(Refusal::CarriedOver);
+    }
     if epochs.state.epoch() != header_epoch {
         return Err(Refusal::WrongEpoch);
     }
@@ -974,11 +1054,10 @@ fn check_commit(
     }
     // The cohort: who was in the room when this sender's request was
     // relayed. Connections opened after it neither vote nor are waited for.
-    let Some(since) = epochs
+    let Some(opened) = epochs
         .evict_opened
         .get(&sender)
-        .filter(|(at, _)| now.saturating_duration_since(*at) < EVICT_REQUEST_WINDOW)
-        .map(|(_, seq)| *seq)
+        .filter(|o| now.saturating_duration_since(o.at) < EVICT_REQUEST_WINDOW)
     else {
         return Err(Refusal::NoOpenRequest);
     };
@@ -989,7 +1068,18 @@ fn check_commit(
         .filter(|p| p.tx.close.get().is_none())
         .map(|p| PeerView { peer_id: p.peer_id, pubkey: p.pubkey.as_deref(), joined_at_seq: p.joined_at_seq })
         .collect();
-    decide(target, voters, &views, since)
+    decide(target, voters, &views, opened.seq)?;
+    // Every voter's own EVICT_VOTE passed after this request. An approval is
+    // a signature that stays good while the root and the voter's connection
+    // do, so the sender could keep one from a vote the room refused and use
+    // it once whoever refused had gone (Mythos audit, MP-3). The sender's own
+    // approval is inside its request. The server cannot read a vote, so this
+    // is the voter's latest answer to anyone's request.
+    let answered = |id: &[u8; 16]| live(peers, id).is_some_and(|p| p.evict_voted > opened.order);
+    if !voters.iter().all(|(v, _)| *v == sender || answered(v)) {
+        return Err(Refusal::VoteNotSeen);
+    }
+    Ok(())
 }
 
 /// The entry for `id` if it is in the room's list and its connection is not
@@ -1093,6 +1183,7 @@ impl Room {
             peers: Mutex::new(Vec::new()),
             max_peers,
             next_seq: AtomicU64::new(1),
+            evict_order: AtomicU64::new(0),
             epochs: Mutex::new(Epochs {
                 state: EpochState::new(0, 0),
                 access: Access {
@@ -1104,6 +1195,7 @@ impl Room {
                 evict_opened: std::collections::HashMap::new(),
                 step_holds: std::collections::HashMap::new(),
                 handed_over: false,
+                carried_over_until: None,
             }),
             ttl_extension_secs: AtomicU64::new(0),
             log_id: {
@@ -1239,15 +1331,22 @@ impl Room {
     }
 
     /// An EVICT_REQUEST from `sender` is being relayed (amendment K). Remember
-    /// who could have seen it: everyone who joined before now.
-    pub fn note_evict_request(&self, sender: [u8; 16]) {
-        self.note_evict_request_at(sender, clock());
+    /// who could have seen it: everyone who joined before now. False if the
+    /// request opens nothing and is not to be relayed: its sender is gone, or
+    /// a restart ticket brought the room back less than `CARRY_OVER_WINDOW`
+    /// ago. In that time the server would refuse its commit, so nobody is
+    /// asked to vote on it.
+    pub fn note_evict_request(&self, sender: [u8; 16]) -> bool {
+        self.note_evict_request_at(sender, clock())
     }
 
-    fn note_evict_request_at(&self, sender: [u8; 16], now: Instant) {
+    fn note_evict_request_at(&self, sender: [u8; 16], now: Instant) -> bool {
         // `next_seq` moves only inside `admit`, under this same lock, so every
         // peer is either counted here or joined after.
         let mut epochs = self.epochs.lock().unwrap();
+        if epochs.carrying_over(now) {
+            return false;
+        }
         let seq = self.next_seq.load(Ordering::SeqCst);
         // A commit counts only a request from its sender's own connection,
         // and that connection is in the list until it closes, so a record of
@@ -1266,19 +1365,22 @@ impl Room {
             .map(|p| p.peer_id)
             .collect();
         if !connected.contains(&sender) {
-            return;
+            return false;
         }
         let cap = MAX_EVICT_REQUESTS.max(self.max_peers);
         let opened = &mut epochs.evict_opened;
-        opened.retain(|id, (at, _)| {
-            connected.contains(id) && now.saturating_duration_since(*at) < EVICT_REQUEST_WINDOW
+        opened.retain(|id, o| {
+            connected.contains(id) && now.saturating_duration_since(o.at) < EVICT_REQUEST_WINDOW
         });
         if !opened.contains_key(&sender) && opened.len() >= cap {
-            if let Some(oldest) = opened.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| *k) {
+            if let Some(oldest) = opened.iter().min_by_key(|(_, o)| o.at).map(|(k, _)| *k) {
                 opened.remove(&oldest);
             }
         }
-        opened.insert(sender, (now, seq));
+        // Counted before the request is relayed, so any answer to it counts
+        // as later.
+        let order = self.evict_order.fetch_add(1, Ordering::SeqCst) + 1;
+        opened.insert(sender, EvictOpened { at: now, seq, order });
         // The request holds key changes in the room, if this sender's bound
         // allows it (`StepHolds::start`). Only connected senders are kept, so
         // the cap is never reached in a room within its `max_peers`; if it
@@ -1288,6 +1390,17 @@ impl Room {
         holds.retain(|id, _| connected.contains(id));
         if holds.contains_key(&sender) || holds.len() < cap {
             holds.entry(sender).or_default().start(now);
+        }
+        true
+    }
+
+    /// An EVICT_VOTE from `sender` is being relayed (amendment K). The server
+    /// cannot read which request it answers, or how; it notes that one
+    /// passed, for `check_commit`. Lock order: `peers` alone.
+    pub fn note_evict_vote(&self, sender: [u8; 16]) {
+        let mut peers = self.peers.lock().unwrap();
+        if let Some(p) = peers.iter_mut().find(|p| p.peer_id == sender) {
+            p.evict_voted = self.evict_order.fetch_add(1, Ordering::SeqCst) + 1;
         }
     }
 
@@ -1428,7 +1541,7 @@ impl Room {
                 let mut shred = self.shred.lock().unwrap();
                 if let Some(at) = shred.departure(now) {
                     if now.saturating_duration_since(at) < SHRED_DEPARTURE_GRACE {
-                        shred.last_departure = Some(at.max(now));
+                        shred.note_departure(at.max(now));
                     }
                 }
             }
@@ -1462,7 +1575,7 @@ impl Room {
             kx: kx.clone(),
             joined_at_seq: seq,
         };
-        peers.push(ConnectedPeer { peer_id: entry.peer_id, pubkey, kx, joined_at_seq: seq, tx });
+        peers.push(ConnectedPeer { peer_id: entry.peer_id, pubkey, kx, joined_at_seq: seq, tx, evict_voted: 0 });
         Ok((entry, epochs.view()))
     }
 
@@ -1486,7 +1599,7 @@ impl Room {
             let now = clock();
             let mut shred = self.shred.lock().unwrap();
             shred.departing = shred.departing.saturating_sub(1);
-            shred.last_departure = Some(shred.last_departure.map_or(now, |at| at.max(now)));
+            shred.note_departure(now);
         }
     }
 
@@ -1544,7 +1657,7 @@ impl Room {
         }
         if unacked.contains(&true) {
             let mut shred = self.shred.lock().unwrap();
-            shred.last_departure = Some(now);
+            shred.note_departure(now);
             shred.departing += departing;
         }
         true
@@ -1652,9 +1765,10 @@ impl Room {
 
     /// The checks an EVICT_COMMIT can fail before any of its signatures is
     /// verified (review I1), made under the room's locks: the room has not
-    /// been handed over; the header names the room's epoch; the sender is a
-    /// voter; the sender has a request on record; and the voters are distinct
-    /// and exactly that request's cohort. Returns the room's root epoch,
+    /// been handed over and is past its first minute after a restore; the
+    /// header names the room's epoch; the sender is a
+    /// voter; the sender has a request on record; the voters are distinct and
+    /// exactly that request's cohort; and each has sent a vote since it. Returns the room's root epoch,
     /// which every vote must name, and each voter with the signing key it
     /// joined with, in the commit's order, for the signatures to be checked
     /// against. `commit_eviction` makes every check again under its own
@@ -1703,7 +1817,7 @@ impl Room {
     /// envelope. Returns the new epoch.
     ///
     /// With a restart key, in a room that has had a ticket that could still
-    /// be presented (`ticket_outstanding`), every peer that gets the commit
+    /// be presented (`ticket_outstanding`), every voter that gets the commit
     /// is then handed a ticket for the room's new state, issued now and
     /// newer than any before it (audit T1). Whoever the commit removed may
     /// hold an older ticket, from the restart that brought the room back,
@@ -1781,8 +1895,14 @@ impl Room {
                 continue;
             }
             // A must-have like the commit itself: a peer that cannot take it
-            // is dropped, and rejoins with the new way in it now holds.
-            if ticket.as_ref().is_some_and(|t| p.tx.try_send(t.clone()).is_err()) {
+            // is dropped, and rejoins with the new way in it now holds. For
+            // the voters only: the ticket holds the new verifier and salt,
+            // and the voters are who the commit gives the new way in to. A
+            // connection that arrived during the vote is not one of them, and
+            // may be a second one of the person being removed (Mythos audit,
+            // MR-3).
+            let asked = r.voters.iter().any(|(id, _)| *id == p.peer_id);
+            if asked && ticket.as_ref().is_some_and(|t| p.tx.try_send(t.clone()).is_err()) {
                 backlogged.push(p.peer_id);
             }
         }
@@ -2006,9 +2126,10 @@ impl Room {
         if request_id.is_empty() || request_id.len() > MAX_PURGE_REQUEST_ID_LEN {
             return PurgeAckStatus::Pending;
         }
-        // The quorum is measured against the peers connected *right now*, and
-        // an ack only counts while its peer is still one of them. Previously
-        // the ledger kept every ack forever and compared its size against a
+        // An ack is taken only from a peer connected when it arrives, and it
+        // still counts once that peer has gone: every member acks, wipes and
+        // leaves. What it counts toward is a cohort fixed at the first ack,
+        // never a live count. Previously the ledger compared its size with a
         // live count, so one peer could bank acks from throwaway connections,
         // drop them to shrink the denominator, and purge a room whose other
         // occupants had never agreed to anything.
@@ -2040,20 +2161,23 @@ impl Room {
         // `SHRED_REQUEST_WINDOW`. A closing peer, or a step's 4005, also voids
         // it, which only ever asks for more acks. So does a departure just
         // before the request (`open_shred` records nobody then): the member
-        // who left was never reached and would come back as a newcomer.
+        // who left was never reached and would come back as a newcomer. A set
+        // opened that way also needs everyone connected when it completes
+        // (`PurgeAckSet::held`): nothing says the vote ever reached whoever
+        // was out at the first ack.
         let connected: std::collections::HashSet<[u8; 16]> =
             listed.iter().filter(|p| p.tx.close.get().is_none()).map(|p| p.peer_id).collect();
         let shred = self.shred.lock().unwrap();
         let last_departure = shred.departure(now);
-        let live = match shred.opened.as_ref() {
+        let (cohort, held) = match shred.opened.as_ref() {
             Some(o)
                 if now.saturating_duration_since(o.at) < SHRED_REQUEST_WINDOW
                     && !o.reached.is_empty()
                     && o.reached.is_subset(&connected) =>
             {
-                o.reached.clone()
+                (o.reached.clone(), false)
             }
-            _ => connected.clone(),
+            _ => (connected.clone(), true),
         };
         drop(shred);
 
@@ -2071,9 +2195,9 @@ impl Room {
         }
         let set = acks.entry(request_id.to_string()).or_insert_with(|| PurgeAckSet {
             peers: std::collections::HashSet::new(),
-            cohort: live,
+            cohort,
             opened: now,
-            held: false,
+            held,
             scheduled: false,
         });
         set.peers.insert(peer_id);
@@ -2257,7 +2381,8 @@ pub enum RestoreError {
     /// Shredded or expired in this process.
     Retired,
     /// Somebody else created a room by this name in the seconds between the
-    /// old process stopping and the ticket arriving.
+    /// old process stopping and the ticket arriving, or a ticket at least as
+    /// new brought back another room under it.
     NameTaken,
     NameInvalid,
     AtCapacity,
@@ -2540,6 +2665,8 @@ impl RoomRegistry {
     /// the room for everyone by restoring it from an older ticket first and
     /// shredding it alone. What no process can refuse without disk is a
     /// ticket for a room ended in a process that has itself stopped since.
+    /// It no longer costs anyone else their room, though: of two tickets for
+    /// different rooms under one name, the newer has it (`yield_name`).
     #[allow(clippy::too_many_arguments)]
     pub fn restore(
         &self,
@@ -2631,50 +2758,100 @@ impl RoomRegistry {
         room.restore_epochs(epoch, root_epoch);
         room.restored_from.store(issued, Ordering::SeqCst);
         room.newest_ticket.store(rank, Ordering::SeqCst);
-        match self.rooms.entry(id) {
-            dashmap::mapref::entry::Entry::Vacant(slot) => {
-                // Checked again under the entry. The check above ran with no
-                // guard held, and since then another member's ticket may have
-                // brought the room back and it may have been purged:
-                // `remove_exact` writes the tombstone under this same entry,
-                // so it is either here now or the room is still live. Lock
-                // order: `rooms`, then `retired`, as in `remove_exact`.
-                if self.retired.get(&id).is_some_and(|t| t.newest == 0 || rank <= t.newest) {
-                    return Err(RestoreError::Retired);
-                }
-                if let Some(n) = name {
-                    match self.names.entry(n.to_string()) {
-                        // Still leading to this id, with no room under it:
-                        // the name is this room's own, not taken. A removal
-                        // frees the name before the room leaves, so this is
-                        // a backstop rather than a path taken today.
-                        dashmap::mapref::entry::Entry::Occupied(o) if *o.get() == id => {}
-                        dashmap::mapref::entry::Entry::Occupied(_) => return Err(RestoreError::NameTaken),
-                        dashmap::mapref::entry::Entry::Vacant(v) => {
-                            v.insert(id);
+        let back_at = clock();
+        *room.shred.lock().unwrap() = Shred::carried_over(back_at);
+        room.epochs.lock().unwrap().carried_over_until = Some(back_at + CARRY_OVER_WINDOW);
+        loop {
+            match self.rooms.entry(id) {
+                dashmap::mapref::entry::Entry::Vacant(slot) => {
+                    // Checked again under the entry. The check above ran with no
+                    // guard held, and since then another member's ticket may have
+                    // brought the room back and it may have been purged:
+                    // `remove_exact` writes the tombstone under this same entry,
+                    // so it is either here now or the room is still live. Lock
+                    // order: `rooms`, then `retired`, as in `remove_exact`.
+                    if self.retired.get(&id).is_some_and(|t| t.newest == 0 || rank <= t.newest) {
+                        return Err(RestoreError::Retired);
+                    }
+                    if let Some(n) = name {
+                        match self.names.entry(n.to_string()) {
+                            // Still leading to this id, with no room under it:
+                            // the name is this room's own, not taken. A removal
+                            // frees the name before the room leaves, so this is
+                            // a backstop rather than a path taken today.
+                            dashmap::mapref::entry::Entry::Occupied(o) if *o.get() == id => {}
+                            // Another room's. If that room came back from an
+                            // older ticket than this one, the name is this
+                            // room's by now (`yield_name`), and the whole
+                            // decision is made again once it is free. Neither
+                            // entry may be held meanwhile: ending a room takes
+                            // `rooms` and then `names`.
+                            dashmap::mapref::entry::Entry::Occupied(taken) => {
+                                drop(taken);
+                                drop(slot);
+                                if self.yield_name(n, rank) {
+                                    continue;
+                                }
+                                return Err(RestoreError::NameTaken);
+                            }
+                            dashmap::mapref::entry::Entry::Vacant(v) => {
+                                v.insert(id);
+                            }
                         }
                     }
+                    slot.insert(room.clone());
+                    break;
                 }
-                slot.insert(room.clone());
-            }
-            dashmap::mapref::entry::Entry::Occupied(mut slot) => {
-                // Checked again under the entry: another member's ticket may
-                // have got here first, with the same `issued` or a later one.
-                if !supersedes(slot.get()) {
-                    return Ok(RestoreOutcome::AlreadyLive);
+                dashmap::mapref::entry::Entry::Occupied(mut slot) => {
+                    // Checked again under the entry: another member's ticket may
+                    // have got here first, with the same `issued` or a later one.
+                    if !supersedes(slot.get()) {
+                        return Ok(RestoreOutcome::AlreadyLive);
+                    }
+                    // A named room's name already leads to this id, and the
+                    // class matched, so the name map is left as it is.
+                    let old = slot.insert(room.clone());
+                    drop(slot);
+                    old.retire_replaced();
+                    return Ok(RestoreOutcome::Replaced(room));
                 }
-                // A named room's name already leads to this id, and the
-                // class matched, so the name map is left as it is.
-                let old = slot.insert(room.clone());
-                drop(slot);
-                old.retire_replaced();
-                return Ok(RestoreOutcome::Replaced(room));
             }
         }
         // Restored over a tombstone from an older state: the tombstone no
         // longer describes anything.
         self.retired.remove_if(&id, |_, t| t.newest < rank);
         Ok(RestoreOutcome::Restored(room))
+    }
+
+    /// Free `name` for a room whose ticket ranks `rank`, by ending the room
+    /// that holds it if that one was brought back from an older ticket. False
+    /// if the name stays where it is: its room was made in this process, or
+    /// came from a ticket as new.
+    ///
+    /// Tickets for two different rooms name the same name only if the first
+    /// room ended and the name was used again, so the later ticket says whose
+    /// it is now. The older one is left over from before that, and was
+    /// accepted only because the process that ended its room, and kept its
+    /// tombstone, has itself stopped (Mythos audit, MR-4). Its members are closed as a
+    /// restart, and its tombstone refuses the ticket from here on. Call with
+    /// no entry of any map held.
+    fn yield_name(&self, name: &str, rank: u64) -> bool {
+        let Some(id) = self.names.get(name).map(|id| *id) else {
+            return true;
+        };
+        let Some(holder) = self.get(&id) else {
+            // Its room ended just now and freed the name, or a create has
+            // claimed the name and is about to put its room there.
+            return self.names.get(name).map(|now| *now) != Some(id);
+        };
+        if holder.restored_from() == 0 || rank <= holder.newest_ticket() {
+            return false;
+        }
+        // If the holder has been replaced or has ended since, look again.
+        if self.remove_exact(&holder).is_some() {
+            holder.retire_replaced();
+        }
+        true
     }
 
     pub fn resolve_name(&self, name: &str) -> Option<(String, std::sync::Arc<Room>)> {
@@ -3514,6 +3691,68 @@ mod purge_ack_tests {
         );
     }
 
+    /// Mythos audit MP-1. The wait for a member who has just left was only
+    /// looked at by the ack that completes a set. One of a member's tabs
+    /// acked while the other person was out for a moment, which fixed a
+    /// cohort without them, and the other tab acked 30 seconds later, when
+    /// the departure no longer counted. The room was purged with that person
+    /// back in it and never asked. A set whose cohort is "everyone connected"
+    /// needs everyone connected when it completes too.
+    #[test]
+    fn acks_split_across_two_tabs_do_not_get_past_the_departure_wait() {
+        let r = room();
+        let m1 = connect_as(&r, 1);
+        let m2 = connect_as(&r, 1);
+        let a = connect_as(&r, 2);
+        r.remove_peer(&a);
+        let t = Instant::now();
+        assert_eq!(r.note_purge_ack_at("x", m1, t + Duration::from_secs(1)), PurgeAckStatus::Pending);
+        let a_again = connect_as(&r, 2);
+        assert_eq!(
+            r.note_purge_ack_at("x", m2, t + Duration::from_millis(30_500)),
+            PurgeAckStatus::Pending,
+            "one person's two tabs purged the room with someone else back in it"
+        );
+        assert_eq!(
+            r.note_purge_ack_at("x", a_again, t + Duration::from_millis(30_600)),
+            PurgeAckStatus::AllAcked("x".into())
+        );
+    }
+
+    /// The same with nobody leaving: acks sent while alone, with no request
+    /// on record, do not stand for whoever has joined by the last of them.
+    #[test]
+    fn with_no_request_someone_who_joins_between_the_acks_has_to_agree() {
+        let r = room();
+        let m1 = connect_as(&r, 1);
+        let m2 = connect_as(&r, 1);
+        assert_eq!(r.note_purge_ack("x", m1), PurgeAckStatus::Pending);
+        let _a = connect_as(&r, 2);
+        assert_eq!(r.note_purge_ack("x", m2), PurgeAckStatus::Pending);
+    }
+
+    /// An honest vote with no record to go by (one that ran past three
+    /// minutes, or began just after someone left) still ends the room: each
+    /// member acks, wipes and leaves, one after another, and someone who went
+    /// before the vote and never comes back is not waited for.
+    #[test]
+    fn an_honest_shred_without_a_record_completes_as_its_members_leave() {
+        let r = room();
+        let a = connect_as(&r, 1);
+        let b = connect_as(&r, 2);
+        let c = connect_as(&r, 3);
+        let gone = connect_as(&r, 4);
+        r.remove_peer(&gone);
+        let t = Instant::now() + Duration::from_secs(10);
+        r.note_shred_request_at(t);
+        let t = t + Duration::from_secs(60);
+        assert_eq!(r.note_purge_ack_at("consensus", a, t), PurgeAckStatus::Pending);
+        r.remove_peer(&a);
+        assert_eq!(r.note_purge_ack_at("consensus", b, t), PurgeAckStatus::Pending);
+        r.remove_peer(&b);
+        assert_eq!(r.note_purge_ack_at("consensus", c, t), PurgeAckStatus::AllAcked("consensus".into()));
+    }
+
     #[test]
     fn with_no_shred_request_in_flight_everyone_connected_must_ack() {
         let r = room();
@@ -3879,7 +4118,16 @@ mod evict_tests {
         }
     }
 
+    /// Every voter answers the request that is open, as each one's page does.
+    fn votes_pass(r: &Room, rr: &ReRoot) {
+        for (id, _) in &rr.voters {
+            r.note_evict_vote(*id);
+        }
+    }
+
+    /// The votes and then the commit.
     fn commit(r: &Room, rr: &ReRoot, frame: &Bytes, sender: [u8; 16]) -> Result<u32, Refusal> {
+        votes_pass(r, rr);
         r.commit_eviction(
             rr,
             Instant::now(),
@@ -4409,6 +4657,7 @@ mod evict_tests {
         }
         let frame = Bytes::from(vec![0u8; 40]);
         let rr = reroot(0, target(t.id, 3), &[(&a, 1), (&b, 2)]);
+        votes_pass(&r, &rr);
         assert_eq!(r.commit_eviction(&rr, start + Duration::from_secs(1), &frame, a.id, &frame, &frame, None), Ok(1));
     }
 
@@ -4551,6 +4800,7 @@ mod evict_tests {
         r.note_evict_request_at(a.id, t0);
         r.note_evict_request_at(a.id, t0 + Duration::from_secs(150));
         r.note_evict_request_at(a.id, t0 + Duration::from_secs(300));
+        r.note_evict_vote(b.id);
         let step = Bytes::from(vec![0x57u8; 32]);
         let now = t0 + Duration::from_secs(301);
         assert_eq!(r.step_epoch(1, now, Duration::ZERO, &step, t.id, &Bytes::from_static(ERR_KX_LESS)), Offer::Advanced);
@@ -4611,6 +4861,8 @@ mod evict_tests {
         assert_eq!(r.admit_commit(0, tg, &[a.id; 32], &hash_auth_key(&NEW_AUTH), a.id, now), Err(Refusal::DuplicateVoter));
         assert_eq!(r.admit_commit(0, tg, &[a.id], &hash_auth_key(&NEW_AUTH), a.id, now), Err(Refusal::MissingVoter));
         assert_eq!(r.admit_commit(0, tg, &[a.id, [0xEE; 16]], &hash_auth_key(&NEW_AUTH), a.id, now), Err(Refusal::VoterAbsent));
+        assert_eq!(r.admit_commit(0, tg, &[a.id, b.id], &hash_auth_key(&NEW_AUTH), a.id, now), Err(Refusal::VoteNotSeen));
+        r.note_evict_vote(b.id);
         assert_eq!(r.admit_commit(0, tg, &[b.id, a.id], &hash_auth_key(&NEW_AUTH), a.id, now), Ok((0, vec![(b.id, key(2)), (a.id, key(1))])));
     }
 
@@ -4699,6 +4951,7 @@ mod evict_tests {
         let rr = reroot(0, None, &[(&a, 1), (&b, 2)]);
         let none = Bytes::new();
         assert_eq!(step_at(&r, 1, t0 + secs(1), b.id), Offer::Refused, "the room is held");
+        votes_pass(&r, &rr);
         assert_eq!(r.commit_eviction(&rr, t0 + secs(1), &frame, a.id, &none, &none, None), Ok(1));
         assert_eq!(step_at(&r, 2, t0 + secs(2), b.id), Offer::Advanced);
         assert_eq!((r.epoch(), r.root_epoch()), (2, 1));
@@ -4784,6 +5037,7 @@ mod evict_tests {
         let frame = Bytes::from(vec![0xC0u8; 40]);
         let rr = ReRoot { root: 0, ..reroot(1, None, &[(&a, 1), (&b, 2)]) };
         let none = Bytes::new();
+        votes_pass(&r, &rr);
         assert_eq!(r.commit_eviction(&rr, t0 + secs(302), &frame, a.id, &none, &none, None), Ok(2));
     }
 
@@ -4849,7 +5103,44 @@ mod evict_tests {
         let none = Bytes::new();
         assert_eq!(r.commit_eviction(&rr, t0 + secs(151), &frame, a.id, &none, &none, None), Err(Refusal::NoOpenRequest));
         assert_eq!((r.epoch(), r.root_epoch()), (0, 0));
+        votes_pass(&r, &rr);
         assert_eq!(r.commit_eviction(&rr, t0 + secs(149), &frame, a.id, &none, &none, None), Ok(1));
+    }
+
+    /// Mythos audit MP-3. An approval is a signature that stays good for as
+    /// long as the room's root and the voter's connection do. M and A
+    /// approved removing T, B refused, and M kept A's signature: once B had
+    /// gone, M sent any new request and the old commit, and T was removed on
+    /// a vote the room had turned down. A vote now has to have passed after
+    /// the request the commit is counted against.
+    #[test]
+    fn an_approval_given_to_an_earlier_request_does_not_pass_a_later_one() {
+        let r = room();
+        let m = member(&r, 1, true);
+        let a = member(&r, 2, true);
+        let b = member(&r, 3, true);
+        let t = member(&r, 4, true);
+        let t0 = Instant::now();
+        let none = Bytes::new();
+        let frame = Bytes::from(vec![0xC0u8; 40]);
+        let rr = reroot(0, target(t.id, 4), &[(&m, 1), (&a, 2)]);
+        let commit_at = |at| r.commit_eviction(&rr, at, &frame, m.id, &none, &none, None);
+        r.note_evict_request_at(m.id, t0);
+        r.note_evict_vote(a.id);
+        assert_eq!(commit_at(t0 + secs(1)), Err(Refusal::MissingVoter), "B is here and has not agreed");
+        r.remove_peer(&b.id);
+        let t1 = t0 + secs(160);
+        r.note_evict_request_at(m.id, t1);
+        assert_eq!(
+            r.admit_commit(0, rr.target, &[m.id, a.id], &rr.verifier, m.id, t1),
+            Err(Refusal::VoteNotSeen),
+            "refused before any signature is checked"
+        );
+        assert_eq!(commit_at(t1), Err(Refusal::VoteNotSeen));
+        assert_eq!(r.epoch(), 0);
+        // Once A has answered the new request, it is an ordinary commit.
+        r.note_evict_vote(a.id);
+        assert_eq!(commit_at(t1), Ok(1));
     }
 
     /// Review M8: 4014 reads back as Evicted, any other code as a protocol
@@ -4895,10 +5186,13 @@ mod evict_tests {
         let mut b = member(&r, 2, true);
         let mut ranks = Vec::new();
         let none = Bytes::new();
+        // Past the room's first minute, in which it takes no commit.
+        let now = Instant::now() + CARRY_OVER_WINDOW;
         for at in 0..80u32 {
-            r.note_evict_request(a.id);
+            r.note_evict_request_at(a.id, now);
             let rr = reroot(at, None, &[(&a, 1), (&b, 2)]);
-            r.commit_eviction(&rr, Instant::now(), &Bytes::from(vec![0u8; 40]), a.id, &none, &none, Some(&KEY))
+            votes_pass(&r, &rr);
+            r.commit_eviction(&rr, now, &Bytes::from(vec![0u8; 40]), a.id, &none, &none, Some(&KEY))
                 .expect("the commit lands");
             let mut ticket = None;
             while let Ok(f) = a.rx.try_recv() {
@@ -5275,5 +5569,314 @@ mod newest_ticket_tests {
         assert!(!reg.retired_contains(&id));
         assert!(crate::surtr::purge_room(&reg, &new, "shred-consensus").await);
         assert!(reg.retired_contains(&id));
+    }
+}
+
+/// A room brought back by a restart ticket, in its first minute and after it
+/// (`CARRY_OVER_WINDOW`): the handover put every member out at once, and the
+/// first one back must not be taken for the whole room.
+#[cfg(test)]
+mod carry_over_tests {
+    use super::*;
+
+    const ID: [u8; 16] = [0x71; 16];
+    const AUTH: [u8; 32] = [0xA1; 32];
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    fn restore_as(reg: &RoomRegistry, id: [u8; 16], name: Option<&str>, issued: u64) -> Result<RestoreOutcome, RestoreError> {
+        reg.restore(
+            id,
+            name,
+            unix_now(),
+            Ttl::default(),
+            0,
+            false,
+            crate::heimdall::verifier::hash_auth_key(&AUTH),
+            65536,
+            3,
+            1,
+            test_salt(),
+            None,
+            1 << 20,
+            5,
+            3,
+            0,
+            0,
+            issued,
+            0,
+        )
+    }
+
+    fn restored(reg: &RoomRegistry, issued: u64) -> std::sync::Arc<Room> {
+        match restore_as(reg, ID, None, issued) {
+            Ok(RestoreOutcome::Restored(r) | RestoreOutcome::Replaced(r)) => r,
+            _ => panic!("the ticket did not bring the room back"),
+        }
+    }
+
+    fn connect_with(r: &Room, max_bytes: usize) -> ([u8; 16], DropFlag, mpsc::Receiver<Bytes>) {
+        let (tx, rx) = mpsc::channel(16);
+        let tx = PeerTx::new(tx, max_bytes);
+        let flag = tx.drop_flag();
+        let kx = Some(PeerKx { pubkey: vec![4u8; 65], sig: vec![1u8; 64] });
+        (r.add_peer(Some(vec![1; 32]), kx, tx).unwrap().peer_id, flag, rx)
+    }
+
+    fn connect(r: &Room) -> [u8; 16] {
+        let (id, _, rx) = connect_with(r, 1 << 20);
+        std::mem::forget(rx);
+        id
+    }
+
+    /// Mythos audit MP-2, one tab: the first member back acked at once, was
+    /// everyone connected, and ended the room for good, tombstone and all,
+    /// a second before the others were back.
+    #[test]
+    fn the_first_member_back_after_a_restart_cannot_shred_the_room_alone() {
+        let reg = RoomRegistry::new();
+        for issued in [1_000, 2_000] {
+            // The second ticket replaces the first one's room, which starts
+            // the minute again.
+            let r = restored(&reg, issued);
+            let t = Instant::now();
+            let m = connect(&r);
+            let PurgeAckStatus::Deferred(_, after) = r.note_purge_ack_at("x", m, t + secs(1)) else {
+                panic!("the first member back purged the room alone");
+            };
+            let a = connect(&r);
+            // The timer runs until the minute is up, and then the member who
+            // came back meanwhile has to agree.
+            let mut at = t + secs(1) + after;
+            assert!(at < t + secs(59));
+            let PurgeAckStatus::Deferred(_, after) = r.settle_purge_at("x", at) else {
+                panic!("settled inside the first minute");
+            };
+            at += after;
+            assert!(at >= t + secs(59) && at <= t + secs(62));
+            assert_eq!(r.settle_purge_at("x", at + secs(1)), PurgeAckStatus::Pending);
+            assert_eq!(r.note_purge_ack_at("x", a, at + secs(2)), PurgeAckStatus::AllAcked("x".into()));
+        }
+    }
+
+    /// MP-2, a request sent alone: nobody has "left" the new room, so the
+    /// request used to be recorded as reaching everyone there was, and one
+    /// ack purged for the next three minutes.
+    #[test]
+    fn a_shred_request_in_the_first_minute_after_a_restart_is_recorded_as_reaching_nobody() {
+        let reg = RoomRegistry::new();
+        let r = restored(&reg, 1_000);
+        let t = Instant::now();
+        let m = connect(&r);
+        r.note_shred_request_at(t + secs(50));
+        let a = connect(&r);
+        assert_eq!(r.note_purge_ack_at("x", m, t + secs(70)), PurgeAckStatus::Pending);
+        assert_eq!(r.note_purge_ack_at("x", a, t + secs(71)), PurgeAckStatus::AllAcked("x".into()));
+        // After the minute a request counts as in any room.
+        let r = restored(&reg, 2_000);
+        let t = Instant::now();
+        let m = connect(&r);
+        r.note_shred_request_at(t + secs(61));
+        let _later = connect(&r);
+        assert_eq!(r.note_purge_ack_at("x", m, t + secs(62)), PurgeAckStatus::AllAcked("x".into()));
+    }
+
+    /// Everyone who is back agrees in the first minute, acks, wipes and
+    /// leaves: the room ends when the minute does.
+    #[test]
+    fn an_honest_shred_in_the_first_minute_after_a_restart_completes_when_it_is_over() {
+        let reg = RoomRegistry::new();
+        let r = restored(&reg, 1_000);
+        let t = Instant::now();
+        let a = connect(&r);
+        let b = connect(&r);
+        r.note_shred_request_at(t + secs(5));
+        assert_eq!(r.note_purge_ack_at("consensus", a, t + secs(10)), PurgeAckStatus::Pending);
+        r.remove_peer(&a);
+        assert!(matches!(r.note_purge_ack_at("consensus", b, t + secs(10)), PurgeAckStatus::Deferred(..)));
+        r.remove_peer(&b);
+        assert!(matches!(r.settle_purge_at("consensus", t + secs(40)), PurgeAckStatus::Deferred(..)));
+        assert_eq!(r.settle_purge_at("consensus", t + secs(61)), PurgeAckStatus::AllAcked("consensus".into()));
+    }
+
+    /// A departure in the first minute, whichever way it is noted, only ever
+    /// extends the wait. Stamped as it is in any other room it would have cut
+    /// it short: the member who leaves a second after the restart would let
+    /// the next purge through at 31 seconds.
+    #[test]
+    fn a_departure_in_the_first_minute_does_not_end_it_early() {
+        // Everyone still connected acks at 55 seconds.
+        let holds = |r: &Room, t: Instant, how: &str| {
+            let last = r.roster().iter().map(|p| r.note_purge_ack_at("x", p.peer_id, t + secs(55))).last();
+            assert!(matches!(last, Some(PurgeAckStatus::Deferred(..))), "{how} cut the first minute short");
+        };
+        let generation = 0;
+        let knock = |r: &Room, at: Instant| {
+            let (tx, _rx) = mpsc::channel(4);
+            r.join_at(generation, None, None, PeerTx::new(tx, 1 << 20), at).err()
+        };
+
+        let reg = RoomRegistry::new();
+        let r = restored(&reg, 1_000);
+        let t = Instant::now();
+        let _m = connect(&r);
+        let gone = connect(&r);
+        r.remove_peer(&gone);
+        holds(&r, t, "a member leaving");
+
+        // Dropped by the room, turned away from the full room, and its socket
+        // then ending.
+        let r = restored(&reg, 2_000);
+        let t = Instant::now();
+        let m = connect(&r);
+        let (_, dropped, _rx) = connect_with(&r, 1);
+        let _filler = connect(&r);
+        assert!(r.relay_shred_request(&Bytes::from(vec![0x5A; 96]), m));
+        let _filler = connect(&r);
+        assert_eq!(knock(&r, t + secs(2)), Some(JoinError::Full));
+        r.connection_ended(&dropped);
+        holds(&r, t, "a dropped member");
+    }
+
+    /// MR-1: in its first minute the room takes no removal and no link
+    /// change. A request then opens no cohort and no hold, is not to be
+    /// relayed, and a commit is refused before any signature is checked. A
+    /// request made in that minute does not count after it, and one made
+    /// after it does.
+    #[test]
+    fn a_room_brought_back_takes_no_removal_or_link_change_in_its_first_minute() {
+        let reg = RoomRegistry::new();
+        let r = restored(&reg, 1_000);
+        let t = Instant::now();
+        let m = connect(&r);
+        let other = connect(&r);
+        let none = Bytes::new();
+        let frame = Bytes::from(vec![0u8; 40]);
+        let verifier = crate::heimdall::verifier::hash_auth_key(&[0xB2; 32]);
+        let target = Some(Target { peer_id: [9; 16], key_digest: [9; 32] });
+        let voters = vec![(m, vec![1u8; 32]), (other, vec![1u8; 32])];
+        let rr = ReRoot { at_epoch: 1, root: 0, target, voters, verifier, salt: test_salt(), config_blob: None };
+
+        assert!(!r.note_evict_request_at(m, t + secs(59)), "a request in the first minute is not relayed");
+        assert_eq!(r.step_epoch(1, t + secs(59), Duration::ZERO, &frame, other, &none), Offer::Advanced, "it held the room's key");
+        assert_eq!(r.admit_commit(1, target, &[m, other], &verifier, m, t + secs(59)), Err(Refusal::CarriedOver));
+        assert_eq!(r.commit_eviction(&rr, t + secs(59), &frame, m, &none, &none, None), Err(Refusal::CarriedOver));
+        assert_eq!(r.commit_eviction(&rr, t + secs(61), &frame, m, &none, &none, None), Err(Refusal::NoOpenRequest));
+        assert!(r.note_evict_request_at(m, t + secs(61)));
+        r.note_evict_vote(other);
+        assert_eq!(r.commit_eviction(&rr, t + secs(62), &frame, m, &none, &none, None), Ok(2));
+    }
+
+    /// Mythos audit MR-3. The ticket a commit hands out holds the new link's
+    /// verifier and salt, which for a shared room is enough to guess the new
+    /// passphrase offline. Only the people who approved are given the new way
+    /// in, so only they get the ticket: not a second connection the person
+    /// being removed opened under the old link once they saw the vote start.
+    #[test]
+    fn the_ticket_after_a_commit_goes_to_its_voters_only() {
+        const KEY: crate::runar::ticket::RestartKey = crate::runar::ticket::RestartKey([0x42; 32]);
+        let reg = RoomRegistry::new();
+        let r = restored(&reg, unix_now());
+        let t = Instant::now() + CARRY_OVER_WINDOW;
+        let (a, _, mut rx_a) = connect_with(&r, 1 << 20);
+        let (b, _, mut rx_b) = connect_with(&r, 1 << 20);
+        assert!(r.note_evict_request_at(a, t));
+        r.note_evict_vote(b);
+        let (_late, _, mut rx_late) = connect_with(&r, 1 << 20);
+        let voters = vec![(a, vec![1u8; 32]), (b, vec![1u8; 32])];
+        let verifier = crate::heimdall::verifier::hash_auth_key(&[0xB2; 32]);
+        let rr = ReRoot { at_epoch: 0, root: 0, target: None, voters, verifier, salt: test_salt(), config_blob: None };
+        let mut commit = vec![0x52, 0x55, 1, crate::bifrost::frame::FT_EVICT_COMMIT];
+        commit.extend_from_slice(&[0; 40]);
+        let none = Bytes::new();
+        assert_eq!(r.commit_eviction(&rr, t, &Bytes::from(commit), a, &none, &none, Some(&KEY)), Ok(1));
+        let types = |rx: &mut mpsc::Receiver<Bytes>| {
+            let mut got = Vec::new();
+            while let Ok(f) = rx.try_recv() {
+                got.push(f[3]);
+            }
+            got
+        };
+        use crate::bifrost::frame::{FT_EVICT_COMMIT, FT_RESTART_TICKET};
+        assert_eq!(types(&mut rx_a), [FT_EVICT_COMMIT, FT_RESTART_TICKET]);
+        assert_eq!(types(&mut rx_b), [FT_EVICT_COMMIT, FT_RESTART_TICKET]);
+        assert_eq!(types(&mut rx_late), [FT_EVICT_COMMIT], "someone who was not asked was handed the ticket");
+    }
+
+    /// Mythos audit MR-4. A shared room is shredded and its name used again
+    /// for a new room, and the server stops twice inside ten minutes. The old
+    /// room's ticket brought it back first and held the name, and everyone
+    /// from the new room was told the name was taken and their room was gone.
+    /// The later ticket now has the name, and the room it takes it from ends.
+    #[test]
+    fn a_newer_ticket_takes_a_shared_name_from_a_stale_room() {
+        let reg = RoomRegistry::new();
+        let (stale_id, id) = ([0x72; 16], [0x73; 16]);
+        let Ok(RestoreOutcome::Restored(stale)) = restore_as(&reg, stale_id, Some("team-notes"), 1_000) else {
+            panic!("restored")
+        };
+        let (_, dropped, _rx) = connect_with(&stale, 1 << 20);
+        let Ok(RestoreOutcome::Restored(room)) = restore_as(&reg, id, Some("team-notes"), 2_000) else {
+            panic!("the room that held the name at the last stop was refused it")
+        };
+        assert!(std::sync::Arc::ptr_eq(&reg.resolve_name("team-notes").unwrap().1, &room));
+        // The stale room is over: out of the registry, its connection closed
+        // as a restart, and its ticket refused from here on.
+        assert!(reg.get(&stale_id).is_none());
+        assert!(stale.is_replaced() && dropped.is_set());
+        assert_eq!(reg.room_count(), 1);
+        assert_eq!(restore_as(&reg, stale_id, Some("team-notes"), 1_000).err(), Some(RestoreError::Retired));
+        // The other way round the older ticket is the one refused, and what
+        // it finds is left alone.
+        assert_eq!(restore_as(&reg, [0x74; 16], Some("team-notes"), 1_500).err(), Some(RestoreError::NameTaken));
+        assert_eq!(restore_as(&reg, [0x74; 16], Some("team-notes"), 2_000).err(), Some(RestoreError::NameTaken));
+        assert!(std::sync::Arc::ptr_eq(&reg.get(&id).unwrap(), &room) && !room.is_replaced());
+    }
+
+    /// A room made in this process keeps its name against any ticket, and a
+    /// ticket that will not be honoured anyway takes nobody's name.
+    #[test]
+    fn a_ticket_takes_no_name_from_a_room_made_here_or_for_a_room_that_ended_here() {
+        let reg = RoomRegistry::new();
+        let (made_here, _) = reg
+            .create_named("our-plan", false, Ttl::default(), false, [1u8; 32], 65536, 3, 1, test_salt(), None, 1 << 20, 5, 32)
+            .unwrap();
+        assert_eq!(restore_as(&reg, ID, Some("our-plan"), 5_000).err(), Some(RestoreError::NameTaken));
+        assert!(!made_here.is_replaced());
+        assert!(reg.resolve_name("our-plan").is_some());
+
+        assert!(restore_as(&reg, ID, Some("team-notes"), 3_000).is_ok());
+        reg.remove_room(&ID).unwrap();
+        let Ok(RestoreOutcome::Restored(holder)) = restore_as(&reg, [0x75; 16], Some("team-notes"), 1_000) else {
+            panic!("restored")
+        };
+        assert_eq!(restore_as(&reg, ID, Some("team-notes"), 3_000).err(), Some(RestoreError::Retired));
+        assert!(!holder.is_replaced(), "a refused ticket ended the room that holds its name");
+    }
+
+    /// Several tickets for one name at once, each for a room of its own: the
+    /// newest has the name when they are done, and no other room is left.
+    #[test]
+    fn tickets_racing_for_one_name_leave_the_newest_with_it() {
+        for _ in 0..200 {
+            let reg = std::sync::Arc::new(RoomRegistry::with_capacity(64));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let racers: Vec<_> = (1..=4u8)
+                .map(|n| {
+                    let (reg, barrier) = (reg.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let _ = restore_as(&reg, [n; 16], Some("team-notes"), 1_000 * u64::from(n));
+                    })
+                })
+                .collect();
+            for r in racers {
+                r.join().unwrap();
+            }
+            assert_eq!(reg.resolve_name("team-notes").map(|(_, r)| r.id), Some([4; 16]));
+            assert_eq!(reg.room_count(), 1);
+        }
     }
 }

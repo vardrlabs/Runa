@@ -91,7 +91,9 @@ pub const TICKET_SEND_WAIT: Duration = Duration::from_secs(2);
 /// their room is gone (measured 4 of 4 against a 20 ms poller). A page shows
 /// the 503 RESTARTING a create gets meanwhile as "try again in a minute".
 /// Restores, and unlisted rooms, whose ids the server chooses, are not held.
-pub const NAME_HOLD_AFTER_BOOT: Duration = Duration::from_secs(60);
+/// It is the time members are given to come back to a room after a restart,
+/// so it is the same constant the room itself waits for them by.
+pub const NAME_HOLD_AFTER_BOOT: Duration = runar::room::CARRY_OVER_WINDOW;
 
 /// How often per-client limiter state that no longer limits anything is
 /// dropped. Short beside every window it serves (a minute to an hour), so a
@@ -218,11 +220,18 @@ impl AppState {
         // JOIN already in flight is refused by its room once the room's
         // ticket is issued (`Room::admit`).
         self.handing_over.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.hand_out(self.issue_tickets(key)).await
+    }
+
+    /// A ticket for every live room with somebody in it, as the frame its
+    /// members are sent, and those members' queues.
+    #[allow(clippy::type_complexity)]
+    fn issue_tickets(
+        &self,
+        key: &runar::ticket::RestartKey,
+    ) -> Vec<(Arc<runar::room::Room>, Vec<runar::room::PeerTx>, bytes::Bytes)> {
         let now = runar::room::unix_now();
-        // One entry per member: the index of its room in `issued`, its queue
-        // and its room's ticket.
-        let mut sends = Vec::new();
-        let mut issued = 0;
+        let mut issued = Vec::new();
         for room in self.rooms.all() {
             // A Draining room has no members now that the state moves with
             // the membership (`Room::admit`, `take_out`), but one with a
@@ -245,6 +254,27 @@ impl AppState {
                 continue;
             }
             let frame = crate::bifrost::restart_ticket(room.id, &ticket);
+            issued.push((room, peers, frame));
+        }
+        issued
+    }
+
+    /// Hand every ticket to its room's members at once, and return how many
+    /// rooms had one written. A room shredded since its ticket was issued is
+    /// left out: the shred stops nothing from moving but the room itself, and
+    /// a ticket for it would bring it back on the next process, whose
+    /// tombstones are empty. One shredded after this, while a slow writer has
+    /// yet to reach its ticket, has its PURGE ahead of the ticket there
+    /// (`bifrost::run_connection`).
+    async fn hand_out(&self, tickets: Vec<(Arc<runar::room::Room>, Vec<runar::room::PeerTx>, bytes::Bytes)>) -> usize {
+        // One entry per member: the index of its room among those handed
+        // out, its queue and its room's ticket.
+        let mut sends = Vec::new();
+        let mut issued = 0;
+        for (room, peers, frame) in tickets {
+            if matches!(room.current_state(), runar::room::RoomState::Purging | runar::room::RoomState::Dead) {
+                continue;
+            }
             sends.extend(peers.into_iter().map(|tx| (issued, tx, frame.clone())));
             issued += 1;
         }
@@ -303,6 +333,32 @@ mod hand_over_tests {
                 32,
             )
             .unwrap()
+    }
+
+    /// A room shredded after its ticket was issued and before the tickets go
+    /// out must not leave its members holding a way to bring it back: the
+    /// next process has no tombstone for it.
+    #[tokio::test]
+    async fn a_room_shredded_while_the_tickets_are_issued_is_handed_none() {
+        let key = crate::runar::ticket::RestartKey([0x42; 32]);
+        let cfg = crate::config::Config { dist_dir: "/nonexistent".into(), ..crate::config::Config::default() };
+        let state = AppState::new(cfg);
+        let member = |r: &crate::runar::room::Room| {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let peer = PeerTx::new(tx, 1 << 20);
+            let slot = peer.ticket_slot();
+            r.add_peer(None, None, peer).unwrap();
+            (slot, rx)
+        };
+        let (shredded, kept) = (room(&state), room(&state));
+        let ((gone_slot, _gone_rx), (kept_slot, kept_rx)) = (member(&shredded), member(&kept));
+        let tickets = state.issue_tickets(&key);
+        assert_eq!(tickets.len(), 2);
+        assert!(crate::surtr::purge_room(&state.rooms, &shredded, "shred-consensus").await);
+        drop(kept_rx);
+        state.hand_out(tickets).await;
+        assert!(gone_slot.take().is_none(), "a member of a shredded room was handed a ticket for it");
+        assert!(kept_slot.take().is_some());
     }
 
     /// Members whose queues never take their ticket must not hold up anyone

@@ -14,28 +14,39 @@
 //! - Restore: a sequence of tickets, issued at arbitrary times (0 and
 //!   u64::MAX included) and counts (`seq`, for tickets from one second),
 //!   restored the way `restore_room` does it (open, validate as a create,
-//!   restore), with purges and purges of replaced rooms between them. Each
-//!   outcome is compared with the rules, on the ticket's rank (`issued`, then
-//!   `seq`): a ticket issued at 0 never restores; a newer ticket replaces a
-//!   live room and an older or equal one finds it already live; a purged room
-//!   comes back only from a ticket newer than the one it was restored from; a
-//!   replaced room is dead, takes no joins and holds nobody, and purging it
-//!   ends nothing, least of all its replacement.
+//!   restore), with purges, purges of replaced rooms, and link changes made
+//!   by whoever is alone in the live room between them, under an arbitrary
+//!   clock. Each outcome is compared with the rules, on the ticket's rank
+//!   (`issued`, then `seq`): a ticket issued at 0 never restores; a newer
+//!   ticket replaces a live room and an older or equal one finds it already
+//!   live; a purged room comes back only from a ticket newer than the newest
+//!   it had; a replaced room is dead, takes no joins and holds nobody, and
+//!   purging it ends nothing, least of all its replacement.
+//!   And in the minute after a ticket brings a room back, nothing done inside
+//!   the room changes which tickets replace it: no link change applies, so
+//!   the ticket it came back from stays the one to beat. Without that,
+//!   someone the room had removed could bring it back from an old ticket,
+//!   change the link alone and outrank everyone else (Mythos audit, MR-1).
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64U;
 use base64::Engine as _;
 use libfuzzer_sys::fuzz_target;
 use runa_server::bifrost::http::{validate_params, CreateRoomBody, KdfBody, TtlBody, KDF_M_KIB, KDF_P, KDF_T};
 use runa_server::config::Config;
+use runa_server::heimdall::verifier::hash_auth_key;
+use runa_server::runar::evict::Refusal;
 use runa_server::runar::room::{
-    JoinError, PeerTx, RestoreError, RestoreOutcome, Room, RoomClass, RoomRegistry, RoomState, Ttl, TtlKind,
+    fuzz_clock, unix_now, JoinError, PeerKx, PeerTx, ReRoot, RestoreError, RestoreOutcome, Room, RoomClass, RoomRegistry, RoomState, Ttl, TtlKind,
 };
 use runa_server::runar::ticket::{self, RestartKey, TicketError, TICKET_LIFETIME_SECS};
 use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 const KEY: RestartKey = RestartKey([0x5a; 32]);
 const ROOM_ID: [u8; 16] = [0x33; 16];
+/// How long a room a ticket brought back takes no link change.
+const CARRY_OVER: Duration = Duration::from_secs(60);
 
 struct Input<'a>(&'a [u8]);
 
@@ -176,11 +187,14 @@ fn mutated(input: &mut Input<'_>) {
     }
 }
 
-/// The room the registry holds, as the model sees it: `from` is the rank
-/// (`ticket::rank`) of the ticket it was restored from.
+/// The room the registry holds, as the model sees it: `newest` is the rank
+/// (`ticket::rank`) of the newest ticket it has had, the one it was restored
+/// from until a link change hands out another, and `back_at` when it came
+/// back.
 struct Live {
     room: Arc<Room>,
-    from: u64,
+    newest: u64,
+    back_at: Duration,
 }
 
 /// The `issued` and `seq` of a rank.
@@ -201,27 +215,34 @@ fn restores(input: &mut Input<'_>) {
     let mut live: Option<Live> = None;
     let mut tombstone: Option<u64> = None;
     let mut old: Vec<Arc<Room>> = Vec::new();
+    let t0 = Instant::now();
+    let mut clock = Duration::ZERO;
+    let mut links = 0u8;
 
     for _ in 0..24 {
         if input.0.is_empty() {
             break;
         }
-        match input.byte() % 4 {
+        fuzz_clock::set(Some(t0 + clock));
+        match input.byte() % 6 {
             0 | 1 => {
                 // A ticket issued at a time relative to the live room's own,
                 // or to the tombstone's.
-                let near = live.as_ref().map(|l| l.from).or(tombstone).unwrap_or(ticket::rank(1, 0));
-                let (issued, seq) = match input.byte() % 8 {
+                let near = live.as_ref().map(|l| l.newest).or(tombstone).unwrap_or(ticket::rank(1, 0));
+                let (issued, seq) = match input.byte() % 9 {
                     0 => (0, 0),
                     1 => (u64::MAX - u64::from(input.byte() % 2), 0),
-                    2 => unrank(live.as_ref().map_or(ticket::rank(1, 0), |l| l.from)),
-                    3 => unrank(live.as_ref().map_or(ticket::rank(1, 0), |l| l.from.saturating_sub(1))),
+                    2 => unrank(live.as_ref().map_or(ticket::rank(1, 0), |l| l.newest)),
+                    3 => unrank(live.as_ref().map_or(ticket::rank(1, 0), |l| l.newest.saturating_sub(1))),
                     4 => unrank(tombstone.unwrap_or(ticket::rank(1, 0))),
                     // The same second, a later count.
                     5 => {
                         let (i, q) = unrank(near);
                         (i, q.saturating_add(1 + u32::from(input.byte() % 4)))
                     }
+                    // Minutes ago by the real clock, which is the one a link
+                    // change issues its ticket at.
+                    6 => (unix_now().saturating_sub(u64::from(input.byte()) * 2), 0),
                     _ => {
                         let (i, _) = unrank(near);
                         (i.saturating_add(1 + u64::from(input.byte())), u32::from(input.byte() % 3))
@@ -274,7 +295,7 @@ fn restores(input: &mut Input<'_>) {
                     (Err(RestoreError::Retired), 0, _) => {}
                     (_, 0, _) => panic!("a ticket issued at 0 was honoured"),
                     (Ok(RestoreOutcome::Replaced(new)), _, Some(l)) => {
-                        assert!(rank > l.from, "an older or equal ticket replaced the room");
+                        assert!(rank > l.newest, "an older or equal ticket replaced the room");
                         let gone = l.room.clone();
                         assert!(gone.is_replaced());
                         assert_eq!(gone.current_state(), RoomState::Dead);
@@ -285,17 +306,17 @@ fn restores(input: &mut Input<'_>) {
                         assert!(Arc::ptr_eq(&reg.get(&ROOM_ID).unwrap(), &new));
                         assert_eq!(new.newest_ticket(), rank);
                         old.push(gone);
-                        live = Some(Live { room: new, from: rank });
+                        live = Some(Live { room: new, newest: rank, back_at: clock });
                     }
                     (Ok(RestoreOutcome::AlreadyLive), _, Some(l)) => {
-                        assert!(rank <= l.from, "a newer ticket did not replace the room");
+                        assert!(rank <= l.newest, "a newer ticket did not replace the room");
                     }
                     (Ok(RestoreOutcome::Restored(new)), _, None) => {
                         assert!(tombstone.is_none_or(|t| rank > t), "a ticket no newer than the tombstone restored");
                         assert_eq!(new.restored_from(), issued);
                         assert_eq!((new.epoch(), new.root_epoch()), (tk.epoch, tk.root_epoch));
                         assert_eq!(new.newest_ticket(), rank);
-                        live = Some(Live { room: new, from: rank });
+                        live = Some(Live { room: new, newest: rank, back_at: clock });
                     }
                     (Err(RestoreError::Retired), _, None) => {
                         assert!(tombstone.is_some_and(|t| rank <= t), "a ticket was refused with no tombstone against it");
@@ -308,7 +329,7 @@ fn restores(input: &mut Input<'_>) {
                             Ok(RestoreOutcome::AlreadyLive) => "AlreadyLive".to_string(),
                             Err(e) => format!("{e:?}"),
                         },
-                        l.as_ref().map(|l| l.from),
+                        l.as_ref().map(|l| l.newest),
                     ),
                 }
             }
@@ -318,9 +339,41 @@ fn restores(input: &mut Input<'_>) {
                     let done = block_on(runa_server::surtr::purge::purge_room(&reg, &l.room, "fuzz"));
                     assert!(done, "the registry's own room was not purged");
                     assert!(reg.get(&ROOM_ID).is_none());
-                    tombstone = Some(l.from);
+                    tombstone = Some(l.newest);
                 }
             }
+            3 => {
+                // Whoever is alone in the live room changes its link.
+                let Some(l) = live.as_mut() else { continue };
+                let (tx, _rx) = tokio::sync::mpsc::channel(8);
+                let key = vec![7u8; 32];
+                let kx = Some(PeerKx { pubkey: vec![4; 65], sig: vec![1; 64] });
+                let me = l.room.add_peer(Some(key.clone()), kx, PeerTx::new(tx, 1 << 20)).expect("an empty room takes a peer").peer_id;
+                let young = clock - l.back_at < CARRY_OVER;
+                assert_eq!(l.room.note_evict_request(me), !young, "a request {:?} after the restore", clock - l.back_at);
+                links = links.wrapping_add(1);
+                let rr = ReRoot {
+                    at_epoch: l.room.epoch(),
+                    root: l.room.root_epoch(),
+                    target: None,
+                    voters: vec![(me, key)],
+                    verifier: hash_auth_key(&[links; 32]),
+                    salt: [links; 16],
+                    config_blob: None,
+                };
+                let frame = runa_server::bytes::Bytes::from(vec![0u8; 40]);
+                let done = l.room.commit_eviction(&rr, t0 + clock, &frame, me, &frame, &frame, Some(&KEY));
+                if young {
+                    assert_eq!(done, Err(Refusal::CarriedOver));
+                    assert_eq!(l.room.newest_ticket(), l.newest, "a room outranked its ticket in its first minute");
+                } else {
+                    assert!(done.is_ok(), "{done:?}");
+                    assert!(l.room.newest_ticket() >= l.newest);
+                    l.newest = l.room.newest_ticket();
+                }
+                l.room.remove_peer(&me);
+            }
+            4 => clock += Duration::from_millis(u64::from(input.byte()) * 500),
             _ => {
                 // Something still holding a replaced room purges it.
                 if !old.is_empty() {
@@ -332,10 +385,11 @@ fn restores(input: &mut Input<'_>) {
                     assert_eq!(before.is_some(), after.is_some());
                     if let (Some(b), Some(a)) = (before, after) {
                         assert!(Arc::ptr_eq(&a, &b), "purging a replaced room changed the registry");
-                        assert_eq!(a.current_state(), RoomState::Active);
+                        assert!(matches!(a.current_state(), RoomState::Active | RoomState::Draining));
                     }
                 }
             }
         }
     }
+    fuzz_clock::set(None);
 }

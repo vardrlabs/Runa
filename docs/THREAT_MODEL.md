@@ -153,29 +153,39 @@ waits for an ack from every connection the latest shred request reached, and
 it does not wait for someone who arrived after it, because they never saw the
 vote. If any of those connections has gone, whether by a reload, a network
 blip or someone leaving, or if anyone left in the 30 seconds before the
-request or kept being turned away from the full room since, it waits for everyone connected instead, so a member who reloads or
-drops cannot be left out of a vote. A purge that would complete less than 30
-seconds after someone left without acking waits until that is 30 seconds old,
-and then needs everyone connected, so a member cannot make the server drop the
-others and ack before they are back. A member the server drops counts as
-leaving until its connection has actually closed, which the server does at
-once, so a slow link that takes a long time to close does not eat into those
-30 seconds. The server cannot read a request, so
-three edges remain. A member alone in the room when it sends a request, with
-nobody having left in the 30 seconds before or kept being turned away from
-the full room since, can purge the room alone for the
+request or kept being turned away from the full room since, it waits for
+everyone connected instead, so a member who reloads or drops cannot be left
+out of a vote. It asks that again when the last ack arrives: when no request
+says who the vote reached, everyone connected at that moment has to have
+acked, so one member cannot ack from one tab while the others are out for a
+moment and from a second tab once they are back. The price is that someone who
+arrives between those acks keeps the room open. A purge that would complete
+less than 30 seconds after someone left without acking waits until that is 30
+seconds old, and then needs everyone connected, so a member cannot make the
+server drop the others and ack before they are back. A member the server drops
+counts as leaving until its connection has actually closed, which the server
+does at once, so a slow link that takes a long time to close does not eat into
+those 30 seconds. A restart puts everyone out at once, so for the first minute
+after a ticket brings a room back the server treats everyone as having just
+left: a shred agreed in that minute ends the server's copy when the minute is
+over, and only if everyone connected by then has agreed. Otherwise the first
+member back could end the room before the others had reconnected. Someone who
+takes longer than that minute to come back is not waited for. The server
+cannot read a request, so three edges remain. A member alone in the room when
+it sends a request, with nobody having left in the 30 seconds before or kept
+being turned away from the full room since, can purge the room alone for the
 next three minutes, even if others join in that time; after three minutes the
 request no longer counts. Someone who can keep the others out for longer than
 30 seconds, by using up the connections their address or the whole server may
 hold, can purge without them. Filling the room's own slots does not do it:
 pushing someone out counts as someone leaving, and while they keep being
 turned away because the room is full, the purge keeps waiting. Someone turned
-away from a full room when nobody has left holds nothing back. And anyone with the link can keep a room open
-that everyone else voted to shred, by sending a request of their own during
-the vote, as a member present at the vote can by approving and never
-acknowledging. The others' pages wipe and the server's copy stays. That copy
-is readable only with the link the person already holds, but it outlives the
-promise that the room is gone.
+away from a full room when nobody has left holds nothing back. And anyone with
+the link can keep a room open that everyone else voted to shred, by sending a
+request of their own during the vote, as a member present at the vote can by
+approving and never acknowledging. The others' pages wipe and the server's
+copy stays. That copy is readable only with the link the person already holds,
+but it outlives the promise that the room is gone.
 
 A tab that was offline while the others shredded the room comes back to a
 refusal that does not say why: a room that was shredded, one that expired, one
@@ -361,7 +371,8 @@ or generated, held to the same strength check as a new room's. Everyone else in
 the room has to approve, any one of them can refuse, and a vote that nobody
 settles fails after a minute. The app always sets a minute and offers no choice;
 two minutes is the longest the protocol allows. The server checks this too: it
-applies the change only when everyone the request was put to has approved. Once
+applies the change only with an approval from everyone the request was put to
+who is still connected, each of whom has answered since it was asked. Once
 everyone has approved, each member receives the new link or passphrase sealed to
 them alone, the server replaces what it checks a JOIN against, and the room's
 key starts again from the new link or passphrase. Changing the link is the same
@@ -484,6 +495,19 @@ What that buys, exactly:
   seconds, change the link with their own approval alone, and everyone who
   arrived since would be left out. That is no more than a member can already do
   to a room by breaking its key.
+- **The server cannot read a vote, so it cannot tell a refusal from an
+  approval, or which request a vote answers.** It sees that a vote passed, and
+  the approval itself is a signature the person who asked collects. If one
+  member approves, another refuses and then leaves, the person who asked can
+  still send the change within 150 seconds of asking. After that they have to
+  ask again, and then everyone has to answer again (audit MP-3, December
+  2026). The server can't tell what that answer was to, so a member who
+  answers anything at all after the new request makes an approval they gave
+  earlier usable again, as long as neither their connection nor the room's
+  link has changed. The members' own pages refuse a change like that and say
+  a key change was refused, because its votes don't cover everyone its request
+  needed. They keep the text they have, and the person who sent the change
+  ends up alone under the new link.
 - **A copy of someone's signing key counts as them.** A JOIN carries no proof
   that the connection holds the private half of the signing key it presents,
   so the server treats a connection that presents a copy of someone's public
@@ -496,6 +520,10 @@ What that buys, exactly:
   can be the one it receives.
 - **In a room of two, either person can remove the other.** Whichever change
   reaches the server first wins.
+- **Nobody can be removed in the first minute after a restart**, and the link
+  cannot change then either, so that whoever happens to be back first cannot
+  decide for the members still on their way. Ask again once the minute is
+  over.
 - **The room's fingerprint changes.** Anyone who compared it before should
   compare the new one.
 
@@ -795,9 +823,13 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   and Argon2id parameters, so for a shared room it also lets whoever holds it
   guess the passphrase offline, at Argon2id's cost per guess, where guessing
   online is held to a few tries a minute. A passphrase of the strength the
-  page asks for still holds against that, and only members are handed
-  tickets, which their pages keep in memory and send only to the server they
-  came from, but a weak passphrase does not.
+  page asks for still holds against that, and only people in the room are
+  handed tickets, which their pages keep in memory and send only to the
+  server they came from, but a weak passphrase does not. After a removal or a
+  change of passphrase only the people who approved it get the ticket for the
+  new one. Someone who joined during that vote with the old passphrase, and
+  stays connected without the new one until the server next stops, is still
+  handed a ticket then, like everyone in the room.
 - **It cannot undo a shred, except across two restarts inside ten minutes,
   and then only as an empty room.** Tickets are issued when the process
   stops, only for rooms still alive at that moment, so a room shredded before
@@ -813,6 +845,8 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   or passphrase. Nothing that was written comes back, since the server never
   held anything it could read, but the old link opens a room again. Closing
   this would take writing tombstones to disk, and the server writes nothing.
+  If the shared name had been used for a new room by then, the new room still
+  comes back under it: its ticket is the later one, and ends the old room.
   A room brought back from a ticket that removes someone or changes its link
   within ten minutes also hands its members a ticket at that moment (next
   point), and that ticket can bring the room back the same way if the process
@@ -821,20 +855,28 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   ticket replaces it when a ticket from a later stop arrives: the room takes
   the later ticket's way in, settings and epochs, and every connection that
   joined under the older one is closed and has to join again with what it
-  holds. A ticket from the same stop or an earlier one changes nothing. A
-  page presents a ticket it was handed before it joins again, so a member
-  from the later stop replaces the room even when the older ticket's way in
-  would still let them in. A person removed from a room (amendment K) may
-  still hold a ticket from before the removal, from the restart that brought
-  the room back. So when a removal or a link change lands in a room that has
-  had a ticket in the last ten minutes, the server hands everyone who stayed a
-  ticket for the room's new state at once, newer than any the room had
-  before, crash or no crash (audit T1, December 2026). Before that fix, a
-  crash after the removal left the removed person's ticket the newest one: it
-  brought the room back under their old passphrase for the room's whole life,
-  and members who missed the removal, who still hold only the old link, were
-  let in and their pages sent the room their whole copy, which the removed
-  person could read. What remains is the time between the removed person
+  holds. A ticket from the same stop or an earlier one changes nothing. A page
+  presents a ticket it was handed before it joins again, so a member from the
+  later stop replaces the room even when the older ticket's way in would still
+  let them in. A person removed from a room (amendment K) may still hold a
+  ticket from before the removal, from the restart that brought the room back.
+  So when a removal or a link change lands in a room that has had a ticket in
+  the last ten minutes, the server hands everyone who approved it a ticket for
+  the room's new state at once, newer than any the room had before, crash or
+  no crash (audit T1, December 2026). Before that fix, a crash after the
+  removal left the removed person's ticket the newest one: it brought the room
+  back under their old passphrase for the room's whole life, and members who
+  missed the removal, who still hold only the old link, were let in and their
+  pages sent the room their whole copy, which the removed person could read.
+  The removed person could also present their old ticket first, join alone and
+  change the link on their own vote, which made the server hand them a ticket
+  newer than everyone else's (audit MR-1, December 2026). A room brought back
+  by a ticket now takes no removal and no link change for its first minute, so
+  a member who stayed and is back within it still replaces the room. The cost
+  is that nobody can remove anyone or change the link in the first minute
+  after a restart. A request made then reaches nobody, and the page of the
+  person who asked says only that not everyone answered or that the server did
+  not take the change. What remains is the time between the removed person
   presenting their old ticket on the next process and the first member who
   stayed presenting theirs. A page presents its ticket on its next reconnect,
   and pages back off up to 15 seconds (plus jitter) while the server is down,
@@ -844,22 +886,25 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   reconnects in that time joins the removed person's room, and their page
   sends it everything it has, which the removed person can read until the
   newer ticket replaces the room (in that run, 6 of 12 times). If no member
-  who stayed reconnects within ten minutes of the change, the removed
-  person's room stands under the old way in, and the others need a new room.
-  If that room is still standing when the server stops a third time,
-  the removed person is handed a ticket from that stop, newer than everyone
-  else's, and theirs wins from then on; that takes three restarts inside ten
-  minutes with nobody from the second stop presenting in between. Tickets are
-  ordered by the server's clock in whole seconds, so two stops within the
-  same second count as one; tickets one process issues for one room are
-  always strictly ordered, by a count within the second. If the clock steps
-  backwards between two stops (a time correction, or a virtual machine
-  restored or moved), the earlier stop's tickets rank as the newer ones and
-  win, and a ticket stamped up to 60 seconds in the future is still
-  accepted, to allow for small clock differences. A clock that steps
-  backwards within one process does not let a held ticket bring back a room
-  shredded there: the process keeps the room's tombstone until its clock is
-  past the expiry of every ticket the tombstone refuses.
+  who stayed is back within a minute of the removed person bringing the room
+  back, the removed person, alone in it, can change its link, and from then on
+  their room outranks everyone else's ticket. The others need a new room, as
+  they do if nobody who stayed reconnects within ten minutes of the change and
+  the removed person's room stands under the old way in. If that room is still
+  standing when the server stops a third time, the removed person is handed a
+  ticket from that stop, newer than everyone else's, and theirs wins from then
+  on; that takes three restarts inside ten minutes with nobody from the second
+  stop presenting in between. Tickets are ordered by the server's clock in
+  whole seconds, so two stops within the same second count as one; tickets one
+  process issues for one room are always strictly ordered, by a count within
+  the second. If the clock steps backwards between two stops (a time
+  correction, or a virtual machine restored or moved), the earlier stop's
+  tickets rank as the newer ones and win, and a ticket stamped up to 60
+  seconds in the future is still accepted, to allow for small clock
+  differences. A clock that steps backwards within one process does not let a
+  held ticket bring back a room shredded there: the process keeps the room's
+  tombstone until its clock is past the expiry of every ticket the tombstone
+  refuses.
 - **A shared room's name is held for its members for a minute.** Someone who
   knows a shared room's name could create it on the new process before the
   members' pages, which back off while the server is down, presented their
