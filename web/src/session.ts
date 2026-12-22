@@ -999,7 +999,14 @@ export class Session {
     return true;
   }
 
+  /// Which JOIN_ACK is the latest. An earlier one still being worked through
+  /// when it came is dropped, or it would put back what that connection knew.
+  private joinSeq = 0;
+  /// Members the server no longer listed at a join, not yet reported as gone.
+  private departedAtJoin: RosterEntry[] = [];
+
   private async handleJoinAck(ack: JoinAck): Promise<void> {
+    const seq = ++this.joinSeq;
     this.events.onConnectionRefused(null);
     this.ackSent = false;
     if (this.missingSince !== null) {
@@ -1059,6 +1066,7 @@ export class Session {
     // left while it was disconnected and no PEER_LEAVE could be delivered.
     const rosterBefore = [...this.internals.roster.values()];
     replaceRoster(this.internals.roster, ack.roster);
+    this.departedAtJoin.push(...departedMembers(rosterBefore, [...this.internals.roster.values()]));
     for (const r of ack.roster) this.noteRosterSeen(r.peer_id);
     this.events.onPeersChanged(this.internals.roster.size);
 
@@ -1074,6 +1082,9 @@ export class Session {
     // level, so a server cannot strip it to have a highest-security room's
     // key written into the tab's saved state.
     const opened = ack.config_blob ? await this.decryptConfigBlob(ack.config_blob) : null;
+    // The connection dropped and joined again during that: the later JOIN_ACK
+    // is the one that counts, for this and everything below.
+    if (this.destroyed || seq !== this.joinSeq) return;
     // On a reconnect the sealed config this page already holds stands in for
     // one the server leaves out or that does not open, and the server's word
     // is checked against it. Through 0.5.5 such a join took the server's
@@ -1142,13 +1153,16 @@ export class Session {
     // Members who left while this tab was away count as departures, the same
     // as a PEER_LEAVE it saw (amendment J), and an open vote they were part
     // of fails as voter-left now rather than at its deadline (amendment K).
-    for (const gone of departedMembers(rosterBefore, [...this.internals.roster.values()])) {
+    // Those of a join this one overtook are still to be said, unless they are
+    // back.
+    for (const gone of departedMembers(this.departedAtJoin.splice(0), [...this.internals.roster.values()])) {
       this.coordinator.memberLeft(gone);
       void this.evict?.memberLeft(gone);
     }
     // A JOIN_ACK without root_epoch comes from a server that predates
     // amendment J: it never advances a room, so no step is sent or followed.
     await this.coordinator.joined(typeof ack.epoch === "number" ? ack.epoch : 0, ack.root_epoch !== undefined);
+    if (this.destroyed || seq !== this.joinSeq) return;
     // A tab that comes back already holding the keys says hello at once: the
     // members would otherwise each hand it the keys in turn until its next
     // heartbeat. One still waiting for keys says it when they arrive.
@@ -1201,7 +1215,9 @@ export class Session {
     }
 
     this.events.onPeersChanged(this.internals.roster.size);
-    this.events.onTemper("SECURE");
+    // The connection may have gone during the awaits above, and the page has
+    // been told so.
+    if (this.socket.isConnected) this.events.onTemper("SECURE");
     // SECURE must not hide an alarm the coordinator raised a moment ago.
     if (this.keyStatus.alarming()) this.events.onTemper("WATCH");
     this.events.onJoinAck(ack);

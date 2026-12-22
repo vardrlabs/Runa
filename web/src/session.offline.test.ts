@@ -560,3 +560,57 @@ describe("an idle room's clock (audit A3)", () => {
     expect(seen.wiped).toBe(0);
   });
 });
+
+describe("two joins close together", () => {
+  it("the later JOIN_ACK counts, however long the earlier one takes", async () => {
+    const { session, seen } = await open();
+    const s = session as unknown as { decryptConfigBlob(b: string): Promise<unknown>; expiry: { kind: string; windowMs: number }; sealed: { level: string } };
+    const cfg = (secs: number, level: string) => ({ ttl: { kind: "idle-peers", secs }, level, ceilingOptout: false });
+    let release: (v: unknown) => void = () => {};
+    s.decryptConfigBlob = (b) => (b === "slow" ? new Promise((r) => (release = r)) : Promise.resolve(cfg(9_000, "everyday")));
+    const slow = lastWS();
+    void join(session, [], { ttl: { kind: "idle-peers", secs: 5_000 }, config_blob: "slow" }).catch(() => {});
+    await sleep(20);
+    slow.serverClose(1006);
+    await waitFor(() => expect(FakeWS.all.length).toBe(2));
+    const ws = await join(session, [], { ttl: { kind: "idle-peers", secs: 9_000 }, config_blob: "quick" }, OTHER);
+    const syncs = types(ws).filter((t) => t === FT.DOC_SYNC_REQ).length;
+    release(cfg(5_000, "highest"));
+    await settle();
+    expect(s.expiry.windowMs).toBe(9_000_000);
+    expect(s.sealed.level).toBe("everyday");
+    expect(session.securityLevel).toBe("everyday");
+    expect(types(ws).filter((t) => t === FT.DOC_SYNC_REQ)).toHaveLength(syncs);
+    expect(seen.tempers.filter((t) => t === "SECURE")).toHaveLength(1);
+  });
+
+  it("someone who left before the overtaken one is still counted as gone", async () => {
+    const { session, contentKey } = await open();
+    const bob = await other(session, contentKey);
+    await join(session, [bob]);
+    const s = session as unknown as { decryptConfigBlob(b: string): Promise<unknown>; coordinator: { memberLeft(e: RosterEntry): void } };
+    const left: string[] = [];
+    const real = s.coordinator.memberLeft.bind(s.coordinator);
+    s.coordinator.memberLeft = (e) => {
+      left.push(toB64(e.pubkey!));
+      real(e);
+    };
+    s.decryptConfigBlob = (b) => (b === "slow" ? new Promise(() => {}) : Promise.resolve(null));
+    lastWS().serverClose(1006);
+    await waitFor(() => expect(FakeWS.all.length).toBe(2));
+    void join(session, [], { config_blob: "slow" }, OTHER).catch(() => {});
+    await sleep(20);
+    lastWS().serverClose(1006);
+    await waitFor(() => expect(FakeWS.all.length).toBe(3));
+    await join(session, [], {}, new Uint8Array(16).fill(0x33));
+    expect(left).toEqual([bob.entry.pubkey]);
+  });
+
+  it("does not say the room is secure once the connection has gone again", async () => {
+    const { session, seen } = await open();
+    void join(session).catch(() => {});
+    lastWS().serverClose(1006);
+    await settle();
+    expect(seen.tempers.at(-1)).toBe("COLD");
+  });
+});
