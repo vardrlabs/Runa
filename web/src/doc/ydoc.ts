@@ -1,6 +1,6 @@
 import * as Y from "yjs";
 import { LogCursor } from "./cursor";
-import { checkUpdate, DOCUMENT_TEXT } from "./update-check";
+import { checkUpdate, DOCUMENT_TEXT, runsAhead } from "./update-check";
 
 export interface TransportLike {
   sendUpdate(plaintext: Uint8Array): Promise<void>;
@@ -221,10 +221,17 @@ export class RunaDoc {
   /// and has then changed nothing.
   applyRemote(wrapped: Uint8Array): void {
     const update = unwrapLengthPrefix(wrapped);
-    checkUpdate(update);
+    const contents = checkUpdate(update);
+    const { clientID, store } = this.ydoc;
+    // Someone else writing under this tab's number, or deleting what it has
+    // not written yet. The others hold on to that until this tab gets there,
+    // and would then hide what was typed. Yjs only takes a new number when
+    // the entries reach this tab's own count.
+    const ahead = runsAhead(contents, clientID, Y.getState(store, clientID));
     this.applyingRemote = true;
     try {
       Y.applyUpdate(this.ydoc, update, "remote");
+      if (ahead) this.ydoc.clientID = new Y.Doc().clientID;
     } finally {
       this.applyingRemote = false;
     }
@@ -267,8 +274,9 @@ export class RunaDoc {
   /// Returns whether the snapshot was sent. `offered` as in
   /// `RunaSocket.sendSnapshot`.
   async createSnapshot(logLen: bigint, offered = false): Promise<boolean> {
-    const state = Y.encodeStateAsUpdate(this.ydoc);
+    let state: Uint8Array;
     try {
+      state = Y.encodeStateAsUpdate(this.ydoc);
       await this.opts.transport.sendSnapshot(wrapWithLengthAndPad(state), logLen, offered);
     } catch {
       // The server rejects snapshots from anyone but the elected peer. Moving

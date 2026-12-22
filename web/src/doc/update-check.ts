@@ -22,10 +22,16 @@ export const DOCUMENT_TEXT = "content";
 /// same parent on every tab but their own. Each made edits land on the wrong
 /// characters or not arrive, in ways that were found one after another. With
 /// everything in one text there is nothing for them to rest on.
-export function checkUpdate(update: Uint8Array): void {
+///
+/// Numbers matter as much as kinds. What Yjs cannot take in yet it parks, as
+/// differences from one entry to the next, and passes on in every snapshot. A
+/// number too large to count, or deletions out of order, cannot be read back
+/// from there, by this tab or by whoever gets its snapshot.
+export function checkUpdate(update: Uint8Array): Contents {
   const { structs, ds } = Y.decodeUpdate(update);
   for (const struct of structs) {
     const { client, clock } = struct.id;
+    checkNumber(client);
     checkRange(clock, struct.length);
     // A gap, where a merged update leaves out what it does not have.
     if (struct instanceof Y.Skip) continue;
@@ -33,14 +39,33 @@ export function checkUpdate(update: Uint8Array): void {
     // Yjs waits for entries it does not have yet, except by the same author,
     // where it takes for granted that an entry builds on earlier ones.
     for (const on of [struct.origin, struct.rightOrigin]) {
-      if (on && on.client === client && on.clock >= clock) {
-        throw new Error("an entry builds on one that comes after it");
-      }
+      if (!on) continue;
+      checkNumber(on.client);
+      checkNumber(on.clock);
+      if (on.client === client && on.clock >= clock) throw new Error("an entry builds on one that comes after it");
     }
   }
-  for (const ranges of ds.clients.values()) {
-    for (const { clock, len } of ranges) checkRange(clock, len);
+  for (const [client, ranges] of ds.clients) {
+    checkNumber(client);
+    let end = 0;
+    for (const { clock, len } of ranges) {
+      checkRange(clock, len);
+      if (clock < end) throw new Error("deletions out of order");
+      end = clock + len;
+    }
   }
+  return { structs, ds };
+}
+
+type Contents = ReturnType<typeof Y.decodeUpdate>;
+
+/// Whether an update says anything about what `client` writes from `clock` on.
+/// Nobody can know of that before the tab itself has written it.
+export function runsAhead({ structs, ds }: Contents, client: number, clock: number): boolean {
+  return (
+    structs.some(({ id, length }) => id.client === client && id.clock + length > clock) ||
+    (ds.clients.get(client) ?? []).some((range) => range.clock + range.len > clock)
+  );
 }
 
 /// Text of the document, or the mark it left. An entry names its parent only
@@ -55,5 +80,10 @@ function isPlain({ content, parent, parentSub }: Y.Item): boolean {
 }
 
 function checkRange(clock: number, len: number): void {
-  if (len < 1 || !Number.isSafeInteger(clock + len)) throw new Error("an entry has no length, or none that can be counted");
+  checkNumber(clock + len);
+  if (len < 1) throw new Error("an entry has no length");
+}
+
+function checkNumber(n: number): void {
+  if (!Number.isSafeInteger(n)) throw new Error("a number too large to count with");
 }

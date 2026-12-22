@@ -52,6 +52,13 @@ const UNREADABLE: [string, number[]][] = [
   ["an entry that follows itself", [1, 1, 7, 0, 132, 7, 0, 1, 120, 0]],
   ["an entry that comes before a later one of its author", [1, 1, 7, 0, 68, 7, 3, 1, 120, 0]],
   ["an entry inside a later one of its author", [1, 1, 7, 0, 4, 0, 7, 5, 1, 120, 0]],
+  ["deletions out of order", [0, 1, 9, 2, 254, 255, 255, 255, 255, 255, 255, 15, 1, 5, 1]],
+  ["deletions out of order, in two lists", [0, 2, 9, 1, 254, 255, 255, 255, 255, 255, 255, 15, 1, 9, 1, 5, 1]],
+  ["deletions that overlap", [0, 1, 9, 2, 5, 3, 7, 1]],
+  ["a left neighbour past what can be counted", [1, 1, 7, 0, 132, 9, 128, 128, 128, 128, 128, 128, 128, 48, 1, 120, 0]],
+  ["a right neighbour past what can be counted", [1, 1, 7, 0, 68, 9, 128, 128, 128, 128, 128, 128, 128, 48, 1, 120, 0]],
+  ["a neighbour by an author past what can be counted", [1, 1, 7, 0, 132, 128, 128, 128, 128, 128, 128, 128, 48, 9, 1, 120, 0]],
+  ["an author past what can be counted", [1, 1, 128, 128, 128, 128, 128, 128, 128, 48, 0, 4, ...TEXT, 1, 120, 0]],
   ["one that ends early", [1, 1, 7, 0, 4, ...TEXT, 1, 120, 1, 7]],
   ["a kind of entry there is not", [1, 1, 7, 0, 31, 0]],
 ];
@@ -116,6 +123,42 @@ describe("an update Yjs cannot take in, or RÚNA never writes", () => {
   });
 });
 
+describe("a member who writes under this tab's number, ahead of it", () => {
+  // Parked by Yjs until this tab gets there, on every tab but this one. All
+  // that was typed from then on was hidden from the others.
+  const varint = (n: number): number[] => (n > 127 ? [128 | n % 128, ...varint(Math.floor(n / 128))] : [n]);
+
+  it.each([
+    ["deletes what it has not written yet", (id: number, clock: number) => [0, 1, ...varint(id), 1, ...varint(clock), 100]],
+    ["and does so from a place further on", (id: number, clock: number) => [0, 1, ...varint(id), 1, ...varint(clock + 3), 100]],
+    ["puts an entry in its way", (id: number, clock: number) => [1, 1, ...varint(id), ...varint(clock + 1), 1, ...TEXT, ...varint(2 ** 40), 0]],
+  ])("%s: what it types next still reaches the others", async (_name, bytes) => {
+    const a = member();
+    await a.type("hello");
+    const b = member(a.sent[0]);
+    const evil = Uint8Array.from(bytes(a.doc.ydoc.clientID, 5));
+    a.take(evil);
+    b.take(evil);
+    for (const word of [" one", " two", " three"]) await a.type(word);
+    for (const u of a.sent.slice(1)) b.doc.applyRemote(u);
+    expect(b.doc.value).toBe("hello one two three");
+    expect(a.doc.value).toBe("hello one two three");
+  });
+
+  it("keeps its number for what everyone else sends", async () => {
+    const a = member();
+    await a.type("hello");
+    const b = member(a.sent[0]);
+    const number = a.doc.ydoc.clientID;
+    b.doc.ydoc.transact(() => b.doc.text.delete(1, 3), "local");
+    await b.type("!");
+    for (const u of b.sent) a.doc.applyRemote(u);
+    a.take(Y.encodeStateAsUpdate(b.doc.ydoc));
+    expect(a.doc.value).toBe("ho!");
+    expect(a.doc.ydoc.clientID).toBe(number);
+  });
+});
+
 describe("what members really send", () => {
   it("is never refused: edits, undone and not, merged, cut out and with gaps", () => {
     let state = 5;
@@ -133,6 +176,8 @@ describe("what members really send", () => {
         else if (act < 5) t.delete(at, Math.min(r(6), t.length - at));
         else Y.applyUpdate(d, Y.encodeStateAsUpdate(docs[r(2)]), "remote");
       }
+      // Nothing at all, which a tab with an empty copy sends.
+      checkUpdate(Y.encodeStateAsUpdate(new Y.Doc()));
       for (const u of updates) checkUpdate(u);
       for (const d of docs) checkUpdate(Y.encodeStateAsUpdate(d));
       checkUpdate(Y.mergeUpdates(updates));

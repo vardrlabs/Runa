@@ -6,7 +6,7 @@ section, so this file is not documentation of the release, it is part of it.
 
 ## 0.6.1
 
-**Reload every open tab after this upgrade.** The two security fixes are in the
+**Reload every open tab after this upgrade.** The security fixes are in the
 page, so a tab that was opened on 0.6.0 goes on without them until it is
 reloaded. Rooms carry over this time: people see the restart countdown and their
 tabs join again by themselves. Wait until the room is back, then reload. In a
@@ -27,8 +27,10 @@ a new room.
   same happened to them. It took a member with a changed client and ten bytes,
   and it is in every release from 0.2.0-rc.2 to 0.6.0. The library that merges
   edits took such an update in halfway and then stopped reporting changes for
-  good. RÚNA now reads the whole of every update before it touches the document,
-  and drops one that can't be taken in completely.
+  good. Two others like it could stop the room's history from being saved for
+  newcomers and from being filled in again after a restart. RÚNA now reads the
+  whole of every update before it touches the document, and drops one that is
+  damaged or that the library would stumble over.
 - **A room's document now takes in plain text and nothing else.** The same
   library can also carry objects, formatting and nested documents, which RÚNA
   never writes, and a member with a changed client could send them anyway. 0.6.0
@@ -37,6 +39,10 @@ a new room.
   land on the wrong characters: in my test, deleting "and " from "100 and not
   200" left "100 and n00". Such content is now dropped before it gets into the
   document.
+- **A member could hide what you were about to type.** Your tab writes under a
+  number, and a changed client could delete that number's next characters before
+  you had typed them. Your text then showed on your screen and on nobody else's.
+  Your tab now takes a new number as soon as such an update reaches it.
 
 ### Fixed
 
