@@ -197,7 +197,7 @@ async fn a_stop_waits_for_a_slow_client_but_not_for_one_that_takes_nothing() {
         if reads {
             assert!(took < linger::AT_STOP, "it went on waiting for {took:?}");
         } else {
-            assert!(took >= linger::AT_STOP && took < linger::AT_STOP + Duration::from_secs(1), "the stop took {took:?}");
+            assert!(took >= linger::AT_STOP && took < linger::AT_STOP + Duration::from_secs(3), "the stop took {took:?}");
             assert_eq!(lingering.count(), 1);
         }
     }

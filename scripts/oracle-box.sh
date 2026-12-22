@@ -122,7 +122,7 @@ stage_bundle() {
   sudo mkdir -p "$STAGED"
   sudo tar -xzf "$1" -C "$STAGED" --no-same-owner
   if ! [ -f "$STAGED/dist/index.html" ]; then echo "no index.html in $1" >&2; return 1; fi
-  sudo find "$STAGED/dist" -name '._*' -type f -delete
+  sudo find "$STAGED" -name '._*' -type f -delete
   dist_files "$STAGED" | sudo tee "$STAGED/FILES" >/dev/null
   echo "$2" | sudo tee "$STAGED/BUILD" >/dev/null
   # From the kept copy rather than the live one: when this build is deployed

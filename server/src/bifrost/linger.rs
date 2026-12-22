@@ -37,11 +37,14 @@
 //! of them can end at one moment, as they do at a restart. Past it one is
 //! reset at once, and which one is what keeps a flood from costing anyone
 //! else: it belongs to the client holding the most of these places, and is
-//! the one of theirs that has gone longest without taking a byte. Someone who
-//! fills the places from a few addresses loses their own. Someone with as many
-//! addresses as there are places can push out a member who has stopped
-//! taking bytes for longer than all of theirs have, and that member misses
-//! the frames above. It sees its connection drop and joins again.
+//! the one of theirs that has gone longest without taking a byte. The /64s of
+//! one /48 count as one client in this, and so do all Tor circuits, and inside
+//! such a group the address or circuit that itself holds the most pays.
+//! Someone who fills the places from a few addresses loses their own. Someone
+//! with as many addresses or circuits as there are places can push out a
+//! member who has stopped taking bytes for longer than all of theirs have, and
+//! that member misses the frames above. It sees its connection drop and joins
+//! again.
 
 use std::collections::HashMap;
 use std::io;
@@ -214,7 +217,9 @@ impl Ended {
 /// when it last took a byte: among those of the client holding the most, the
 /// one that has taken nothing for longest. A client's holding is the largest
 /// count among its groups, so the /64s of one /48 hold as one and so do all
-/// Tor circuits, as for websockets.
+/// Tor circuits, as for websockets. That alone would make everyone in such a
+/// group equal, and one circuit could push out another's last frames, so
+/// between those the one with the most of its own (its first group) pays.
 fn first_to_go<'a>(sockets: impl Iterator<Item = (&'a [String], Instant)> + Clone) -> usize {
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for (client, _) in sockets.clone() {
@@ -225,7 +230,10 @@ fn first_to_go<'a>(sockets: impl Iterator<Item = (&'a [String], Instant)> + Clon
     let holding = |client: &[String]| client.iter().map(|g| counts[g.as_str()]).max().unwrap_or(0);
     sockets
         .enumerate()
-        .min_by_key(|(_, (client, took))| (std::cmp::Reverse(holding(client)), *took))
+        .min_by_key(|(_, (client, took))| {
+            let own = client.first().map_or(0, |g| counts[g.as_str()]);
+            (std::cmp::Reverse(holding(client)), std::cmp::Reverse(own), *took)
+        })
         .map_or(0, |(i, _)| i)
 }
 
@@ -315,6 +323,15 @@ mod tests {
         assert_eq!(pick(&[(&["b"], 50), (&["a"], 3), (&["a"], 9), (&["a"], 1)]), 2);
         // Each holds one: the one that has taken nothing for longest.
         assert_eq!(pick(&[(&["a"], 3), (&["b"], 9), (&["c"], 1)]), 1);
+    }
+
+    #[test]
+    fn one_tor_circuit_does_not_push_out_another() {
+        // y has waited longest, and every circuit is in the same group, but x
+        // is the one filling it.
+        let sockets: [(&[&str], u64); 4] =
+            [(&["y", "tor"], 50), (&["x", "tor"], 5), (&["x", "tor"], 6), (&["x", "tor"], 4)];
+        assert_eq!(pick(&sockets), 2);
     }
 
     #[test]

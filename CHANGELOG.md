@@ -820,21 +820,20 @@ under the fixed handover.
   member stops reading, the room drops them within seconds and their place is
   free again. The kernel kept their socket, though, with everything they hadn't
   taken, and went on offering it for five and a half minutes. Someone who
-  joined, stopped reading, got dropped and joined again could pile those up:
-  155 places used that way left 10,850 sockets and 425 MB in the kernel after
-  five minutes, in a test on Linux, still growing and counted by nothing. That
-  memory belongs to every TCP connection on the box, so with the limits a 4 GB
-  machine has, another visitor's page load took up to 12 seconds meanwhile. Now
-  the client gets up to 30 seconds without taking a byte, and two minutes in
-  all, and then the connection is reset, which frees the memory. The same test
-  now holds 8 MB. Someone on a
-  slow link still gets the last thing they were sent, which can be their room's
-  new link or their restart ticket, and a member who was typing when they were
-  closed no longer loses it to a reset. At most as many of these sockets as
-  there are websockets are kept at once, and past that the client holding the
-  most of them loses one of its own. 0.5.6 has the same gap, but a dropped
-  member keeps its place there until the write limit, so it is far slower to
-  use. The quick drop that made it cheap is new in 0.6.0.
+  joined, stopped reading, got dropped and joined again could pile those up: 155
+  places used that way left 10,850 sockets and 425 MB in the kernel after five
+  minutes, in a test on Linux, still growing and counted by nothing. That memory
+  belongs to every TCP connection on the box, so with the limits a 4 GB machine
+  has, another visitor's page load took up to 12 seconds meanwhile. Now the
+  client gets up to 30 seconds without taking a byte, and two minutes in all,
+  and then the connection is reset, which frees the memory. The same test now
+  holds 8 MB. Someone on a slow link still gets the last thing they were sent,
+  which can be their room's new link or their restart ticket, and a member who
+  was typing when they were closed is less likely to lose it to a reset. At most
+  as many of these sockets as there are websockets are kept at once, and past
+  that whoever holds the most of them loses one of their own. 0.5.6 has the same
+  gap, but a dropped member keeps its place there until the write limit, so it
+  is far slower to use. The quick drop that made it cheap is new in 0.6.0.
 - **A held connection could fill the box's TCP memory.** While the room's
   sending budget holds a member's message, the server stops reading that
   connection, and Linux let the sender keep filling the connection's receive
