@@ -14,7 +14,7 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
-function render(peerCount: number, state = "IDLE"): string[] {
+function render(peerCount: number, state = "IDLE", failure: string | null = null): string[] {
   const calls: string[] = [];
   const container = document.createElement("div");
   document.body.appendChild(container);
@@ -26,6 +26,7 @@ function render(peerCount: number, state = "IDLE"): string[] {
         peerCount,
         peers: [],
         state,
+        failure,
         onConfirm: (...args: unknown[]) => calls.push(`confirm with ${args.length}`),
         onCancel: () => calls.push("cancel"),
       }),
@@ -56,6 +57,17 @@ describe("the shred dialog", () => {
     const shred = [...document.querySelectorAll("button")].find((b) => b.textContent === "Shred")!;
     act(() => shred.click());
     expect(calls).toEqual(["confirm with 0"]);
+  });
+
+  it("says why the last try shredded nothing, and no longer promises that confirming destroys the room", () => {
+    render(1, "IDLE", "This tab isn't connected.");
+    expect(dialog().querySelector('[role="alert"]')?.textContent).toBe("This tab isn't connected.");
+    expect(dialog().textContent).not.toContain("destroyed as soon as you confirm");
+  });
+
+  it("does not say that nobody answered when a vote runs out, since some may have", () => {
+    render(3, "EXPIRED");
+    expect(dialog().textContent).toContain("Not everyone answered in time. The room stays.");
   });
 
   it("has no em dash in what it says", () => {

@@ -74,12 +74,18 @@ export class Api {
   /// network error. Without the timeout a request that hung kept the page on
   /// "connecting" until the browser gave up, minutes later.
   async restoreRoom(ticket: string): Promise<"restored" | "retry" | "gone" | "name-taken"> {
-    const res = await fetch(`${this.baseUrl}/api/rooms/restore`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ ticket }),
-      signal: AbortSignal.timeout(RESTORE_TIMEOUT_MS),
-    });
+    const limit = timeLimit(RESTORE_TIMEOUT_MS);
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}/api/rooms/restore`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ticket }),
+        signal: limit.signal,
+      });
+    } finally {
+      limit.done();
+    }
     if (res.status === 200 || res.status === 201) return "restored";
     if (res.status === 409) return "name-taken";
     if (res.status === 400 || res.status === 410) return "gone";
@@ -117,6 +123,15 @@ export class Api {
     if (!res.ok) throw new ApiError("CREATE_FAILED");
     return res.json() as Promise<CreateRoomResponse>;
   }
+}
+
+/// A signal that aborts after `ms`. Browsers that run the rest of the page
+/// may lack `AbortSignal.timeout`; there a timer does it, and `done` clears it.
+function timeLimit(ms: number): { signal: AbortSignal; done(): void } {
+  if (typeof AbortSignal.timeout === "function") return { signal: AbortSignal.timeout(ms), done: () => {} };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  return { signal: controller.signal, done: () => clearTimeout(timer) };
 }
 
 /// A 503 means one of two things, and they call for different advice.

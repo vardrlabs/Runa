@@ -141,6 +141,13 @@ lets extra tabs outvote anyone, because a shred is never decided by counting
 heads. Against whoever runs the server it is enforced by nothing, because they
 are the one telling you who the peers are.
 
+A page wipes itself for a shred only once the server has answered it, so that
+it never says a room is destroyed when the server was not told. A hostile
+operator can use that to keep a page from wiping, by not answering, as they
+could already by not passing on the votes. The page then stays as it was and
+says that the room may still be there. And the answer only shows that the
+server was told: nothing can show that it kept no copy.
+
 The server's half of that is the purge cohort (PROTOCOL.md, amendment A). It
 waits for an ack from every connection the latest shred request reached, and
 it does not wait for someone who arrived after it, because they never saw the
@@ -169,6 +176,13 @@ the vote, as a member present at the vote can by approving and never
 acknowledging. The others' pages wipe and the server's copy stays. That copy
 is readable only with the link the person already holds, but it outlives the
 promise that the room is gone.
+
+A tab that was offline while the others shredded the room comes back to a
+refusal that does not say why: a room that was shredded, one that expired, one
+whose link changed and one a restart has not brought back yet all look the
+same to it. So that a restart does not cost anyone their text, it keeps what
+it holds on screen for about a minute while it asks again, and only then lets
+it go.
 
 Those rules ask who is present, so they hold only if one member cannot push
 another out of the room. From 0.2.0-rc.2 through 0.5.6 one could. The server
@@ -644,14 +658,18 @@ The estimate is a heuristic, not a measurement, and it errs low. It reads
 full-width and other compatibility forms as the ordinary characters (Unicode
 NFKC), for the estimate only, and keeps the lower of that score and the score
 of the passphrase as typed, since NFKC also expands some single characters
-into many; the key is derived from the passphrase exactly as typed. It splits the passphrase into words at spaces and hyphens. A word
+into many; the key is derived from the passphrase exactly as typed. It reads
+the digits of every script as the ASCII ones, for the estimate only too. It splits the passphrase into words at spaces and hyphens. A word
 from the 2048-word list Generate draws from is worth 11 bits, so five
 different ones, which is what Generate makes, score 55 and always pass. A word
 repeated counts once. A word of letters in one case, or with only its first
 letter a capital, is taken to be a dictionary word: nothing under three
 letters, 8 bits at three letters, 10 from four to twelve. Longer than that, it
 is taken to be words typed without spaces: Generate's words where it is made
-of them, and otherwise 1.5 bits a letter, about what English text carries.
+of them, and otherwise 1.5 bits a letter, about what English text carries. A
+run of letters from a script without capitals (Japanese, Chinese, Korean,
+Arabic, Hebrew, Thai, Devanagari and others) is priced the same way by its
+length, wherever it stands in the passphrase.
 Anything else is described as the cheapest run of pieces it can find, each
 priced by what it is: a random character from the classes the passphrase
 uses, a known word (the Generate list, a short list of about 115 common
@@ -697,6 +715,14 @@ What it still cannot see:
   characters, and so are letters from another script that only look like
   Latin ones (a Cyrillic a in Pаssw0rd), which NFKC does not fold.
 - Digits that are well known (3141592653) are scored as random digits.
+- For scripts without capitals it knows no words, no names and no keyboard
+  rows, only how long a run of letters is. Several everyday words in such a
+  script, with spaces between them, pass from about five words of four letters
+  each, as they do in English, and a well-known sentence written without
+  spaces passes from about 34 characters. It also cannot tell that a
+  character of Chinese or Japanese carries more than a letter does, so it
+  refuses random ones that would be strong enough. Through 0.5.6 every such
+  letter counted as a random symbol, and one everyday phrase of ten passed.
 - A word on the Generate list is worth 11 bits wherever it stands, so that
   Generate's own phrases pass however they are joined. Eleven of its words
   are also common password words (password, google, winter, family and

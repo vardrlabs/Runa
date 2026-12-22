@@ -286,6 +286,20 @@ describe("the room's expiry against a server that lies about it", () => {
     expect(after - before).toBeLessThan(1805_000);
   });
 
+  it("an extension the server cut short, or did not grant, is not said to be the whole of what was asked for", async () => {
+    const { seen, ws } = await joinedAbsolute({ ttl: { kind: "absolute", secs: 86_000 }, elapsed_secs: 400 });
+    const extend = (remaining: number) =>
+      ws.deliver(
+        serverFrame(FT.TTL_EXTEND, { added_by: toB64(OTHER), add_secs: 1800, effective_secs: remaining + 400, remaining_secs: remaining, kind: "absolute" }),
+      );
+    extend(86_600);
+    await waitFor(() => expect(seen.shredStates.length).toBe(1));
+    expect(seen.shredStates[0]).toMatch(/^EXTENDED \+10m by /);
+    extend(86_600);
+    await waitFor(() => expect(seen.shredStates.length).toBe(2));
+    expect(seen.shredStates[1]).toBe("This room can't be extended any further.");
+  });
+
   it("an extension after the machine slept is taken, though the page's monotonic clock stopped meanwhile", async () => {
     const { session, seen, ws } = await joinedAbsolute({ ttl: { kind: "absolute", secs: 86_000 }, elapsed_secs: 400 });
     // Two hours of sleep: the wall clock moved, performance.now() did not.

@@ -467,6 +467,10 @@ export class RunaSocket {
   private heartbeat = false;
   private pingSentAt: number | null = null;
   private lastPingAt = 0;
+  /// PINGs sent and answered on this connection, and who is waiting for the
+  /// answer to a particular one (`serverHasRead`).
+  private pings = { sent: 0, answered: 0 };
+  private readWaiters: { ping: number; sentAt: number; done: (read: boolean) => void }[] = [];
   /// When the server last sent anything but HELD on this connection. Any
   /// such frame shows the connection is alive, so a PING is only given up on
   /// once nothing else has arrived for the timeout (HELD stretches it only
@@ -525,6 +529,44 @@ export class RunaSocket {
 
   get isAwaitingKeys(): boolean {
     return this.awaitingKeys;
+  }
+
+  /// Joined, on a connection the browser still calls open. That can be a dead
+  /// one: only `serverHasRead` says that something sent has arrived.
+  get isConnected(): boolean {
+    return this.joined && this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  /// Whether the server has read everything sent on this connection so far.
+  ///
+  /// A frame handed to a connection that has died without the browser
+  /// noticing (a laptop that just woke) vanishes, and nothing says so. The
+  /// server reads a connection's frames in order, so the PONG for a PING sent
+  /// now proves it has read what went before. False when the connection drops
+  /// first, or when no answer comes in the time an ack would be given. A
+  /// server without heartbeats cannot be asked, and is taken at the socket's
+  /// word, as every server was through 0.5.6.
+  serverHasRead(): Promise<boolean> {
+    if (!this.isConnected) return Promise.resolve(false);
+    if (!this.heartbeat) return Promise.resolve(true);
+    if (!this.sendPing()) return Promise.resolve(false);
+    const ping = this.pings.sent;
+    const sentAt = performance.now();
+    return new Promise((done) => this.readWaiters.push({ ping, sentAt, done }));
+  }
+
+  private sendPing(): boolean {
+    if (!this.rawSend(buildJsonFrame(FT.PING, this.opts.roomId, this.epoch, {}))) return false;
+    this.pings.sent += 1;
+    return true;
+  }
+
+  /// Answers everyone waiting on `serverHasRead` whom `which` picks.
+  private settleReads(read: boolean, which: (w: { ping: number; sentAt: number }) => boolean = () => true): void {
+    const due = this.readWaiters.filter(which);
+    if (due.length === 0) return;
+    this.readWaiters = this.readWaiters.filter((w) => !due.includes(w));
+    for (const w of due) w.done(read);
   }
 
   /// Whether a document entry arrived under a key this tab did not hold yet
@@ -825,6 +867,21 @@ export class RunaSocket {
     void this.connect().catch(() => this.scheduleReconnect());
   }
 
+  /// Join again after `ms`, although the last join was refused for good: the
+  /// room may come back (`Session.awaitRoom`). Unlike a socket stopped for
+  /// good, this one goes on queueing what is typed meanwhile.
+  retryIn(ms: number): void {
+    if (this.removed) return;
+    this.closedByUs = false;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    // Holding the timer's place is also what keeps the close that follows
+    // the refusal from starting the usual, faster reconnects.
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.closedByUs) this.resume();
+    }, ms);
+  }
+
   /// Replace everything queued with one update: this client's whole document,
   /// for a room whose log is new. It contains every queued update already, and
   /// the new log has none of what was sent to the old one.
@@ -1070,6 +1127,8 @@ export class RunaSocket {
     }
     if (header.frameType === FT.PONG) {
       this.pingSentAt = null;
+      if (this.pings.answered < this.pings.sent) this.pings.answered += 1;
+      this.settleReads(true, (w) => w.ping <= this.pings.answered);
       try {
         const { roster } = JSON.parse(textDecoder.decode(parsed.body)) as { roster: unknown };
         if (Array.isArray(roster)) this.events.onRoster?.(roster as WireRoster);
@@ -1139,6 +1198,9 @@ export class RunaSocket {
         const { reason } = JSON.parse(textDecoder.decode(parsed.body)) as { reason: string };
         this.closedByUs = true;
         if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+        // The room is over, which is all an ack still waiting to be read
+        // could have asked for.
+        this.settleReads(true);
         this.events.onPurge(reason);
       } catch {
         return;
@@ -1319,12 +1381,16 @@ export class RunaSocket {
       this.abandonConnection();
       return;
     }
+    // An ack answers a frame of ours. Through 0.5.6 one that answered
+    // nothing still had its index counted as taken, so a server could move
+    // this page's place in the log past entries it had never sent, and the
+    // next sync, or a snapshot from here, would have left them out.
+    const entry = this.inflight.shift();
+    if (!entry) return;
     const index = parsed.index;
     // Our own update is in our own document already, so its entry is taken
     // in the moment the server says where it went.
     if (ok && this.indexed && typeof index === "number") this.events.onEntriesTaken?.([index]);
-    const entry = this.inflight.shift();
-    if (!entry) return;
     if (this.inflight[0]) this.inflight[0].oldestAt = performance.now();
     const { item } = entry;
     if (item.refused) return;
@@ -1988,6 +2054,7 @@ export class RunaSocket {
     const beat = this.opts.heartbeatMs ?? HEARTBEAT_MS;
     const gen = this.generation;
     this.pingSentAt = null;
+    this.pings = { sent: 0, answered: 0 };
     this.lastPingAt = performance.now();
     this.lastFrameAt = this.lastPingAt;
     this.lastHeldAt = null;
@@ -1998,6 +2065,9 @@ export class RunaSocket {
       }
       this.aliveNow();
       const now = performance.now();
+      // Judged by their own PING alone: other people's traffic keeps the
+      // connection from being given up, and proves nothing about these.
+      this.settleReads(false, (w) => now - this.deadlineFrom(w.sentAt, w.sentAt) > timeout);
       const oldest = this.inflight[0];
       if (oldest && now - this.deadlineFrom(oldest.sentAt, oldest.oldestAt || oldest.sentAt) > timeout) {
         this.abandonConnection();
@@ -2010,7 +2080,7 @@ export class RunaSocket {
       }
       if (now - this.lastPingAt >= beat) {
         this.lastPingAt = now;
-        if (this.rawSend(buildJsonFrame(FT.PING, this.opts.roomId, this.epoch, {}))) this.pingSentAt = now;
+        if (this.sendPing()) this.pingSentAt = now;
       }
     }, Math.max(25, Math.min(1000, Math.floor(Math.min(timeout, beat) / 4))));
   }
@@ -2018,6 +2088,8 @@ export class RunaSocket {
   private stopLiveness(): void {
     if (this.livenessTimer) clearInterval(this.livenessTimer);
     this.livenessTimer = null;
+    // The connection is gone or being let go, and its answers with it.
+    this.settleReads(false);
   }
 
   async sendAwareness(plaintext: Uint8Array): Promise<void> {
@@ -2027,18 +2099,25 @@ export class RunaSocket {
     this.rawSend(concatBytes(header, envelope));
   }
 
-  async sendShredFrame(frameType: number, plaintext: Uint8Array): Promise<void> {
-    if (!this.canSendDocuments()) return;
+  /// Returns whether it went out, on the connection it was sealed for.
+  async sendShredFrame(frameType: number, plaintext: Uint8Array): Promise<boolean> {
+    if (!this.canSendDocuments()) return false;
+    const gen = this.generation;
     const header = this.ownHeader(frameType);
     const envelope = await this.cipher.encrypt(header, plaintext);
-    this.rawSend(concatBytes(header, envelope));
+    if (gen !== this.generation) return false;
+    return this.rawSend(concatBytes(header, envelope));
   }
 
   /// Returns whether it went out.
   async sendEvictFrame(frameType: number, plaintext: Uint8Array): Promise<boolean> {
     if (!this.canSendDocuments()) return false;
+    const gen = this.generation;
     const header = this.ownHeader(frameType);
     const envelope = await this.cipher.encrypt(header, plaintext);
+    // On a later connection nobody could open it: it is sealed under the
+    // peer id of this one.
+    if (gen !== this.generation) return false;
     return this.rawSend(concatBytes(header, envelope));
   }
 
@@ -2081,12 +2160,14 @@ export class RunaSocket {
     );
   }
 
-  sendTtlExtend(addSecs: number): void {
-    this.rawSend(buildJsonFrame(FT.TTL_EXTEND, this.opts.roomId, this.epoch, { add_secs: addSecs }));
+  /// Returns whether it went out.
+  sendTtlExtend(addSecs: number): boolean {
+    return this.isConnected && this.rawSend(buildJsonFrame(FT.TTL_EXTEND, this.opts.roomId, this.epoch, { add_secs: addSecs }));
   }
 
-  sendPurgeAck(requestId: string): void {
-    this.rawSend(buildJsonFrame(FT.PURGE_ACK, this.opts.roomId, this.epoch, { request_id: requestId }));
+  /// Returns whether it went out. `serverHasRead` says whether it arrived.
+  sendPurgeAck(requestId: string): boolean {
+    return this.isConnected && this.rawSend(buildJsonFrame(FT.PURGE_ACK, this.opts.roomId, this.epoch, { request_id: requestId }));
   }
 
   /// Returns whether the bytes actually went out.

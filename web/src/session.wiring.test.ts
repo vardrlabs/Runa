@@ -63,7 +63,9 @@ vi.mock("./transport/socket", async (importOriginal) => {
       this.calls.push("sendQueuedOne");
       return true;
     };
-    sendShredFrame = async () => {};
+    isConnected = true;
+    serverHasRead = async () => true;
+    sendShredFrame = async () => true;
     sendEvictFrame = async (ft: number) => {
       this.evictSent.push(ft);
       return true;
@@ -78,8 +80,8 @@ vi.mock("./transport/socket", async (importOriginal) => {
     epochKeyHeader = (epoch: number) => this.frameHeader(frame.FT.EPOCH_KEY, epoch);
     readyForSnapshot = () => false;
     replaceBacklogWith = () => {};
-    sendPurgeAck = () => {};
-    sendTtlExtend = () => {};
+    sendPurgeAck = () => true;
+    sendTtlExtend = () => true;
   }
   return { ...real, RunaSocket };
 });

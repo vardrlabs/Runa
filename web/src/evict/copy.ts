@@ -134,7 +134,8 @@ function failText(reason: string | undefined, way: WayKind | undefined): string 
       return `Another request changed the room's ${wayWord(way)} during the vote, so this one ended. You can ask again.`;
     case "no-echo":
     case "no-commit":
-      return "The server did not take the change, so nothing changed.";
+      // The commit, or the answer to it, may have been lost on the way.
+      return `The server did not confirm the change in time, so nothing has changed here. If it went through after all, the room has a new ${wayWord(way)}. If it didn't, you can ask again.`;
     case "not-sent":
     case "send-failed":
       return "This tab could not send its part of the vote. Nothing changed.";

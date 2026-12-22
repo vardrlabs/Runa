@@ -336,6 +336,9 @@ export interface SessionEvents {
   onTtlMismatch(): void;
   /// This client declined to take part in a shred vote, and why.
   onShredRejected(reason: string): void;
+  /// A shred this person asked for or agreed to did not happen here, and why.
+  /// Nothing was wiped.
+  onShredFailed?(why: ShredFailure): void;
   /// Edits are no longer reaching other people, or soon will not be.
   onHistoryPressure(message: string): void;
   /// Raised with true when this copy is genuinely behind or ahead of an
@@ -344,6 +347,10 @@ export interface SessionEvents {
   /// indistinguishable from one that is always on.
   onDivergence(diverged: boolean): void;
   onRoomUnavailable(code: number): void;
+  /// The server does not know this room any more, though this tab was in it a
+  /// moment ago (true): the tab keeps its text and tries again for about a
+  /// minute, then says `onRoomUnavailable`. False once it is back in.
+  onRoomAwaited?(waiting: boolean): void;
   /// The server stops in this many seconds. With `handover`, the room comes
   /// back on the new process for anyone who keeps it open; without, it ends.
   onServerRestart(inSecs: number, handover: boolean): void;
@@ -400,6 +407,12 @@ export interface SessionEvents {
   onLeftOut?(): void;
 }
 
+/// Why a shred did not happen on this tab (`shredFailureText` has the words):
+/// it was not connected when asked, it holds no key to ask the others with,
+/// the connection went before the server answered its ack, its answer to
+/// someone else's request did not arrive, or that vote was already over.
+export type ShredFailure = "offline" | "no-key" | "unconfirmed" | "answer-not-sent" | "vote-over";
+
 /// What the server said to a restart ticket: the room is back (whoever
 /// brought it back), try again shortly, or it is not coming back.
 export type RestoreResult = "restored" | "retry" | "gone" | "name-taken";
@@ -423,6 +436,16 @@ export interface SessionConfig {
 /// take, a new process still starting, say. The server stops honouring one
 /// after ten minutes anyway.
 const TICKET_PATIENCE_MS = 9 * 60_000;
+
+/// How long a tab that was in a room, and is told on its way back that there
+/// is no such room, keeps its text and goes on asking. After a restart the
+/// room comes back when a member who was handed a ticket presents it, and a
+/// tab that was not handed one (its connection was down, or its own ticket
+/// did not get through) can get there seconds before them.
+const ROOM_GRACE_MS = 60_000;
+/// How often it asks meanwhile. The server takes five tries a minute at one
+/// room and thirty from one address, and a try that finds no room counts.
+const ROOM_RETRY_MS = 15_000;
 
 /// How long a departed peer is still shown as "away" rather than gone. A
 /// phone that locks its screen drops the websocket within seconds, so without
@@ -645,7 +668,13 @@ export class Session {
         onShredFrame: (ft, sender, pt) => void sessionRef?.handleShredFrame(ft, sender, pt),
         onPeerJoin: (entry) => peerJoined(entry, true),
         onPeerLeave: (peerId, reason) => peerLeft(peerId, reason),
-        onPurge: (reason) => events.onPurge(reason),
+        onPurge: (reason) => {
+          // This tab's own shred, answered by the room's end: the wipe that
+          // follows leads to the same page, and clears the tab first.
+          if (sessionRef?.finishing) return;
+          if (sessionRef) sessionRef.roomEnded = true;
+          events.onPurge(reason);
+        },
         onTtlExtended: (remaining, added, addedBy, kind) =>
           sessionRef?.handleTtlExtended(remaining, added, addedBy, kind),
         onError: (code) => {
@@ -671,6 +700,7 @@ export class Session {
           // key is wrong. Discarding the code left the UI on "connecting"
           // while the socket retried forever.
           if (code === 4001 && sessionRef?.carryOver()) return;
+          if (code === 4001 && sessionRef?.awaitRoom()) return;
           if (action === "unavailable") {
             socket.stopReconnecting();
             events.onRoomUnavailable(code);
@@ -842,8 +872,42 @@ export class Session {
     return true;
   }
 
+  /// When the first of a run of refusals came (`awaitRoom`), on
+  /// performance.now().
+  private missingSince: number | null = null;
+  /// The server said the room is over.
+  private roomEnded = false;
+  /// This tab's PURGE_ACK went out, and no join has succeeded since.
+  private ackSent = false;
+
+  /// A join refused with 4001, with no ticket to present, by a server whose
+  /// room this tab was in. The same code answers a shredded room, an expired
+  /// one and one whose link changed, and the tab cannot tell them from one
+  /// that is about to be brought back, so it keeps its text and asks again
+  /// for ROOM_GRACE_MS. Through 0.5.6 it dropped the text at once. False when
+  /// there is nothing to wait for, or no longer.
+  awaitRoom(): boolean {
+    if (this.destroyed || this.removedSaid || this.leftOutSaid) return false;
+    // Never joined: a wrong key or a room that is not there. Ended, or
+    // shredded from here with only the answer lost: it is not coming back.
+    if (!this.internals.myPeerId || this.roomEnded || this.ackSent) return false;
+    const now = performance.now();
+    this.missingSince ??= now;
+    if (now - this.missingSince >= ROOM_GRACE_MS) return false;
+    // Spread a little, so tabs that were refused together do not all ask at
+    // once, and never sooner.
+    this.socket.retryIn(ROOM_RETRY_MS + (crypto.getRandomValues(new Uint32Array(1))[0] % 1_000));
+    this.events.onRoomAwaited?.(true);
+    return true;
+  }
+
   private async handleJoinAck(ack: JoinAck): Promise<void> {
     this.events.onConnectionRefused(null);
+    this.ackSent = false;
+    if (this.missingSince !== null) {
+      this.missingSince = null;
+      this.events.onRoomAwaited?.(false);
+    }
     this.indexed = ack.indexed === true;
     // A new log under the same room id is a room brought back after a
     // restart (amendment I). It holds nothing yet (the server never had
@@ -1460,6 +1524,9 @@ export class Session {
       this.events.onTtlMismatch();
       return;
     }
+    // What it really added, which is less than was asked for once the server
+    // has cut it at the most a room may be extended.
+    let addedMs = addSecs * 1000;
     if (this.expiry.kind === "absolute") {
       const perfNow = performance.now();
       const wallNow = Date.now();
@@ -1470,6 +1537,7 @@ export class Session {
         return;
       }
       const remainingMs = Math.max(claimed, floor);
+      addedMs = Math.min(addedMs, remainingMs - floor);
       this.expiry.deadlinePerfMs = perfNow + remainingMs;
       this.expiry.anchor = { perfAt: perfNow, wallAt: wallNow, remainingMs };
     } else if (this.expiry.kind === "idle") {
@@ -1478,17 +1546,21 @@ export class Session {
         this.events.onTtlMismatch();
         return;
       }
+      addedMs = Math.min(addedMs, claimed - this.expiry.windowMs);
       this.expiry.windowMs = claimed;
       this.refreshActivity();
     }
     this.wiped = false;
-    this.events.onShredState(`EXTENDED +${Math.round(addSecs / 60)}m by ${addedBy.slice(0, 6)}…`);
+    const minutes = Math.round(addedMs / 60_000);
+    this.events.onShredState(
+      minutes > 0 ? `EXTENDED +${minutes}m by ${addedBy.slice(0, 6)}…` : "This room can't be extended any further.",
+    );
   }
 
-  extendExpiry(addSecs = 1800): void {
-    // Fire and wait: the server echoes the authoritative deadline back to
-    // every peer, this one included.
-    this.socket.sendTtlExtend(addSecs);
+  /// Returns whether it was asked for. Then fire and wait: the server echoes
+  /// the authoritative deadline back to every peer, this one included.
+  extendExpiry(addSecs = 1800): boolean {
+    return this.socket.sendTtlExtend(addSecs);
   }
 
   tallySummary(): { approved: number; total: number; waitingOn?: string } {
@@ -1706,15 +1778,17 @@ export class Session {
 
   /// Ask the relay for everything again, on request.
   ///
-  /// Returns nothing useful on purpose. The server allows one replay per
+  /// Returns false only when there was no connection to ask on. The server allows one replay per
   /// connection at a time and drops the rest without a reply. That is correct,
   /// since otherwise a peer could make it clone the whole log at the frame
   /// rate. So a request that arrives during another replay simply does not happen,
   /// and there is no way from here to tell which occurred. The caller must say
   /// it asked, not that it worked.
-  resyncNow(): void {
+  resyncNow(): boolean {
+    if (!this.socket.isConnected) return false;
     this.repairAttemptedAt = Date.now();
     this.doc.resyncFromStart();
+    return true;
   }
 
   ownDocumentHash(): string {
@@ -1945,27 +2019,104 @@ export class Session {
   private async flushPendingPurge(): Promise<void> {
     if (!this.pendingPurge) return;
     this.pendingPurge = null;
-    await this.purgeNow();
+    await this.finishShred();
+  }
+
+  /// Between this tab's PURGE_ACK and the server's answer to it.
+  private finishing = false;
+
+  /// Everyone agreed. The tab wipes itself, and its tombstone says the room
+  /// is destroyed, so first the server has to have read this tab's ack.
+  /// Through 0.5.6 the wipe never looked: someone alone who pressed Shred
+  /// while the connection was down (a laptop just woken, say) was shown the
+  /// tombstone although nothing had left the tab, and the room stayed open to
+  /// anyone with the link.
+  private async finishShred(): Promise<void> {
+    if (this.finishing) return;
+    this.finishing = true;
+    this.machine.beginPurge();
+    let told = false;
+    try {
+      this.ackSent = this.socket.sendPurgeAck("consensus");
+      told = this.ackSent && (await this.socket.serverHasRead());
+    } finally {
+      this.finishing = false;
+    }
+    // The page was closed, or its own expiry wiped it, meanwhile.
+    if (this.destroyed) return;
+    if (told) {
+      await this.purgeNow(true);
+      return;
+    }
+    this.shredFailed("unconfirmed");
+  }
+
+  /// Ends the vote here and says why. The frozen roster names a connection
+  /// that is gone, so the vote cannot be picked up again, only asked anew.
+  private shredFailed(why: ShredFailure): void {
+    this.pendingPurge = null;
+    this.machine.reset();
+    this.events.onShredFailed?.(why);
   }
 
   async requestShred(deadlineMs = 60_000): Promise<void> {
+    if (this.finishing) return;
+    // Not kept for later: by the time the connection is back, who is in the
+    // room may have changed, and they were never asked.
+    if (!this.socket.isConnected) {
+      this.shredFailed("offline");
+      return;
+    }
     const roomB64 = toB64(hexToBytes(this.cfg.roomIdHex));
     const request = await this.machine.createRequest(roomB64, 0, deadlineMs);
     // The request goes out before any purge it leads to: someone alone in the
     // room is approved the instant they ask, and the server has to see the
     // request before the ack.
-    await this.socket.sendShredFrame(FT.SHRED_REQUEST, cbor2.encode({ ...request }));
+    const sent = await this.socket.sendShredFrame(FT.SHRED_REQUEST, cbor2.encode({ ...request }));
+    // Someone alone has nobody to ask, so a request that could not be sealed
+    // (a room whose key can no longer be handed over) stops nothing: what
+    // ends the room is the ack.
+    if (!sent && !this.pendingPurge) {
+      this.shredFailed(this.socket.isConnected ? "no-key" : "offline");
+      return;
+    }
     await this.flushPendingPurge();
   }
 
   async respondToShred(request: ShredRequest, choice: "APPROVE" | "REJECT"): Promise<void> {
+    if (this.finishing) return;
+    // Checked before the ballot is counted here: this member's approval can
+    // be the last one its own machine waits for, and one that never left the
+    // tab must not wipe it.
+    if (!this.socket.isConnected) {
+      this.shredFailed("answer-not-sent");
+      return;
+    }
     const vote = await this.machine.castMyVote(request.requestId, choice);
-    if (!vote) return;
-    await this.socket.sendShredFrame(FT.SHRED_VOTE, cbor2.encode({ ...vote }));
-    await this.flushPendingPurge();
+    if (!vote) {
+      // The vote ended, or this tab joined again since under another peer id.
+      this.events.onShredFailed?.("vote-over");
+      return;
+    }
+    if (!(await this.socket.sendShredFrame(FT.SHRED_VOTE, cbor2.encode({ ...vote })))) {
+      this.shredFailed("answer-not-sent");
+      return;
+    }
+    if (this.pendingPurge) {
+      await this.flushPendingPurge();
+      return;
+    }
+    // Others are still to answer. If this ballot never arrived, their
+    // approvals must not wipe this tab later: the vote cannot pass without
+    // it, and the room stays.
+    if (await this.socket.serverHasRead()) return;
+    if (this.destroyed || this.finishing || this.machine.currentRequest()?.requestId !== request.requestId) return;
+    this.shredFailed("answer-not-sent");
   }
 
   cancelShred(): void {
+    // The ack is out, and the server may be ending the room already.
+    if (this.finishing) return;
     const current = this.machine.currentRequest();
     if (current) {
       void this.socket.sendShredFrame(
@@ -1977,12 +2128,17 @@ export class Session {
     this.events.onShredState("IDLE");
   }
 
-  async purgeNow(): Promise<void> {
+  /// Wipes this tab. `acked` when the server has already read its PURGE_ACK;
+  /// a room that ran out of time is wiped whether or not one can be sent,
+  /// since the server ends it by its own clock.
+  async purgeNow(acked = false): Promise<void> {
     this.machine.beginPurge();
-    try {
-      this.socket.sendPurgeAck("consensus");
-    } catch {
-      void 0;
+    if (!acked) {
+      try {
+        this.socket.sendPurgeAck("consensus");
+      } catch {
+        void 0;
+      }
     }
     await executeWipe(browserHost(this));
   }

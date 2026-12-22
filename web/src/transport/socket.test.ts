@@ -441,6 +441,64 @@ function keepDelivering(ws: FakeWebSocket, frame: () => Uint8Array, every: numbe
 
 const held = () => buildJsonFrame(FT.HELD, ROOM, 0, { held_ms: 1000 });
 
+describe("asking whether the server has read what was sent", () => {
+  const joinedSocket = async (opts: Parameters<typeof makeSocket>[0] = {}, ack: Record<string, unknown> = { heartbeat: true }) => {
+    const { socket } = await makeSocket(opts);
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck(ack));
+    return { socket, ws };
+  };
+  const pong = () => buildJsonFrame(FT.PONG, ROOM, 0, {});
+
+  it("is answered by the PONG for its own PING, not by one for a PING sent earlier", async () => {
+    const { socket, ws } = await joinedSocket();
+    const answers: string[] = [];
+    void socket.serverHasRead().then((ok) => answers.push(`first ${ok}`));
+    expect(socket.sendPurgeAck("consensus")).toBe(true);
+    void socket.serverHasRead().then((ok) => answers.push(`second ${ok}`));
+    expect(ws.sent.map((f) => f[3])).toEqual([FT.JOIN, FT.PING, FT.PURGE_ACK, FT.PING]);
+    ws.deliver(pong());
+    await sleep(10);
+    expect(answers).toEqual(["first true"]);
+    ws.deliver(pong());
+    await sleep(10);
+    expect(answers).toEqual(["first true", "second true"]);
+  });
+
+  it("is no when the answer does not come in time, whatever else the server sends", async () => {
+    const { socket, ws } = await joinedSocket({ ackTimeoutMs: 120 });
+    const asked = socket.serverHasRead();
+    const chatter = setInterval(() => ws.deliver(buildJsonFrame(FT.PEER_LEAVE, ROOM, 0, { peer_id: toB64(OTHER) })), 20);
+    expect(await asked).toBe(false);
+    clearInterval(chatter);
+    expect(FakeWebSocket.all).toHaveLength(1);
+  });
+
+  it("is no when the connection drops, when it is closed, and when there is none", async () => {
+    const { socket, ws } = await joinedSocket();
+    const dropped = socket.serverHasRead();
+    ws.close(1006);
+    expect(await dropped).toBe(false);
+    expect(await socket.serverHasRead()).toBe(false);
+    expect(socket.sendPurgeAck("consensus")).toBe(false);
+    const other = await joinedSocket();
+    const closing = other.socket.serverHasRead();
+    other.socket.close();
+    expect(await closing).toBe(false);
+  });
+
+  it("is yes once the room's end arrives, and takes an older server without heartbeats at the socket's word", async () => {
+    const { socket, ws } = await joinedSocket();
+    const asked = socket.serverHasRead();
+    ws.deliver(buildJsonFrame(FT.PURGE, ROOM, 0, { reason: "shred-consensus" }));
+    expect(await asked).toBe(true);
+    const old = await joinedSocket({}, {});
+    expect(await old.socket.serverHasRead()).toBe(true);
+    expect(old.ws.sent.map((f) => f[3])).toEqual([FT.JOIN]);
+  });
+});
+
 describe("a connection whose frame the room is holding", () => {
   it("keeps waiting for its ack while the server says it is held, and gives up once it stops", async () => {
     const { socket } = await makeSocket({ ackTimeoutMs: 150 });
@@ -685,6 +743,24 @@ describe("the log index of every entry", () => {
     ws.deliver(buildJsonFrame(FT.DOC_ACK, ROOM, 0, { ok: true, index: 7 }));
     await waitFor(() => taken.length === 1);
     expect(taken).toEqual([7]);
+  });
+});
+
+describe("an ack that answers nothing", () => {
+  it("counts no entry as taken, so a server cannot move this page past entries it never sent", async () => {
+    const taken: number[] = [];
+    const { socket } = await makeSocket({ events: { onEntriesTaken: (i) => void taken.push(...i) } });
+    const ws = latest();
+    ws.open();
+    ws.deliver(joinAck({ indexed: true }));
+    const ack = (index: number) => ws.deliver(buildJsonFrame(FT.DOC_ACK, ROOM, 0, { ok: true, index }));
+    for (let i = 0; i < 5; i++) ack(i);
+    expect(taken).toEqual([]);
+    await socket.sendUpdate(text("mine"));
+    await waitFor(() => docFrames(ws).length === 1);
+    ack(5);
+    ack(6);
+    expect(taken).toEqual([5]);
   });
 });
 

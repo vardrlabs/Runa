@@ -143,11 +143,15 @@ describe("PDF export", () => {
     expect(document.getElementById("runa-paged-host")).toBeNull();
   });
 
-  it("takes the pages away even when the layout fails", async () => {
+  it("prints nothing when the layout fails, says so, and takes the pages away", async () => {
+    // It used to print however many pages were done, or none of them, as if
+    // that were the document.
     layoutFails = true;
-    const { exportPdf } = await fresh();
+    const { exportPdf, LAYOUT_FAILED_PDF_COPY } = await fresh();
     await exportPdf("normal", "x", drawer(drawn).draw);
-    expect(printed).toBe(1);
+    expect(printed).toBe(0);
+    expect(alerted).toEqual([LAYOUT_FAILED_PDF_COPY]);
+    expect(LAYOUT_FAILED_PDF_COPY).toMatch(/Markdown/);
     expect(document.getElementById("runa-paged-host")).toBeNull();
     expect(document.body.classList.contains("paged-mode")).toBe(false);
   });

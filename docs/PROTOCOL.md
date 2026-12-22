@@ -89,8 +89,11 @@ key has been checked, the server turns it away, with one of two codes:
   the first JOIN shows the same notice in place of "connecting"; before the
   room has said its level, a 0.6.0 page uses the Highest wording for an
   unlisted room, since its key is then in the tab's memory only. 0.6.0 pages
-  send `reload_notice` too and handle 4016 exactly as 0.5.6 pages do, with
-  the same words, for later upgrades.
+  send `reload_notice` too and handle 4016 as 0.5.6 pages do, with the same
+  words, for later upgrades. They also take down the restart's "keep this tab
+  open" notice, which a 0.5.6 page leaves standing above this one, and put
+  away everything that would ask the server for something (Steady, Remove
+  someone, Change link, Shred, Extend), keeping Copy link and Export.
 - 4004, as an ERROR and then as the close code, when it does not (0.5.5 and
   earlier). Those pages know no answer that asks for a reload, and an unknown
   code makes them retry in silence. With 4004 they say "This room is full and
@@ -341,7 +344,15 @@ never replayed, so a peer who arrives mid-vote can neither see it nor vote in
 it, and the voters' clients count them out too, since the roster is frozen
 into the request. Counting them here meant one arrival mid-vote kept a room
 alive that every voter had shredded. Each client acks before its wipe closes
-its socket, so every voter is still connected at the first ack. If any
+its socket, so every voter is still connected at the first ack. It wipes only
+once the server has read that ack: it sends a PING right behind it, and since
+the server reads a connection's frames in order, the PONG proves it (the
+room's PURGE does as well). With no answer within the time an ack is given, or
+once the connection drops, the client wipes nothing and says that the room may
+still be there. A client that is not connected sends no request, counts no
+approval of its own, and says so. Through 0.5.6 it wiped either way, so
+someone alone who shredded while their connection was down was shown the
+tombstone for a room that was still open. If any
 connection the request reached has gone (left, reloaded, reconnected after a
 network blip, or been dropped by the server), the record is void and every
 connected peer is in the cohort, as with no request in the last 180 seconds:
@@ -684,6 +695,14 @@ members had shredded.
   zero. Yjs merges every member's copy and drops what repeats. A member that
   was offline at the restart and has no ticket catches up the same way once
   anyone has restored the room.
+- Such a member can get to the new process before anyone holding a ticket, and
+  is then refused with 4001. A client that has been in the room, holds no
+  ticket and was not told that the room ended keeps its text and tries to join
+  again every 15 to 16 seconds until a minute has passed since the first
+  refusal, then takes the room as gone. That is at most five JOINs a minute,
+  the room's own limit. Through 0.5.6 it took the first refusal as final and
+  dropped the text seconds before the room was back. A first JOIN refused with
+  4001 is final as before.
 - A restored room's idle clocks start at the restore: its last edit and its
   last departure count from then. So a room that ends after a stretch with no
   edits, with someone connected at every restart, lives past that stretch if

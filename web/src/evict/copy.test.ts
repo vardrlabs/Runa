@@ -89,6 +89,14 @@ describe("the eviction flow's words", () => {
     expect(othersEndedLine("pass")).not.toMatch(/\blink\b/);
   });
 
+  it("do not promise that nothing changed when only the confirmation is missing", () => {
+    for (const r of ["no-echo", "no-commit"]) {
+      expect(evictStateText("FAILED", r, "link")).toMatch(/did not confirm the change in time/);
+      expect(evictStateText("FAILED", r, "link")).toMatch(/If it went through after all/);
+      expect(evictStateText("FAILED", r, "pass")).not.toMatch(/\blink\b/);
+    }
+  });
+
   it("say that nothing changed when a request could not be sent", () => {
     expect(evictStateText("FAILED", "not-sent")).toMatch(/Nothing changed/);
     expect(proposeErrorText("roster-changed")).toMatch(/Try again/);
