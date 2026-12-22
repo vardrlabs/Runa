@@ -111,10 +111,12 @@ under the fixed handover.
   a request it saw itself; a tab that was left out of a change says so, stops
   connecting, and keeps what it had, read-only. Anyone who was away at that
   moment comes back to the same "this room is gone" page as for an expired room,
-  and needs the new link or passphrase from someone who was there. The room's
-  fingerprint changes, so it's worth comparing again. The limits, including what
-  a dishonest server can still do, are in `docs/THREAT_MODEL.md`, and the design
-  is in `docs/PROTOCOL.md` amendment K.
+  and needs the new link or passphrase from someone who was there. Someone who
+  agreed to the change and lost their connection before it arrived keeps their
+  text, read-only, and is told that the link has changed or the room is gone.
+  The room's fingerprint changes, so it's worth comparing again. The limits,
+  including what a dishonest server can still do, are in `docs/THREAT_MODEL.md`,
+  and the design is in `docs/PROTOCOL.md` amendment K.
 
 ### Fixed
 
