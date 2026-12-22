@@ -2,19 +2,29 @@
 #
 # One command, run from the Mac. Idempotent: re-run it to ship an update.
 #
-#   ./scripts/deploy-oracle.sh
+#   ./scripts/deploy-oracle.sh            # build, ship, install, verify
+#   ./scripts/deploy-oracle.sh rollback   # put the previous version back
 #
 # What it does, in order: refuses to run on a dirty tree, builds the web
 # bundle, records the bundle digest the same way the release workflow does,
-# ships the committed source and the bundle, builds on the box, installs the
-# binary/assets/unit, wires the Caddy vhost behind a validate-and-rollback
-# guard, and then proves the deployment from outside.
+# ships the committed source and the bundle, builds on the box, keeps a copy
+# of what is installed, installs the binary/assets/unit, wires the Caddy vhost
+# behind a validate-and-rollback guard, and then proves the deployment from
+# outside.
+#
+# `rollback` installs that copy again and restarts. One generation is kept.
+# To take RUNA off the box, use rollback-oracle.sh.
 #
 # Nothing here touches any other site's config, or a RUNA vhost that is
 # already there. The Caddy step builds the new Caddyfile beside the live one,
 # validates it, and only then renames it into place.
 
 set -euo pipefail
+
+case "${1:-deploy}" in
+  deploy | rollback) MODE=${1:-deploy} ;;
+  *) echo "usage: $0 [rollback]" >&2; exit 2 ;;
+esac
 
 # ── Target. No defaults for the host: guessing wrong deploys onto the wrong
 # machine, and the obvious guess is whatever box you set up first.
@@ -59,12 +69,50 @@ ok()   { printf '  \033[32mok\033[0m    %s\n' "$*"; }
 warn() { printf '  \033[33mwarn\033[0m  %s\n' "$*"; }
 die()  { printf '  \033[31mFAIL\033[0m  %s\n' "$*" >&2; exit 1; }
 
-SSH="ssh -i $SSH_KEY -o ConnectTimeout=10 ${SSH_USER}@${BOX_IP}"
+# The keepalive is for the build's link step and the restart countdown, both of
+# which say nothing for a minute or more.
+SSH="ssh -i $SSH_KEY -o ConnectTimeout=10 -o ServerAliveInterval=30 ${SSH_USER}@${BOX_IP}"
+
+# What https://$HOST/ serves, as "<commit> <bundle sha256>", or nothing. A few
+# tries, since one lost request should not fail a good deploy.
+served_build() {
+  local v="" commit
+  for _ in 1 2 3 4 5; do
+    v="$(curl -s --max-time 5 "https://$HOST/version" || true)"
+    commit="$(printf '%s' "$v" | sed -nE 's/.*"commit":"([^"]*)".*/\1/p')"
+    if [ -n "$commit" ]; then
+      echo "$commit $(printf '%s' "$v" | sed -nE 's/.*"bundle_sha256":"([^"]*)".*/\1/p')"
+      return 0
+    fi
+    sleep "${RUNA_RETRY_SECS:-2}"
+  done
+}
+
+[ -f "$SSH_KEY" ] || die "ssh key not found: $SSH_KEY  (set RUNA_SSH_KEY)"
+
+# ── Rollback ─────────────────────────────────────────────────────────────
+if [ "$MODE" = rollback ]; then
+  bold "Rollback on $BOX_IP"
+  $SSH true 2>/dev/null || die "cannot ssh to $BOX_IP. Try: ssh-add $SSH_KEY"
+  { cat scripts/oracle-box.sh; echo rollback_previous; } | $SSH "bash -euo pipefail -s" \
+    || die "the rollback did not finish; the lines above say why"
+  ok "the kept version is installed and running"
+  KEPT="$($SSH "cat /opt/runa/BUILD")"
+  SERVED="$(served_build)"
+  [ -n "$SERVED" ] || die "https://$HOST/version does not answer. Check: sudo journalctl -u caddy --since '5 min ago' | tail -30"
+  if [ "$SERVED" != "$KEPT" ] && [ "${KEPT%% *}" != unknown ]; then
+    die "https://$HOST/ serves $SERVED, not $KEPT"
+  fi
+  ok "https://$HOST/ serves commit ${SERVED%% *}"
+  bold "ROLLED BACK  https://$HOST/"
+  echo "  /etc/runa/runa.env was left as it is; the copy from before the deploy is"
+  echo "  /opt/runa.previous/runa.env. The unit's MemoryMax and MemoryHigh are the"
+  echo "  old ones again. Tabs opened on the newer version need a reload."
+  exit 0
+fi
 
 # ── 1. Local preflight ───────────────────────────────────────────────────
 bold "1/8  Preflight"
-
-[ -f "$SSH_KEY" ] || die "ssh key not found: $SSH_KEY  (set RUNA_SSH_KEY)"
 ok "ssh key present"
 
 if [ -n "$(git status --porcelain)" ]; then
@@ -126,14 +174,16 @@ ok "bundle sha256 ${BUNDLE_SHA:0:16}…"
 
 # ── 3. Package ───────────────────────────────────────────────────────────
 bold "3/8  Package"
-git archive --format=tar.gz -o /tmp/runa-src.tar.gz HEAD
-tar -czf /tmp/runa-dist.tar.gz -C web dist
+PACKAGE="$(mktemp -d)"
+trap 'rm -rf "$PACKAGE"' EXIT
+git archive --format=tar.gz -o "$PACKAGE/runa-src.tar.gz" HEAD
+tar -czf "$PACKAGE/runa-dist.tar.gz" -C web dist
 ok "source + bundle packaged"
 
 # ── 4. Ship ──────────────────────────────────────────────────────────────
 bold "4/8  Ship"
 scp -q -i "$SSH_KEY" \
-  /tmp/runa-src.tar.gz /tmp/runa-dist.tar.gz \
+  "$PACKAGE/runa-src.tar.gz" "$PACKAGE/runa-dist.tar.gz" \
   deploy/runa.service deploy/runa.env deploy/Caddyfile.runa \
   "${SSH_USER}@${BOX_IP}:/tmp/"
 ok "uploaded to /tmp on the box"
@@ -250,22 +300,17 @@ fi
 
 # ── 6. Install ───────────────────────────────────────────────────────────
 bold "6/8  Install"
-$SSH "MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
-      MAX_PEERS=$MAX_PEERS MAX_CONNS=$MAX_CONNS QUEUE_KB=$QUEUE_KB \
-      ONION=$ONION ONION_PORT=$ONION_PORT \
-      bash -euo pipefail -s" <<'REMOTE'
-  sudo install -m 755 ~/runa/target/release/runa-server /usr/local/bin/runa-server
-
-  # Stage the bundle beside the live one and swap, so a half-extracted
-  # archive is never served.
-  sudo rm -rf /opt/runa.staged
-  sudo mkdir -p /opt/runa.staged
-  sudo tar -xzf /tmp/runa-dist.tar.gz -C /opt/runa.staged
-  # DynamicUser=yes means an unpredictable UID that needs world-readable assets.
-  sudo chmod -R a+rX /opt/runa.staged
-  sudo rm -rf /opt/runa.previous
-  if [ -d /opt/runa ]; then sudo mv /opt/runa /opt/runa.previous; fi
-  sudo mv /opt/runa.staged /opt/runa
+INSTALL_FAILED="the install did not finish. If the lines above say the new build was
+        put in place and did not come up, ./scripts/deploy-oracle.sh rollback
+        puts the previous version back. Otherwise the old one is still running."
+SETTINGS="MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
+  MAX_PEERS=$MAX_PEERS MAX_CONNS=$MAX_CONNS QUEUE_KB=$QUEUE_KB \
+  ONION=$ONION ONION_PORT=$ONION_PORT COMMIT=$COMMIT BUNDLE_SHA=$BUNDLE_SHA"
+{ cat scripts/oracle-box.sh; cat <<'REMOTE'; } | $SSH "$SETTINGS bash -euo pipefail -s" || die "$INSTALL_FAILED"
+  # Everything slow or likely to fail comes first. The running server's files
+  # are replaced at the very end, in one go, right before the restart.
+  keep_previous "$COMMIT $BUNDLE_SHA"
+  stage_bundle /tmp/runa-dist.tar.gz "$COMMIT $BUNDLE_SHA"
 
   sudo mkdir -p /etc/runa
   # Never clobber operator-tuned limits on a redeploy.
@@ -372,7 +417,9 @@ $SSH "MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
   else
     echo "no open connections; restarting straight away"
   fi
-  sudo systemctl restart runa
+  swap_and_restart ~/runa/target/release/runa-server
+  await_build "$COMMIT $BUNDLE_SHA"
+  rm -f /tmp/runa-src.tar.gz /tmp/runa-dist.tar.gz /tmp/runa.service /tmp/runa.env
 REMOTE
 ok "binary, assets, unit installed and service restarted"
 
@@ -566,3 +613,4 @@ bold "DEPLOYED  https://$HOST/"
 echo "  Open it in two windows, create a room, and confirm both edit live and"
 echo "  the peer count reads 2 PEERS on each — the WebSocket path is the part"
 echo "  curl does not exercise."
+echo "  To go back to the version before this one: ./scripts/deploy-oracle.sh rollback"

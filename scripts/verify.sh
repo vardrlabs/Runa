@@ -8,6 +8,9 @@ cargo test -p runa-server --locked
 cargo clippy -p runa-server --all-targets --locked -- -D warnings
 cargo check --target x86_64-unknown-linux-gnu -p runa-server --locked
 
+echo "── deploy scripts ──"
+bash scripts/test-deploy.sh
+
 echo "── release binary (needed by the end-to-end checks) ──"
 cargo build --release -p runa-server --locked
 
