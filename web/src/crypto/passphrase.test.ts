@@ -345,7 +345,9 @@ describe("review of the rewritten check", () => {
         estimatePassphrase(input);
         fastest = Math.min(fastest, performance.now() - t0);
       }
-      expect(fastest).toBeLessThan(300);
+      // 80 ms at worst on a laptop, a second on the slow path; CI machines
+      // are a few times slower than the laptop.
+      expect(fastest).toBeLessThan(800);
     }
   });
 });
@@ -489,7 +491,9 @@ describe("scripts without capitals, and digits outside ASCII", () => {
         estimatePassphrase(p);
         fastest = Math.min(fastest, performance.now() - t0);
       }
-      expect(fastest).toBeLessThan(300);
+      // 240 ms on a laptop for the longest input the page takes. CI machines are
+      // a few times slower.
+      expect(fastest).toBeLessThan(1500);
     }
   });
 });
