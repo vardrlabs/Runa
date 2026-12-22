@@ -365,4 +365,13 @@ describe("hardening regressions", () => {
     const { html } = await renderMarkdown("![alt](data:image/png;base64,AAAA)");
     expect(html).toContain('<img src="data:image/png;base64,AAAA"');
   });
+
+  // KaTeX turns \char into the code unit it names, so plain ASCII from one
+  // member can put two low surrogates into the HTML it makes. parse5 before
+  // 8.1.1 threw on that, and one formula took down everyone's preview.
+  it("renders a formula that makes half characters", async () => {
+    const { html } = await renderMarkdown('before\n\n$\\text{\\char"DC00\\char"DC00}$\n\nafter');
+    expect(html).toContain("before");
+    expect(html).toContain("after");
+  });
 });

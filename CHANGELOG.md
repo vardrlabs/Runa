@@ -1109,6 +1109,9 @@ under the fixed handover.
   tools changed: Vite 6.4.6, whose development server could run code for anyone
   who could reach it over the network, `ws`, `cross-spawn`, `semver`, and
   `minimatch` through typescript-eslint. None of them ships in the page.
+  parse5, which the new preview worker uses to read formulas, is at 8.1.1, clear
+  of GHSA-wp8c-jm64-5g84. With the older version one formula could stop
+  everyone's preview, and no release has shipped it in the page.
 
 ## 0.5.6
 
