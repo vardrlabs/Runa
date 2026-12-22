@@ -1508,12 +1508,34 @@ nobody can give it to them (audit SC-1, December 2026).
   sealed below the root, or an ack for one of its own. The first member in join
   order offers one as soon as it has applied the commit, whether or not
   anything is new since the last snapshot and however recently it joined, then
-  sends a PING and reads the answer. If older entries are left it offers
-  another as soon as its watermark has moved, looking every second, and
-  otherwise after 1, 2, 4, 8 and then every 15 seconds. Each later member in
-  the order waits 3 seconds more than the one before it, up to 15, and asks
-  with a PING before it offers. So another member takes over when the first
-  has left, is slow, or joined with the new link and has none of the text.
+  sends a PING and reads the answer. It looks every second, and offers another
+  when that covers more of what was sealed before the root than the last one
+  did. One the server refused goes out again after 1, 2, 4 seconds and so on
+  up to 5 minutes; one it took that was not enough goes out again after 5
+  minutes. A member's offers together stay under 128 KiB a second on average.
+- Every other member offers one only once its own copy covers every entry it
+  knows was sealed before the root, and only once its turn has come. The turns
+  count from when that was last so. Each of the first five places after the
+  first waits 3 seconds, and the time the document takes at 128 KiB a second,
+  longer than the one before it. Each later place waits 1 second, and the time
+  it takes at 1 MiB a second. Before it offers, the member asks with a PING
+  whether one is still needed. So one member sends at a time where that is
+  possible, and another takes over when the first has left, is slow, or joined
+  with the new link and has none of the text.
+- A split update that never completes holds the watermark at its first part,
+  and so this snapshot with it. From 62 seconds after a member applied the
+  re-root (the overlap, and the time a room at its full rate takes to pass on
+  the largest log), it counts the entries of incomplete messages that lie
+  below the end of what was sealed before the root, whoever goes on sending
+  parts of them. It does so only once it has read every entry up to that point
+  and holds the part each of those carried, so it never counts a message that
+  is whole in the log; for an entry it lacks it asks the log again, within
+  the limits on asking. It keeps the parts. If the rest comes later the message
+  is applied as usual, and the elected member then sends a snapshot, since the
+  last one covered those entries without their text. A sender that is relayed
+  a snapshot covering parts of a message it is still sending sends that
+  message again from its first part, so that someone who has only the new link
+  gets all of it.
 - While it owes one, a member shows a line that asks the person to keep the
   tab open, and the page asks before it closes. A document that no longer fits
   in one frame cannot be saved this way, and the line then says that people

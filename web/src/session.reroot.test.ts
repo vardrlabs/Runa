@@ -5,12 +5,14 @@
 // stands. The server's own tests hold the real one to the same rules.
 import { createHash } from "node:crypto";
 import * as Y from "yjs";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { FrameCipher } from "./crypto/aead";
+import { wrapWithLengthAndPad } from "./doc/ydoc";
 import { decodeCommit } from "./evict/frame";
 import { deriveRoomKeys, encryptRoomConfig, parseFragment, randomLinkSecret, randomSalt } from "./keys-session";
-import { ROOT_TURN_MS, Session, type SessionEvents } from "./session";
-import { buildJsonFrame, concatBytes, FT, HEADER_LEN } from "./transport/frame";
-import { fromB64, toB64 } from "./transport/socket";
+import { ROOT_TURN_MS, rootTurnMs, Session, type SessionEvents } from "./session";
+import { buildJsonFrame, concatBytes, encodeHeader, FT, HEADER_LEN } from "./transport/frame";
+import { fromB64, splitIntoParts, toB64 } from "./transport/socket";
 
 const ROOM_HEX = "5a".repeat(16);
 const ROOM = new Uint8Array(16).fill(0x5a);
@@ -23,10 +25,13 @@ const u64 = (n: number) => {
 };
 const sha = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 
+/// Real time, for tests that speed up the pages' clocks.
+const realNow = performance.now.bind(performance);
+
 async function until(what: string, f: () => boolean, ms = 8_000): Promise<void> {
-  const from = Date.now();
+  const from = realNow();
   while (!f()) {
-    if (Date.now() - from > ms) throw new Error(`timed out: ${what}`);
+    if (realNow() - from > ms) throw new Error(`timed out: ${what}`);
     await sleep(5);
   }
 }
@@ -253,6 +258,8 @@ async function open(way: Way): Promise<Page> {
     onEarlierMissing: (m) => void p.missing.push(m),
   };
   p.session = await Session.create({ url: "ws://relay", roomIdHex: ROOM_HEX, ...keys, wayKind: "link", insecureAllowed: true }, events);
+  // Time the tests speed up is not time without an answer (`hurry`).
+  (p.session.socket as unknown as { opts: { ackTimeoutMs: number } }).opts.ackTimeoutMs = 600_000;
   p.conn = () => (p.session.socket as unknown as { ws: Conn }).ws;
   p.text = () => p.session.doc.value;
   pages.push(p);
@@ -477,4 +484,227 @@ describe("when the member who should save it does not (audit SC-1)", () => {
     expect(server.offers).toHaveLength(1);
     expect(Y.encodeStateVector(a.session.doc.ydoc)).toEqual(Y.encodeStateVector(b.session.doc.ydoc));
   }, 20_000);
+});
+
+describe("when part of a split update from before the change never becomes whole (review C, RC-1)", () => {
+  const SPEED = 20;
+  let ticking: ReturnType<typeof setInterval> | null = null;
+
+  afterEach(() => {
+    if (ticking) clearInterval(ticking);
+    ticking = null;
+    vi.restoreAllMocks();
+  });
+
+  /// From here the pages' clocks run SPEED times as fast, and they look at
+  /// what they owe once a second by them. Returns the seconds gone since.
+  function hurry(): () => number {
+    const p0 = performance.now();
+    const d0 = Date.now();
+    const perf = performance.now.bind(performance);
+    const date = Date.now;
+    vi.spyOn(performance, "now").mockImplementation(() => p0 + (perf() - p0) * SPEED);
+    vi.spyOn(Date, "now").mockImplementation(() => d0 + (date() - d0) * SPEED);
+    ticking = setInterval(() => {
+      for (const p of pages) p.session.payRoot();
+    }, 1_000 / SPEED);
+    return () => (performance.now() - p0) / 1_000;
+  }
+
+  const waitFor = async (what: string, f: () => boolean, clock: () => number, secs: number) => {
+    const end = clock() + secs;
+    while (!f()) {
+      if (clock() > end) throw new Error(`not within ${secs} s: ${what}`);
+      await sleep(5);
+    }
+  };
+
+  /// Sends frames of its own making as this member, under any epoch it holds.
+  function sender(p: Page): (epoch: number, plaintext: Uint8Array) => Promise<void> {
+    const ring = (p.session as unknown as { keyring: { keyFor(e: number): CryptoKey } }).keyring;
+    const conn = p.conn();
+    const ciphers = new Map<number, FrameCipher>();
+    return async (epoch, plaintext) => {
+      const c = ciphers.get(epoch) ?? new FrameCipher(ring.keyFor(epoch), conn.id);
+      ciphers.set(epoch, c);
+      const header = encodeHeader({ version: 1, frameType: FT.DOC_UPDATE, roomId: ROOM, epoch, nonceSess: c.sess, flags: 0 });
+      server.receive(conn, concatBytes(header, await c.encrypt(header, plaintext)));
+    };
+  }
+
+  /// An update that writes `text` at the start of an empty document, in parts.
+  function inParts(text: string): Uint8Array[] {
+    const doc = new Y.Doc();
+    const { ydoc, text: shared } = pages[0].session.doc;
+    const name = [...ydoc.share.keys()].find((k) => ydoc.share.get(k) === (shared as unknown))!;
+    doc.getText(name).insert(0, text);
+    return splitIntoParts(wrapWithLengthAndPad(Y.encodeStateAsUpdate(doc)), 200, crypto.getRandomValues(new Uint8Array(8)));
+  }
+
+  /// `n` members who all hold one edit, after a link change that is settled.
+  async function changed(n: number): Promise<Page[]> {
+    const way = await makeRoom();
+    const all: Page[] = [];
+    for (let i = 0; i < n; i++) all.push(await open(way));
+    type(all[0], "Shared text.");
+    await until("all have it", () => all.every((p) => p.text() === "Shared text."));
+    await relink(all[0], all.slice(1));
+    await until("all moved", () => all.every((p) => p.fragments.length === 1));
+    await until("saved", () => paid() && all.every((p) => p.owed.at(-1) === null));
+    server.offers = [];
+    return all;
+  }
+  const settled = () => paid() && pages.every((p) => p.owed.at(-1) === null);
+
+  it("the save is over in about a minute with the sender gone, and one page sends the document", async () => {
+    const all = await changed(6);
+    const clock = hurry();
+    await sender(all[5])(0, inParts("x".repeat(400))[0]);
+    leave(all[5]);
+    await waitFor("owed", () => pages.every((p) => p.owed.at(-1) === "owed"), clock, 20);
+    await waitFor("settled", settled, clock, 80);
+    // The first member's, once without the missing part and once for good.
+    expect(server.offers.length).toBeLessThanOrEqual(2);
+    expect(server.offers.every((o) => o.by === all[0].conn())).toBe(true);
+    const n = await open(after(all[0]));
+    await until("the newcomer has the text", () => n.text() === "Shared text.");
+    expect(n.missing).toEqual([]);
+  }, 30_000);
+
+  it("and with someone sending the same part again all along", async () => {
+    const all = await changed(3);
+    const send = sender(all[2]);
+    const part = inParts("x".repeat(400))[0];
+    const clock = hurry();
+    await send(0, part);
+    let again = true;
+    const loop = (async () => {
+      while (again) {
+        await sleep(20_000 / SPEED);
+        await send(1, part);
+      }
+    })();
+    try {
+      await waitFor("settled", settled, clock, 100);
+      // Not the sender's own page, which never sees what is sent in its name.
+      const honest = () => server.offers.filter((o) => o.by !== all[2].conn()).length;
+      const sent = honest();
+      expect(sent).toBeLessThanOrEqual(2);
+      await waitFor("a while longer", () => false, clock, 100).catch(() => undefined);
+      expect(honest()).toBe(sent);
+      expect(settled()).toBe(true);
+    } finally {
+      again = false;
+      await loop;
+    }
+  }, 40_000);
+
+  it("and with hundreds of them, more than a page keeps at once", async () => {
+    const all = await changed(3);
+    const send = sender(all[2]);
+    const parts = Array.from({ length: 400 }, () => inParts("x".repeat(400))[0]);
+    const clock = hurry();
+    for (const p of parts) await send(0, p);
+    leave(all[2]);
+    await waitFor("settled", settled, clock, 200);
+    expect(server.offers.length).toBeLessThanOrEqual(3);
+    const n = await open(after(all[0]));
+    await until("the newcomer has the text", () => n.text() === "Shared text.");
+  }, 40_000);
+
+  it("the text still arrives if the rest comes after that, for someone who opens the new link later too", async () => {
+    const all = await changed(3);
+    const send = sender(all[2]);
+    const parts = inParts("Pasted. ".repeat(60));
+    const clock = hurry();
+    await send(0, parts[0]);
+    await waitFor("settled without it", () => server.offers.length > 0 && settled(), clock, 100);
+    expect(all[0].text()).toBe("Shared text.");
+    for (const p of parts.slice(1)) await send(1, p);
+    await until("here", () => all[0].text().includes("Pasted. ") && all[1].text() === all[0].text());
+    // The regular snapshot follows, since the last one left the text out.
+    const s = all[0].session as unknown as { internals: { joinPerfMs: number }; trySnapshot(force: boolean): void; snapshotAsked: number; snapshotPaid: number };
+    expect(s.snapshotAsked).toBeGreaterThan(s.snapshotPaid);
+    s.internals.joinPerfMs = -1e9;
+    await until("stored", () => server.base === server.len);
+    const text = all[0].text();
+    const way = after(all[0]);
+    for (const p of all) leave(p);
+    const n = await open(way);
+    await until("the newcomer has it", () => n.text() === text);
+  }, 40_000);
+
+  it("a large paste still going out by then is sent again from its first part, so a newcomer gets all of it", async () => {
+    const way = await makeRoom();
+    const a = await open(way);
+    const b = await open(way);
+    type(a, "Shared text. ");
+    await until("both have it", () => b.text() === "Shared text. ");
+    // A slow line: about one part in ten seconds.
+    const sock = b.session.socket as unknown as { limits: object; bucket: { frames: number; bytes: number; at: number } };
+    sock.limits = { maxFrameBytes: 4_096, framesPerSec: 100, bytesPerSec: 4_096 };
+    sock.bucket = { frames: 100, bytes: 0, at: performance.now() };
+    const before = server.len;
+    const paste = Array.from({ length: 2_500 }, (_, i) => `${i} `.padStart(16, "p")).join("");
+    const clock = hurry();
+    type(b, paste);
+    await until("its first part", () => server.len > before);
+    await relink(a, [b]);
+    await until("both applied it", () => a.fragments.length === 1 && b.fragments.length === 1);
+    // What the first member can offer meanwhile lacks the paste.
+    await waitFor("given up on", () => server.offers.some((o) => o.taken && o.by === a.conn() && o.covers > before), clock, 90);
+    expect(b.session.socket.hasQueued).toBe(true);
+    const n = await open(after(a));
+    const offers = server.offers.length;
+    await until("the newcomer has it", () => n.text() === b.text() && n.text().includes(paste), 40_000);
+    expect(a.text()).toBe(b.text());
+    // From the parts, not from the snapshot that follows.
+    expect(server.offers).toHaveLength(offers);
+  }, 90_000);
+
+  it("an update that is whole in the log is read again, not counted, by a page that missed part of it", async () => {
+    const all = await changed(2);
+    const parts = inParts("Pasted. ".repeat(60));
+    const send = sender(all[1]);
+    const clock = hurry();
+    await send(0, parts[0]);
+    await until("the first page has a part", () => (all[0].session.socket as unknown as { reassembly: Map<string, unknown> }).reassembly.size === 1);
+    // As when a crowd of other updates pushes this one out.
+    const sock = all[0].session.socket as unknown as { reassembly: Map<string, unknown>; lapse(k: string, g: unknown): void; askFrom: number | null; askedAt: number };
+    sock.askedAt = Infinity;
+    const [[key, group]] = [...sock.reassembly];
+    sock.lapse(key, group);
+    for (const p of parts.slice(1)) await send(0, p);
+    await waitFor("time for it to be counted", () => false, clock, 80).catch(() => undefined);
+    expect(server.offers.filter((o) => o.taken && o.covers === server.len)).toEqual([]);
+    sock.askedAt = -Infinity;
+    await waitFor("read", () => all[0].text().includes("Pasted. "), clock, 60);
+    await waitFor("settled", settled, clock, 60);
+    const n = await open(after(all[0]));
+    await until("the newcomer has it", () => n.text() === all[0].text());
+  }, 40_000);
+
+  it("a server that always says older entries are left gets the document a few times from each page, not with every keystroke", async () => {
+    const all = await changed(3);
+    Object.defineProperty(server, "beforeRoot", { get: () => server.len });
+    const clock = hurry();
+    for (const p of all) p.session.olderRoot(true);
+    const end = clock() + 100;
+    while (clock() < end) {
+      type(all[1], "x");
+      await sleep(20);
+    }
+    // At first, and after a refusal, 1, 2, 4 seconds and so on later.
+    for (const p of all) expect(server.offers.filter((o) => o.by === p.conn()).length).toBeLessThanOrEqual(8);
+  }, 30_000);
+
+  it("the members take their turns further apart the larger the document", () => {
+    const MIB = 1024 * 1024;
+    expect(rootTurnMs(0, MIB)).toBe(0);
+    expect(rootTurnMs(1, 0)).toBe(ROOT_TURN_MS);
+    // Eight seconds for the one ahead to send it.
+    expect(rootTurnMs(1, MIB)).toBe(ROOT_TURN_MS + 8_000);
+    for (let r = 1; r < 32; r++) expect(rootTurnMs(r, MIB) - rootTurnMs(r - 1, MIB)).toBeGreaterThanOrEqual(2_000);
+    expect(rootTurnMs(31, MIB)).toBeLessThan(120_000);
+  });
 });

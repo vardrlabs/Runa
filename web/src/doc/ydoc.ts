@@ -71,6 +71,8 @@ export class RunaDoc {
   private bufferedBytes = 0;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSnapshotAt = Date.now();
+  /// The size of the latest snapshot sent.
+  private lastSnapshotBytes = 0;
   private destroyed = false;
   /// Steady mode: edits wait for the next tick instead of the coalescing
   /// timer, and go out padded to at least `minPad` bytes.
@@ -242,6 +244,11 @@ export class RunaDoc {
     return bytesOk || countOk || timeOk;
   }
 
+  /// About how large a snapshot of this document is, without making one.
+  get snapshotSize(): number {
+    return Math.max(this.lastSnapshotBytes, this.text.length);
+  }
+
   /// Returns whether the snapshot was sent. `offered` as in
   /// `RunaSocket.sendSnapshot`.
   async createSnapshot(logLen: bigint, offered = false): Promise<boolean> {
@@ -255,6 +262,7 @@ export class RunaDoc {
       return false;
     }
     this.lastSnapshotAt = Date.now();
+    this.lastSnapshotBytes = state.length;
     this.updateCount = 0;
     this.storedCount = 0;
     this.baseIndex = Number(logLen);

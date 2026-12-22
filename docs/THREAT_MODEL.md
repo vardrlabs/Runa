@@ -401,7 +401,10 @@ What that buys, exactly:
 - **It gives no backward secrecy.** They keep everything they saw.
 - **The new link opens the whole document once a member's tab has saved it
   under the new key**, which it does as soon as it has applied the change,
-  usually within a second. Until then the members' tabs ask to be kept open,
+  usually within a second. If a large paste was cut off just as the change
+  landed, so that part of it is in the room and the rest never comes, it takes
+  about a minute, and nobody can make it take longer by sending pieces of it
+  again. Until then the members' tabs ask to be kept open,
   and someone who opens the new link is told that earlier text has not reached
   them. If every tab that was there for the change closes before that, the
   earlier text is gone for good, because nobody else holds a key for it. A

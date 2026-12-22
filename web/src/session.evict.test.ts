@@ -326,7 +326,7 @@ describe("the keys from before a re-root", () => {
       internals: { roster: new Map([[toB64(me), { peerId: me, joinedAtSeq: 1 }]]), myPeerId: toB64(me), joinPerfMs: 0 },
       doc: { cursor: { watermark: 10, hasGap: false }, createSnapshot: async (c: bigint) => (covers.push(c), true) },
     });
-    Object.assign(s.socket as object, { canOfferSnapshot: () => true, serverHasRead: async () => true });
+    Object.assign(s.socket as object, { canOfferSnapshot: () => true, serverHasRead: async () => true, endOlderSplits: () => {}, olderRootEnd: 10 });
     session.applyReRoot(reRooted("link", null).r);
     expect(covers).toEqual([10n]);
     // The server read it, and an old edit is still in the log behind it.

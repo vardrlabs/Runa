@@ -23,7 +23,7 @@ import { parseSecurityLevel, securityLevelOf, type SecurityLevel } from "./secur
 import { KdfUnavailableError } from "./crypto/kdf";
 import { fingerprintWords } from "./crypto/fingerprint";
 import { estimatePassphrase, phraseEnterable } from "./crypto/passphrase";
-import { EPOCH_OVERLAP_MS, rankOf, turnHasCome } from "./epoch/rotation";
+import { EPOCH_OVERLAP_MS, rankOf } from "./epoch/rotation";
 import { EvictCoordinator, type EvictPrompt, type ReRooted, type SealedConfig } from "./evict/coordinator";
 import { newLinkWayIn, newPassWayIn, wayFragment, wipeWayIn, type WayIn, type WayKind } from "./evict/reroot";
 import { bytesEqual } from "./evict/statement";
@@ -326,23 +326,46 @@ export function rosterChanges(
   };
 }
 
-/// After a re-root, how long each member waits for the ones ahead of it in the
-/// join order before it offers the room the snapshot the new link needs, and
-/// how many places in that order it waits for at most. The first tries at once.
+/// After a re-root, how long each member waits for the one ahead of it in the
+/// join order before it offers the room the snapshot the new link needs, on
+/// top of the time that one has for sending the document (`rootTurnMs`). The
+/// first tries at once.
 export const ROOT_TURN_MS = 3_000;
-const ROOT_TURNS_MAX = 5;
-/// An offer that changed nothing is made again after a second, then two, and
-/// so on up to this. It carries the whole document each time.
-const ROOT_RETRY_MAX_MS = 15_000;
+/// Past this many places the turns come closer together, so a full room with
+/// many newcomers ahead does not wait long for someone who has the text.
+const ROOT_TURNS_FULL = 5;
+/// A refused offer is made again after a second, then two, and so on up to
+/// this, and so is one the server took that turned out not to be enough. It
+/// carries the whole document each time. All 32 members of a full room doing
+/// so with a 1 MiB document use a tenth of what the room may send.
+const ROOT_RETRY_MAX_MS = 300_000;
+const ROOT_TOO_LARGE_RETRY_MS = 15_000;
+/// Whatever makes the next one due, a tab sends no more than this many bytes a
+/// second of them on average: an eighth of what the room may send (1 MiB a
+/// second), so old edits landing one after another leave room for everyone's
+/// writing.
+const ROOT_BYTES_PER_SEC = 128 * 1024;
+const ROOM_BYTES_PER_SEC = 1024 * 1024;
+
+/// How long the member in place `rank` waits before it offers a snapshot of
+/// about `bytes`, so that the ones ahead have had time to send theirs.
+export function rootTurnMs(rank: number, bytes: number): number {
+  const full = ROOT_TURN_MS + (bytes / ROOT_BYTES_PER_SEC) * 1_000;
+  const close = ROOT_TURN_MS / 3 + (bytes / ROOM_BYTES_PER_SEC) * 1_000;
+  return Math.min(rank, ROOT_TURNS_FULL) * full + Math.max(0, rank - ROOT_TURNS_FULL) * close;
+}
 
 /// What the room still needs after a re-root this tab applied: until a
 /// snapshot under the new root covers everything sealed before it, whoever
 /// holds only the new link is missing text (amendment K).
 interface RootDebt {
-  /// When it was last incurred, on performance.now().
-  since: number;
-  /// What the last offer covered, and when to make one that covers no more.
-  offered: number | null;
+  /// Since when this tab's copy covers everything it knows was sealed before
+  /// the root (up to `end`), on performance.now(). Null while it does not.
+  since: number | null;
+  end: number;
+  /// What the last offer covered, whether that was everything up to `end`,
+  /// and when to make one that adds nothing to it.
+  offered: { covers: number; end: number; whole: boolean } | null;
   tries: number;
   next: number;
   busy: boolean;
@@ -547,6 +570,8 @@ export class Session {
   /// What the room still needs since then, or null once the server's log
   /// holds nothing from before it.
   private rootDebt: RootDebt | null = null;
+  /// When the next offer may go out, on performance.now() (ROOT_BYTES_PER_SEC).
+  private rootPacedUntil = 0;
   private rootSaid: "owed" | "too-large" | null = null;
   /// One past the highest log index sealed before the root this tab opened
   /// the room with, while no snapshot under it has covered that index.
@@ -732,6 +757,7 @@ export class Session {
         onAwareness: (sender, pt) => sessionRef?.awareness?.receive(sender, pt),
         onOpened: (sender, epoch) => sessionRef?.coordinator?.memberReads(sender, epoch),
         onShredFrame: (ft, sender, pt) => void sessionRef?.handleShredFrame(ft, sender, pt),
+        onUncoveredText: () => sessionRef?.snapshotSoon(),
         onOlderRootEntry: () => sessionRef?.owesRoot(),
         onOlderRoot: (held) => sessionRef?.olderRoot(held),
         onSealedBeforeRoot: (end) => sessionRef?.sealedBeforeRoot(end),
@@ -1526,7 +1552,7 @@ export class Session {
   owesRoot(): void {
     if (this.rerootAt === null || this.destroyed || this.removedSaid || this.leftOutSaid || this.rootDebt) return;
     const now = performance.now();
-    this.rootDebt = { since: now, offered: null, tries: 0, next: now, busy: false, tooLarge: false };
+    this.rootDebt = { since: null, end: -1, offered: null, tries: 0, next: now, busy: false, tooLarge: false };
     this.sayRoot();
   }
 
@@ -1569,22 +1595,39 @@ export class Session {
   /// The members take turns in join order, so in a room that works only the
   /// first sends anything. Whichever of them can takes over when those ahead
   /// have left, are slow, or joined with the new link and have no text to
-  /// offer; the server takes this one snapshot from any member.
+  /// offer; the server takes this one snapshot from any member. The turns
+  /// count from when this copy last came to hold everything needed, so members
+  /// who were all waiting for the same entry do not all send at once.
+  ///
+  /// The document goes out again only when that can change something: more
+  /// was sealed before the root than the last offer covered, or time has
+  /// passed (ROOT_RETRY_MAX_MS). Through the first version of this every
+  /// page sent it every 15 seconds for as long as one stray part of a split
+  /// update held it up, which was for good (review C, RC-1).
   payRoot(): void {
     const d = this.rootDebt;
     if (!d || d.busy || this.destroyed || !this.socket.canOfferSnapshot()) return;
     const now = performance.now();
+    this.socket.endOlderSplits(this.doc.cursor.watermark, (i) => this.doc.cursor.has(i));
+    const covers = this.doc.cursor.watermark;
+    const end = this.socket.olderRootEnd;
+    const whole = covers >= end;
+    if (!whole) d.since = null;
+    else if (d.since === null || end !== d.end) d.since = now;
+    d.end = end;
     const me = this.internals.myPeerId;
     const rank = me ? rankOf([...this.internals.roster.values()], fromB64(me)) : -1;
-    if (!turnHasCome(Math.min(rank, ROOT_TURNS_MAX), now - d.since, ROOT_TURN_MS)) return;
+    if (rank < 0) return;
     // From anyone but the elected member the server takes only one that
-    // leaves nothing out, which this copy could not make yet.
-    if (rank > 0 && this.doc.cursor.hasGap) return;
-    const covers = this.doc.cursor.watermark;
-    if (d.offered !== null && covers <= d.offered && now < d.next) return;
-    d.tries = d.offered !== null && covers <= d.offered ? d.tries + 1 : 1;
-    d.next = now + Math.min(1_000 * 2 ** (d.tries - 1), ROOT_RETRY_MAX_MS);
-    d.offered = covers;
+    // leaves nothing out. The elected member's own is of use before that: it
+    // gives the new link all but what is still missing.
+    if (rank > 0 && (d.since === null || now - d.since < rootTurnMs(rank, this.doc.snapshotSize))) return;
+    const adds = d.offered === null || (whole ? !d.offered.whole || end > d.offered.end : covers > d.offered.covers);
+    if (now < (adds ? this.rootPacedUntil : Math.max(d.next, this.rootPacedUntil))) return;
+    d.tries = adds ? 1 : d.tries + 1;
+    const again = Math.min(1_000 * 2 ** (d.tries - 1), ROOT_RETRY_MAX_MS);
+    d.next = now + again;
+    d.offered = { covers, end, whole };
     d.busy = true;
     // Taken now: a rotation that comes later is not answered by this one.
     const asked = this.snapshotAsked;
@@ -1594,9 +1637,20 @@ export class Session {
         // whole document.
         if (rank > 0 && (!(await this.socket.serverHasRead()) || this.rootDebt !== d)) return;
         d.tooLarge = false;
-        if (!(await this.doc.createSnapshot(BigInt(covers), true))) return;
+        if (!(await this.doc.createSnapshot(BigInt(covers), true))) {
+          // Too large: nothing went out, so looking again soon costs the room
+          // nothing, and someone may have made it smaller.
+          if (d.tooLarge) d.next = Math.min(d.next, performance.now() + ROOT_TOO_LARGE_RETRY_MS);
+          return;
+        }
+        this.rootPacedUntil = performance.now() + (this.doc.snapshotSize / ROOT_BYTES_PER_SEC) * 1_000;
         // The PONG says where the room stands, before this resolves.
-        if (!(await this.socket.serverHasRead()) || this.rootDebt === d) return;
+        if (!(await this.socket.serverHasRead())) return;
+        if (this.rootDebt === d) {
+          // Taken, and not enough: the same again would not be either.
+          if (!this.socket.offerRefused) d.next = performance.now() + ROOT_RETRY_MAX_MS;
+          return;
+        }
         this.lastCovered = Math.max(this.lastCovered, covers);
         this.snapshotPaid = Math.max(this.snapshotPaid, asked);
       } finally {
