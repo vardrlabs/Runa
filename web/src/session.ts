@@ -1,6 +1,6 @@
 import * as cbor2 from "cbor2";
 import * as Y from "yjs";
-import { LEFT_OUT, RELOAD_REQUIRED, RunaSocket, fromB64, type JoinAck, type WireRoster } from "./transport/socket";
+import { LEFT_OUT, RELOAD_REQUIRED, RunaSocket, fromB64, type JoinAck, type UnsentState, type WireRoster } from "./transport/socket";
 
 export { RELOAD_REQUIRED };
 import { FT } from "./transport/frame";
@@ -84,14 +84,21 @@ export function stopsOnReloadNotice(kind: "none" | "absolute" | "idle"): boolean
   return kind === "idle";
 }
 
-/// What the page says while the room's log has refused something this tab
-/// wrote, and when that is too large to be sent again as it is.
-export const UNSENT_TEXT =
-  "This room is full and your latest edits did not reach anyone. This tab goes on trying to send them, " +
-  "and this notice goes away once it has. Copy your work out in case it can't.";
-export const UNSENDABLE_TEXT =
-  "Something you added is too large for the space this room has left, so nobody else has it, or anything you wrote after it. " +
-  "If you take it out, this tab sends the rest. Otherwise copy your work out and start a new room.";
+/// What the page says while the room's log does not have something this tab
+/// wrote, and when that takes more space than the room had left.
+export const UNSENT_TEXT: Record<UnsentState, string> = {
+  trying:
+    "This room is full and your latest edits did not reach anyone. This tab goes on trying to send them, " +
+    "and this notice goes away once it has. Copy your work out in case it can't.",
+  "too-large":
+    "Something you added is too large for the space this room had left, so nobody else has it, or anything you wrote after it. " +
+    "If you take it out, this tab sends the rest within seconds. Otherwise it tries again now and then, at most about an hour apart, " +
+    "and this notice goes away once everything has arrived. Copy your work out in case it doesn't.",
+};
+
+/// How often someone who dismissed the second of those and goes on writing is
+/// told again.
+const TOO_LARGE_AGAIN_MS = 120_000;
 
 /// What to do about a disagreement, given what has already been tried.
 ///
@@ -723,8 +730,7 @@ export class Session {
               ? "Your network already has as many connections to this server as one address may. Retrying…"
               : "This server is at its connection limit. Retrying…",
           ),
-        onRepaired: () => sessionRef?.unsentSettled(),
-        onUnsendable: () => sessionRef?.sayUnsent(UNSENDABLE_TEXT),
+        onUnsent: (state) => sessionRef?.unsentChanged(state),
         onDocUpdate: (sender, envelope) =>
           sessionRef?.handleRemoteUpdate(envelope) ?? void sender,
         onSnapshot: (sender, covers, blob, epoch) => sessionRef?.handleSnapshot(sender, covers, blob, epoch),
@@ -794,16 +800,18 @@ export class Session {
           }
           if (action === "history-full") {
             // The room's history is full, so this edit was neither stored nor
-            // relayed. Nobody else saw it. A colour change is not enough
-            // warning for silent data loss.
-            sessionRef?.sayUnsent(UNSENT_TEXT);
+            // relayed. The socket says so from the answer to the edit itself
+            // (`unsentChanged`). A server that gives none has only this.
+            if (socket.acknowledges) return;
+            sessionRef?.unsentChanged("trying");
           }
           events.onTemper("WATCH");
         },
         onEpochStale: () => events.onTemper("WATCH"),
         onSnapshotTooLarge: () => {
           if (sessionRef?.rootTooLarge()) return;
-          if (sessionRef) sessionRef.unsentShown = false;
+          // Its "editing still works" is not true while the room lacks edits.
+          if (sessionRef?.unsent) return;
           events.onHistoryPressure(
             "This document has grown too large to compact its edit history. " +
               "Editing still works, but consider splitting it across rooms.",
@@ -919,28 +927,37 @@ export class Session {
     this.refreshActivity();
   }
 
-  /// The page's notice, if this tab raised one, is that something it wrote has
-  /// not reached the room.
-  private unsentShown = false;
+  /// What this tab wrote that the room does not have, as the socket last said,
+  /// and when the page was told.
+  private unsent: UnsentState | null = null;
+  private unsentSaidAt = 0;
   /// Something was written since that was last said.
   private wroteSinceUnsent = false;
 
-  /// Says that the room does not have what this tab wrote. Every try the log
-  /// refuses comes through here, for as long as it is full, so someone who
-  /// has read and dismissed it is told again only once they have written more.
-  private sayUnsent(text: string): void {
-    if (this.unsentShown && !this.wroteSinceUnsent) return;
-    this.unsentShown = true;
+  /// The socket knows whether the room has everything this tab wrote. It
+  /// repeats itself for as long as the room does not, so someone who has read
+  /// and dismissed the notice is told again only when it says something new, or
+  /// once they have written more. Not taken from ERROR 4004, which can be lost,
+  /// or come for an edit that is sent again on a new connection and stored.
+  private unsentChanged(state: UnsentState | null): void {
+    if (this.destroyed) return;
+    const before = this.unsent;
+    this.unsent = state;
+    if (state === null) {
+      if (before === null) return;
+      this.events.onHistoryPressure(null);
+      if (this.socket.isConnected && !this.socket.isStopped && !this.keyStatus.alarming()) this.events.onTemper("SECURE");
+      return;
+    }
+    const now = performance.now();
+    if (state === before) {
+      if (!this.wroteSinceUnsent) return;
+      if (state === "too-large" && now - this.unsentSaidAt < TOO_LARGE_AGAIN_MS) return;
+    }
     this.wroteSinceUnsent = false;
-    this.events.onHistoryPressure(text);
-  }
-
-  /// The room has everything this tab wrote again.
-  private unsentSettled(): void {
-    if (!this.unsentShown) return;
-    this.unsentShown = false;
-    this.events.onHistoryPressure(null);
-    if (this.socket.isConnected && !this.keyStatus.alarming()) this.events.onTemper("SECURE");
+    this.unsentSaidAt = now;
+    this.events.onHistoryPressure(UNSENT_TEXT[state]);
+    this.events.onTemper("WATCH");
   }
 
   /// A join refused as "no such room" while holding a restart ticket is the
@@ -1245,7 +1262,8 @@ export class Session {
     // been told so.
     if (this.socket.isConnected) this.events.onTemper("SECURE");
     // SECURE must not hide an alarm the coordinator raised a moment ago.
-    if (this.keyStatus.alarming()) this.events.onTemper("WATCH");
+    // Nor that the room still lacks something this tab wrote.
+    if (this.keyStatus.alarming() || this.unsent) this.events.onTemper("WATCH");
     this.events.onJoinAck(ack);
     // Resume rather than replay: asking from 0 on every reconnect pulls the
     // entire room log down again each time. With indexes, resume from exactly

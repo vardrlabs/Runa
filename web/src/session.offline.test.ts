@@ -622,22 +622,112 @@ describe("a removal or link change in the first minute after a restart (audit A5
 });
 
 describe("what the page is told while the room does not have this tab's edits (audit A1, A8)", () => {
-  it("says it once until more is written, and takes it back once the room has them", async () => {
+  const small = { limits: { max_frame_bytes: 4096, frames_per_sec: 1000, bytes_per_sec: 1 << 24 } };
+  const write = async (s: Session, t: string) => {
+    s.doc.setInitialContent(t);
+    await s.doc.flush();
+  };
+  const docs = (ws: FakeWS) => types(ws).filter((t) => t === FT.DOC_UPDATE).length;
+  const nthDoc = (ws: FakeWS, n: number) => waitFor(() => expect(docs(ws)).toBe(n));
+  const ack = (ws: FakeWS, ok: boolean) => ws.deliver(server(FT.DOC_ACK, ok ? { ok, index: 0 } : { ok }));
+  const soon = (s: Session, repairMs: number) =>
+    Object.assign((s.socket as unknown as { opts: object }).opts, { repairMs, splitRepairMs: repairMs });
+
+  it("says it from the refusal, again only once more is written, and takes it back once the room has everything", async () => {
     const { session, seen } = await open();
-    await join(session);
-    const s = session as unknown as { sayUnsent(t: string): void; unsentSettled(): void };
-    lastWS().deliver(server(FT.ERROR, { code: 4004 }));
-    s.sayUnsent(UNSENT_TEXT);
-    expect(seen.pressure).toEqual([UNSENT_TEXT]);
-    session.doc.setInitialContent("more");
-    await session.doc.flush();
-    lastWS().deliver(server(FT.ERROR, { code: 4004 }));
-    expect(seen.pressure).toEqual([UNSENT_TEXT, UNSENT_TEXT]);
+    const ws = await join(session);
+    soon(session, 60);
+    await write(session, "one");
+    await nthDoc(ws, 1);
+    // Its ERROR 4004 was lost: the server's queue for this tab was full.
+    ack(ws, false);
+    expect(seen.pressure).toEqual([UNSENT_TEXT.trying]);
     expect(seen.tempers.at(-1)).toBe("WATCH");
-    s.unsentSettled();
-    s.unsentSettled();
+    await nthDoc(ws, 2);
+    ack(ws, false);
+    expect(seen.pressure).toHaveLength(1);
+    await write(session, "two");
+    await nthDoc(ws, 3);
+    ack(ws, false);
+    expect(seen.pressure).toEqual([UNSENT_TEXT.trying, UNSENT_TEXT.trying]);
+    // Still true in the next connection, where the room is joined again.
+    ws.serverClose(1006);
+    await waitFor(() => expect(FakeWS.all.length).toBe(2));
+    const back = await join(session, [], {}, OTHER);
+    expect(seen.tempers.at(-1)).toBe("WATCH");
+    await nthDoc(back, 1);
+    ack(back, true);
+    expect(seen.pressure.at(-1)).toBeNull();
     expect(seen.tempers.at(-1)).toBe("SECURE");
-    expect(seen.pressure).toEqual([UNSENT_TEXT, UNSENT_TEXT, null]);
+  });
+
+  it("does not say it for an edit that was refused, sent again on a new connection and stored", async () => {
+    const { session, seen } = await open();
+    const ws = await join(session);
+    await write(session, "one");
+    await nthDoc(ws, 1);
+    ws.deliver(server(FT.ERROR, { code: 4004 }));
+    ws.serverClose(1006);
+    await waitFor(() => expect(FakeWS.all.length).toBe(2));
+    const back = await join(session, [], {}, OTHER);
+    await nthDoc(back, 1);
+    ack(back, true);
+    expect(seen.pressure).toEqual([]);
+    expect(seen.tempers.at(-1)).toBe("SECURE");
+  });
+
+  it("does not say in a tab that has stopped that it goes on trying", async () => {
+    for (const code of [4014, 4016, 4017]) {
+      FakeWS.all = [];
+      const { session, seen } = await open();
+      const ws = await join(session);
+      await write(session, "one");
+      await nthDoc(ws, 1);
+      ack(ws, false);
+      ws.deliver(server(FT.ERROR, { code }));
+      ws.serverClose(code);
+      expect(seen.pressure, String(code)).toEqual([UNSENT_TEXT.trying, null]);
+      expect(seen.tempers.at(-1), String(code)).toBe("COLD");
+      expect(seen.tempers.slice(seen.tempers.indexOf("WATCH")), String(code)).not.toContain("SECURE");
+    }
+  });
+
+  it("does not say that editing still works while it does not", async () => {
+    const { session, seen } = await open();
+    const ws = await join(session, [], small);
+    for (let i = 1; i <= 2; i++) {
+      await write(session, String(i).repeat(2500));
+      await nthDoc(ws, i);
+      ack(ws, true);
+    }
+    await write(session, "refused");
+    await nthDoc(ws, 3);
+    ack(ws, false);
+    const s = session as unknown as { internals: { joinPerfMs: number }; trySnapshot(force: boolean): void };
+    s.internals.joinPerfMs = -1e9;
+    s.trySnapshot(true);
+    await settle();
+    expect(seen.pressure).toEqual([UNSENT_TEXT.trying]);
+  });
+
+  it("says of something too large that it waits longer, and does send it again, in a new connection too", async () => {
+    const { session, seen } = await open();
+    const ws = await join(session, [], small);
+    soon(session, 30);
+    await write(session, "P".repeat(6000));
+    for (let n = 2; n <= 8; n += 2) {
+      await nthDoc(ws, n);
+      ack(ws, false);
+      ack(ws, false);
+    }
+    expect(new Set(seen.pressure)).toEqual(new Set([UNSENT_TEXT["too-large"]]));
+    ws.serverClose(1006);
+    await waitFor(() => expect(FakeWS.all.length).toBe(2));
+    const back = await join(session, [], small, OTHER);
+    await nthDoc(back, 2);
+    ack(back, true);
+    ack(back, true);
+    expect(seen.pressure.at(-1)).toBeNull();
   });
 
   it("says that the room is full of people, until it gets in", async () => {

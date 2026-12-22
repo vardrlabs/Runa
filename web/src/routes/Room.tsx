@@ -359,6 +359,8 @@ function JoinableRoom(props: RoomProps) {
     setShredOpen(false);
     setShredPrompt(null);
     setMenuOpen(false);
+    // Nothing is sent from here any more, and typing has stopped.
+    setHistoryPressure(null);
   }, []);
 
   /// The room removed this tab, or moved on without it.

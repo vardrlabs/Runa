@@ -328,6 +328,14 @@ describe("the countdown", () => {
     for (const label of ["Extend +30m", "Shred now"]) expect(buttons()).not.toContain(label);
   });
 
+  it("takes notices about sending down in a tab that sends nothing any more", async () => {
+    await live();
+    await act(async () => events().onHistoryPressure("Editing still works"));
+    expect(page()).toContain("Editing still works");
+    await act(async () => events().onRemoved?.());
+    expect(page()).not.toContain("Editing still works");
+  });
+
   it("says after a restart that ends the room that this tab still has the text", async () => {
     await live();
     await act(async () => events().onServerRestart(-1, false));

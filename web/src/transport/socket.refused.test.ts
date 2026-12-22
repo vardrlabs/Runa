@@ -10,7 +10,7 @@ import type { Identity } from "../crypto/identity";
 import { RunaDoc, mergeWrapped } from "../doc/ydoc";
 import { Keyring } from "../epoch/keyring";
 import { FT, HEADER_LEN, buildJsonFrame, concatBytes, parseFrame } from "./frame";
-import { RunaSocket, readPart, toB64, type SocketEvents } from "./socket";
+import { RunaSocket, readPart, toB64, type SocketEvents, type UnsentState } from "./socket";
 
 const ROOM = new Uint8Array(16).fill(7);
 const PEER = new Uint8Array(16).fill(0x42);
@@ -76,7 +76,7 @@ async function room(opts: { splitRepairMs?: number; events?: Partial<SocketEvent
   const chain = await crypto.subtle.importKey("raw", new Uint8Array(32).fill(8), "HKDF", false, ["deriveBits", "deriveKey"]);
   const keyring = await Keyring.fromRoot(0, key, chain);
   const noop = () => {};
-  const said = { repaired: 0, unsendable: 0 };
+  const said: (UnsentState | null)[] = [];
   const a = new RunaDoc({
     coalescingMs: 1,
     transport: { sendUpdate: (w) => socket.sendUpdate(w), sendSnapshot: async () => {}, sendSyncRequest: noop },
@@ -90,8 +90,7 @@ async function room(opts: { splitRepairMs?: number; events?: Partial<SocketEvent
     events: {
       onJoinAck: noop, onDocUpdate: noop, onSnapshot: noop, onAwareness: noop, onShredFrame: noop, onPeerJoin: noop, onPeerLeave: noop,
       onPurge: noop, onTtlExtended: noop, onError: noop, onSnapshotTooLarge: noop, onEpochStale: noop, onDisconnected: noop,
-      onRepaired: () => void (said.repaired += 1),
-      onUnsendable: () => void (said.unsendable += 1),
+      onUnsent: (state) => void said.push(state),
       ...opts.events,
     },
   });
@@ -122,7 +121,7 @@ async function room(opts: { splitRepairMs?: number; events?: Partial<SocketEvent
     ack(ok);
     return f;
   };
-  return { a, b, socket, keyring, said, write, answer };
+  return { a, b, socket, keyring, said, write, answer, take };
 }
 
 describe("after the log refused an edit", () => {
@@ -138,7 +137,7 @@ describe("after the log refused an edit", () => {
     // last word someone wrote must not wait for the next one.
     await answer(3, false);
     await answer(4, true);
-    await waitFor(() => expect(said.repaired).toBe(1));
+    await waitFor(() => expect(said.at(-1)).toBeNull());
     expect(b.value).toBe("start refused later ");
     await write("and on");
     await answer(5, true);
@@ -198,39 +197,83 @@ describe("after the log refused an edit", () => {
     expect(b.value).toBe("one two");
   });
 
-  it("does not fill the log with parts over and over, and says why nothing goes out", async () => {
+  it("tries a large one less and less often, never gives it up, and sends the rest soon once it is taken out", async () => {
     const { a, b, said, write, answer } = await room();
-    await write("P".repeat(30_000));
-    let n = 0;
-    for (let round = 1; round <= 3; round++) {
-      await answer(n + 1, true);
+    /// Refuses the second part of what is sent, and the parts already under way.
+    const refuseRound = async () => {
+      const n = ws().docs.length;
+      const from = performance.now();
       await waitFor(() => expect(ws().docs.length).toBeGreaterThan(n + 1));
-      await answer(n + 2, false);
-      await sleep(20);
-      // What was already on its way is answered too.
-      while (ws().docs.length > n + 2) {
-        n += 1;
-        ack(false);
-      }
-      n += 2;
-    }
+      const waited = performance.now() - from;
+      ack(true);
+      ack(false);
+      await sleep(15);
+      for (let i = n + 2; i < ws().docs.length; i++) ack(false);
+      return waited;
+    };
+    void write("P".repeat(30_000));
+    const waits: number[] = [];
+    for (let i = 0; i < 5; i++) waits.push(await refuseRound());
+    // 60, 120, 240 and 480 ms after the refusals.
+    expect(waits[4]).toBeGreaterThan(400);
+    expect(new Set(said)).toEqual(new Set(["too-large"]));
     const sent = ws().docs.length;
-    await sleep(700);
-    expect(ws().docs).toHaveLength(sent);
-    expect(said.unsendable).toBe(0);
     await write("more");
-    await waitFor(() => expect(said.unsendable).toBe(1));
+    await sleep(100);
     expect(ws().docs).toHaveLength(sent);
-    // Not at every look, and what was too large is let go as soon as it is
-    // taken out.
-    await write("and more");
-    await sleep(150);
-    expect(said.unsendable).toBe(1);
     a.text.delete(0, 29_000);
     await a.flush();
     await answer(sent + 1, true);
     expect(b.value).toBe(a.value);
-    expect(said.repaired).toBe(1);
+    expect(said.at(-1)).toBeNull();
+  });
+
+  it("is not over while something refused later is still missing, however the queue was merged", async () => {
+    // A repair is on its way when a paste of several parts and one more edit
+    // are written, and the connection goes. The edits of one frame are merged
+    // for the next one, on either side of the paste.
+    for (const behind of [true, false]) {
+      const { a, b, socket, said, write, take } = await room();
+      await write("one ");
+      await waitFor(() => expect(ws().docs).toHaveLength(1));
+      ack(false);
+      await waitFor(() => expect(ws().docs).toHaveLength(2));
+      await write("P".repeat(12_000));
+      await write("small ");
+      await waitFor(() => expect(ws().docs).toHaveLength(5));
+      const n = FakeWS.all.length;
+      const q = socket as unknown as { compactOutbox(): void; outbox: { parts: unknown }[] };
+      const compact = q.compactOutbox.bind(q);
+      q.compactOutbox = () => {
+        compact();
+        if (behind) q.outbox.sort((x, y) => Number(x.parts === null) - Number(y.parts === null));
+      };
+      ws().close();
+      await waitFor(() => expect(FakeWS.all).toHaveLength(n + 1));
+      ws().join();
+      await waitFor(() => expect(ws().docs).toHaveLength(3));
+      expect(q.outbox.map((i) => i.parts === null)).toEqual(behind ? [false, true] : [true, false]);
+      const split = behind ? [true, false, true] : [true, true, false];
+      const frames = ws().docs.slice();
+      for (const [i, ok] of split.entries()) {
+        if (ok) await take(frames[i]);
+        ack(ok);
+      }
+      expect(said.at(-1)).toBe("too-large");
+      while (said.at(-1) !== null) {
+        const at = ws().docs.length;
+        await waitFor(() => expect(ws().docs.length).toBeGreaterThan(at));
+        await sleep(10);
+        for (const f of ws().docs.slice(at)) {
+          await take(f);
+          ack(true);
+        }
+      }
+      expect(b.value).toBe(a.value);
+      expect(b.ydoc.store.pendingStructs).toBeNull();
+      socket.close();
+      expect(said.at(-1)).toBeNull();
+    }
   });
 
   it("survives a reconnect while it is on its way, with what was typed meanwhile", async () => {
@@ -243,7 +286,7 @@ describe("after the log refused an edit", () => {
     await waitFor(() => expect(FakeWS.all).toHaveLength(2));
     ws().join();
     await answer(1, true);
-    await waitFor(() => expect(said.repaired).toBe(1));
+    await waitFor(() => expect(said.at(-1)).toBeNull());
     expect(b.value).toBe(a.value);
     expect(ws().docs).toHaveLength(1);
   });
@@ -259,7 +302,7 @@ describe("after the log refused an edit", () => {
     await waitFor(() => expect(FakeWS.all).toHaveLength(2));
     ws().join({ log_id: "log-2" });
     await answer(1, true);
-    await waitFor(() => expect(said.repaired).toBe(1));
+    await waitFor(() => expect(said.at(-1)).toBeNull());
     expect(b.value).toBe("refused offline");
     await sleep(120);
     expect(ws().docs).toHaveLength(1);

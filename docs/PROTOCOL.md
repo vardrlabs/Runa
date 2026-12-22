@@ -554,11 +554,17 @@ window were lost, and nothing noticed.
   more so that the tabs of a full room do not all try at once, the client sends
   one update with everything the log is missing from its copy as it is then,
   without the rest of the document. Each refusal doubles the wait, up to two
-  minutes. A reconnect does not cut it short. One that takes several frames
-  leaves parts in the log when it is refused, so it is tried again only after
-  five minutes, and after three such refusals only once it is at most half the
-  size of the smallest one refused. In Steady mode it leaves on a tick like any
-  edit.
+  minutes. A reconnect does not cut it short, but if the join finds a new log
+  (amendment I) the whole document goes out at once. One that takes several
+  frames leaves parts in the log when it is refused, so it is tried again only
+  after five minutes, then ten, twenty and so on up to an hour, for as long as
+  the tab is open, or within seconds once it is at most half the size of the
+  smallest one refused. In Steady mode it leaves on a tick like any edit.
+  Nothing counts as made good until an update with everything refused so far is
+  stored: one refused while that update waited goes into the next. The page
+  says that the room lacks something from the first `{ok: false}` until then,
+  and goes by that answer, not by ERROR 4004, which the server may drop when
+  the connection's queue is full.
 - No encrypted frame is sent before JOIN_ACK. Until then the client does not
   know the peer id that receivers bind into the AAD, so anything it sent would
   be rejected by every peer while the server stored it regardless.
