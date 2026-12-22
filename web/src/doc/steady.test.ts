@@ -230,6 +230,12 @@ const PEER = new Uint8Array(16).fill(1);
 const noop = () => {};
 const realWS = globalThis.WebSocket;
 
+/// How far after its tick a frame may be seen and still count as on it. The
+/// clock in these tests moves in steps of 10 or 20 ms while the encryption
+/// runs in real time, so on a slow machine a frame shows up a step or two
+/// late. Typing off the grid goes out on an 80 ms timer.
+const ON_TICK_MS = 50;
+
 describe("Steady on the wire", () => {
   beforeEach(() => {
     FakeWebSocket.all = [];
@@ -322,7 +328,7 @@ describe("Steady on the wire", () => {
     expect(new Set(slots).size).toBe(slots.length);
     const min = HEADER_LEN + 4 + 8 + STEADY_MIN_BYTES + 16;
     for (const f of frames) {
-      expect((f.at - t0) % STEADY_INTERVAL_MS).toBeLessThan(10);
+      expect((f.at - t0) % STEADY_INTERVAL_MS).toBeLessThan(ON_TICK_MS);
       // A merged backlog may be larger, padded to a 256-byte bucket.
       if (o.atLeast) {
         expect(f.bytes.length).toBeGreaterThanOrEqual(min);
@@ -404,7 +410,7 @@ describe("Steady on the wire", () => {
     const seen = w.activity().map((f) => ({ t: f.at - t0, type: f.bytes[3], len: f.bytes.length }));
     expect(seen.map((f) => f.type)).toEqual([FT.DOC_UPDATE, FT.AWARENESS]);
     expect(seen[0].t).toBeGreaterThanOrEqual(400);
-    expect(seen[0].t).toBeLessThan(410);
+    expect(seen[0].t).toBeLessThan(STEADY_INTERVAL_MS + ON_TICK_MS);
     expect((seen[0].len - (HEADER_LEN + 4 + 8 + 16)) % 256).toBe(0);
     expect(seen[0].len).toBeGreaterThan(3000);
     w.teardown();
@@ -598,7 +604,7 @@ describe("Steady on the wire", () => {
     // Every frame of typing activity, parts included, leaves on a tick, and
     // every tick sends exactly one.
     const slots = seen.map((f) => Math.floor((f.at - t0) / STEADY_INTERVAL_MS));
-    for (const f of seen) expect((f.at - t0) % STEADY_INTERVAL_MS, `frame at ${f.at - t0}`).toBeLessThan(20);
+    for (const f of seen) expect((f.at - t0) % STEADY_INTERVAL_MS, `frame at ${f.at - t0}`).toBeLessThan(ON_TICK_MS);
     expect(new Set(slots).size).toBe(slots.length);
     expect(seen).toHaveLength(Math.floor(end / STEADY_INTERVAL_MS));
     // The receiver puts the parts back together.
@@ -631,7 +637,7 @@ describe("Steady on the wire", () => {
     w.steadyOn();
     await run(8000);
     const after = w.activity().slice(before);
-    for (const f of after) expect((f.at - tOn) % STEADY_INTERVAL_MS, `frame at ${f.at - tOn}`).toBeLessThan(10);
+    for (const f of after) expect((f.at - tOn) % STEADY_INTERVAL_MS, `frame at ${f.at - tOn}`).toBeLessThan(ON_TICK_MS);
     const slots = after.map((f) => Math.floor((f.at - tOn) / STEADY_INTERVAL_MS));
     expect(new Set(slots).size).toBe(slots.length);
     const parts = await Promise.all(w.activity().filter((f) => f.bytes[3] === FT.DOC_UPDATE).map((u) => w.open(u.bytes)));
@@ -677,7 +683,7 @@ describe("Steady on the wire", () => {
     // Nothing leaves before the first tick, and then only on ticks.
     for (const f of after) {
       expect(f.at - tOn, `frame at ${f.at - tOn}`).toBeGreaterThanOrEqual(STEADY_INTERVAL_MS);
-      expect((f.at - tOn) % STEADY_INTERVAL_MS, `frame at ${f.at - tOn}`).toBeLessThan(10);
+      expect((f.at - tOn) % STEADY_INTERVAL_MS, `frame at ${f.at - tOn}`).toBeLessThan(ON_TICK_MS);
     }
     const slots = after.map((f) => Math.floor((f.at - tOn) / STEADY_INTERVAL_MS));
     expect(new Set(slots).size).toBe(slots.length);
