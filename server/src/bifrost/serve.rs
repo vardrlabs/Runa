@@ -37,10 +37,14 @@
 //!   IPv6 client holds as many places as the largest of its /64, /56 and /48
 //!   groups, so one routed /48 is one holder; Tor circuits and IPv4 addresses
 //!   are one each;
+//! - a connection that ends before its client has taken everything it was sent
+//!   gets a bounded time to take the rest, and is then reset. A websocket's
+//!   does too (`linger`);
 //! - when the server stops, connections still in flight get `DRAIN_LIMIT`
-//!   to finish before the process exits anyway.
+//!   to finish, and ended ones `linger::AT_STOP` to be taken, before the
+//!   process exits anyway.
 //!
-//! A connection leaves all of these when it becomes a websocket: hyper hands
+//! A connection leaves all but that one when it becomes a websocket: hyper hands
 //! the socket to the websocket layer, which has its own caps and its own
 //! write limit, and the connection's task here ends.
 //!
@@ -84,6 +88,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
 
+use crate::bifrost::linger::{self, Lingering};
 use crate::config::Config;
 use crate::heimdall::clientip;
 
@@ -99,7 +104,7 @@ pub const MAX_HEAD_BYTES: usize = 16 * 1024;
 pub const DRAIN_LIMIT: Duration = Duration::from_secs(10);
 
 /// The per-connection limits `serve` applies.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct HttpLimits {
     pub header_timeout: Duration,
     pub max_head_bytes: usize,
@@ -108,6 +113,10 @@ pub struct HttpLimits {
     pub max_connections: usize,
     pub max_per_client: usize,
     pub trusted_proxy: bool,
+    /// Where connections go when they end with something unsent. Clones share
+    /// it, so its bound is the process's and not each listener's: every
+    /// websocket may have come in through one of them.
+    pub lingering: Arc<Lingering>,
 }
 
 impl HttpLimits {
@@ -120,6 +129,7 @@ impl HttpLimits {
             max_connections: cfg.max_http_connections,
             max_per_client: cfg.max_http_conns_per_ip,
             trusted_proxy: cfg.trusted_proxy,
+            lingering: Lingering::new(cfg.max_lingering_sockets(), linger::STALL, linger::TOTAL),
         }
     }
 
@@ -201,6 +211,7 @@ where
         next_id: AtomicU64::new(0),
         origin: Instant::now(),
         said_full: AtomicU64::new(0),
+        lingering: limits.lingering.clone(),
     });
 
     loop {
@@ -235,6 +246,7 @@ where
             "connections still open after the drain limit; stopping anyway"
         );
     }
+    limits.lingering.emptied(linger::AT_STOP).await;
 }
 
 /// Connections the onion listener holds between accept and admission, while
@@ -265,6 +277,7 @@ struct Shared {
     origin: Instant,
     /// When the listener last said it was full, in ms after `origin` plus one.
     said_full: AtomicU64,
+    lingering: Arc<Lingering>,
 }
 
 impl Shared {
@@ -539,12 +552,15 @@ async fn serve_connection<L: Accept>(
     // the way `into_make_service_with_connect_info` gave it before.
     let router = TowerToHyperService::new(shared.app.clone());
     let per_request = shared.per_request.then(|| shared.clone());
+    progress.set_client(clientip::socket_groups(false, &HeaderMap::new(), peer));
+    let served = progress.clone();
     let service = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
         req.extensions_mut().insert(ConnectInfo(peer));
         let held = match &per_request {
             None => None,
             Some(shared) => {
                 let groups = clientip::client_groups(true, req.headers(), peer);
+                served.set_client(groups.clone());
                 match shared.start_request(id, groups) {
                     Ok(token) => Some(RequestHeld { shared: shared.clone(), id, token }),
                     Err(why) => {
@@ -569,7 +585,7 @@ async fn serve_connection<L: Accept>(
         })
     });
 
-    let io = Watched { io, progress: progress.clone() };
+    let io = Watched { io: Some(io), progress: progress.clone(), lingering: shared.lingering.clone() };
     let conn = shared.builder.serve_connection(TokioIo::new(io), service).with_upgrades();
     let write_stall = shared.write_stall;
 
@@ -755,6 +771,9 @@ struct WriteProgress {
     /// Wakes the task when a stall begins or the connection is closed to
     /// make room.
     wake: Notify,
+    /// Whose connection this is, as groups (`clientip::socket_groups`): the
+    /// peer, or behind a proxy whoever sent the latest request on it.
+    client: Mutex<Vec<String>>,
 }
 
 fn ms_since(origin: Instant) -> u64 {
@@ -770,7 +789,16 @@ impl WriteProgress {
             evicted: AtomicBool::new(false),
             wrote_at: AtomicU64::new(0),
             wake: Notify::new(),
+            client: Mutex::new(Vec::new()),
         }
+    }
+
+    fn set_client(&self, groups: Vec<String>) {
+        *self.client.lock().unwrap_or_else(|e| e.into_inner()) = groups;
+    }
+
+    fn take_client(&self) -> Vec<String> {
+        std::mem::take(&mut *self.client.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn note_write(&self, result: &Poll<io::Result<usize>>) {
@@ -807,29 +835,40 @@ impl WriteProgress {
 
 /// A connection's socket, reporting each write's progress. It stays under
 /// the connection after a websocket upgrade, where nothing reads the reports
-/// any more and it is a plain socket.
+/// any more and it is a plain socket until it ends.
 struct Watched {
-    io: TcpStream,
+    /// None only while it is being dropped.
+    io: Option<TcpStream>,
     progress: Arc<WriteProgress>,
+    lingering: Arc<Lingering>,
+}
+
+impl Watched {
+    fn socket(&mut self) -> Pin<&mut TcpStream> {
+        Pin::new(self.io.as_mut().expect("the socket is there until this is dropped"))
+    }
 }
 
 impl Drop for Watched {
     fn drop(&mut self) {
+        let Some(io) = self.io.take() else { return };
         if self.progress.abort.load(Ordering::Relaxed) {
-            let _ = self.io.set_zero_linger();
+            let _ = io.set_zero_linger();
+        } else {
+            self.lingering.end(io, self.progress.take_client());
         }
     }
 }
 
 impl AsyncRead for Watched {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_read(cx, buf)
+        self.socket().poll_read(cx, buf)
     }
 }
 
 impl AsyncWrite for Watched {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        let result = Pin::new(&mut self.io).poll_write(cx, buf);
+        let result = self.socket().poll_write(cx, buf);
         self.progress.note_write(&result);
         result
     }
@@ -839,21 +878,21 @@ impl AsyncWrite for Watched {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let result = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        let result = self.socket().poll_write_vectored(cx, bufs);
         self.progress.note_write(&result);
         result
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.io.is_write_vectored()
+        self.io.as_ref().is_some_and(|io| io.is_write_vectored())
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
+        self.socket().poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
+        self.socket().poll_shutdown(cx)
     }
 }
 

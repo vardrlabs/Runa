@@ -20,7 +20,6 @@ use runa_server::build_router;
 use runa_server::runar::evict;
 use runa_server::sha2::{Digest, Sha256};
 use serde_json::{json, Value};
-use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -52,7 +51,11 @@ fn config() -> runa_server::config::Config {
 }
 
 async fn spawn(cfg: runa_server::config::Config) -> (String, runa_server::AppState) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // With the buffers `main` gives it. Left to size them itself, Linux keeps
+    // megabytes for a slow reader, who then sees its connection end only once
+    // it has read them all.
+    let (recv, send) = (cfg.socket_recv_buffer, cfg.socket_send_buffer);
+    let listener = runa_server::bifrost::serve::bind_listener("127.0.0.1:0".parse().unwrap(), recv, send).unwrap();
     let addr = listener.local_addr().unwrap();
     let state = runa_server::AppState::new(cfg);
     let app = build_router(state.clone());

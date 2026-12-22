@@ -129,7 +129,7 @@ fn the_deploys_sizing_check_comes_to_the_servers_own_figure() {
         "RUNA_MAX_FRAME=2097152\nRUNA_MAX_QUEUE_KB=1024\nRUNA_MAX_HTTP_CONNECTIONS=1\nRUNA_MAX_ROOMS=4096\n".into(),
         "RUNA_SOCKET_RCVBUF_KB=256\nRUNA_SOCKET_SNDBUF_KB=1\nRUNA_MAX_TOTAL_LOG_MB=0\nRUNA_MAX_CONNECTIONS=0\n".into(),
         // The Dockerfile's values.
-        "RUNA_MAX_TOTAL_LOG_MB=96\nRUNA_MAX_ROOMS=128\nRUNA_MAX_CONNECTIONS=36\nRUNA_MAX_QUEUE_KB=2048\nRUNA_MAX_HTTP_CONNECTIONS=32\n".into(),
+        "RUNA_MAX_TOTAL_LOG_MB=64\nRUNA_MAX_ROOMS=128\nRUNA_MAX_CONNECTIONS=30\nRUNA_MAX_QUEUE_KB=2048\nRUNA_MAX_HTTP_CONNECTIONS=32\n".into(),
     ];
     for file in &files {
         let settings: Vec<_> =
@@ -188,4 +188,30 @@ fn every_file_that_states_the_shipped_sizing_states_the_same() {
     for (name, text) in [("runa.env", env), ("deploy-oracle.sh", script), ("DEPLOY.md", guide)] {
         assert!(text.contains(&format!("{worst} MB")), "{name} does not give the shipped worst case, {worst} MB");
     }
+}
+
+/// The container's two sets of values: what the image has by default, and
+/// what `deploy-docker.sh` gives it. Each has to fit the memory it is run with
+/// and to come to the figure its file states.
+#[test]
+fn the_container_sizings_fit_and_come_to_what_their_files_say() {
+    let image = include_str!("../../Dockerfile");
+    let script = include_str!("../../scripts/deploy-docker.sh");
+    let set = |key: &str| {
+        let v = image.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('=')).unwrap_or_else(|| panic!("no {key}"));
+        v.trim_end_matches('\\').trim()
+    };
+    let keys =
+        ["RUNA_MAX_TOTAL_LOG_MB", "RUNA_MAX_ROOMS", "RUNA_MAX_CONNECTIONS", "RUNA_MAX_QUEUE_KB", "RUNA_MAX_HTTP_CONNECTIONS"];
+    let mut settings: Vec<_> = keys.iter().map(|&k| (k, set(k))).collect();
+    let worst = field(&boot(&settings), "worst_case_mib");
+    assert!(image.contains(&format!("work out to {worst} MB")), "the Dockerfile's values come to {worst} MB");
+    assert!(worst < 512, "{worst} MB in a 512 MB container");
+    for (value, ours) in settings.iter_mut().zip(["LOG_MB", "MAX_ROOMS", "MAX_CONNS", "QUEUE_KB"]) {
+        value.1 = given(script, ours);
+    }
+    let worst = field(&boot(&settings), "worst_case_mib");
+    assert!(script.contains(&format!("come to {worst} MB")), "deploy-docker.sh's values come to {worst} MB");
+    assert_eq!(given(script, "MEM"), "2g");
+    assert!(worst < 2048, "{worst} MB in a 2 GB container");
 }

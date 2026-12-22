@@ -22,22 +22,23 @@ SSH_KEY=${RUNA_SSH_KEY:-$HOME/.ssh/id_ed25519}
 
 # Sizing. Container memory and the RUNA_* ceilings must move together:
 #   peak ~= 25 MB + 40 MB rate-limiter tables + 16 MB file threads' stacks
-#           + 1.05 x LOG_MB
+#           + 2 x LOG_MB (history, and the holes the allocator leaves in it)
 #           + CONNECTIONS x (QUEUE_KB + 4 x (1 MiB frame + 8 KB)
 #                            + 2 x (1 MiB frame + 24 KB)
 #                            + 2 x 64 KB receive buffer + 2 x 64 KB send buffer)
 #           + 160 B x max(64 x ROOMS, 65536) records of ended rooms (~10 MB)
 #           + 544 KB x RUNA_MAX_HTTP_CONNECTIONS HTTP places (32 in the container,
 #             set by the Dockerfile; this script passes no value of its own)
+#           + CONNECTIONS x 256 KB sockets of ended connections
 # The queue is never less than two frames (2048 KB), whatever QUEUE_KB says.
-# These defaults come to 1927 MB. The server prints its own figure at boot as
+# These defaults come to 1923 MB. The server prints its own figure at boot as
 # worst_case_mib, and an error if it is over MEM. docs/DEPLOY.md, Sizing,
 # explains the terms.
 MEM=${RUNA_MEM:-2g}
-LOG_MB=${RUNA_LOG_MB:-400}
+LOG_MB=${RUNA_LOG_MB:-256}
 MAX_ROOMS=${RUNA_ROOMS:-512}
 MAX_PEERS=${RUNA_PEERS:-32}
-MAX_CONNS=${RUNA_CONNS:-168}
+MAX_CONNS=${RUNA_CONNS:-152}
 QUEUE_KB=${RUNA_QUEUE_KB:-2048}
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

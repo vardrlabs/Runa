@@ -64,7 +64,7 @@ Re-run it to ship an update; it is idempotent. Other knobs:
 | `RUNA_SSH_USER` | `ubuntu` | |
 | `RUNA_SSH_KEY` | `~/.ssh/id_ed25519` | |
 | `RUNA_MEM_MAX` / `RUNA_MEM_HIGH` | `2560M` / `2200M` | cgroup caps |
-| `RUNA_LOG_MB` | `400` | retained ciphertext, all rooms |
+| `RUNA_LOG_MB` | `256` | retained ciphertext, all rooms |
 | `RUNA_ROOMS` / `RUNA_PEERS` | `512` / `32` | |
 | `RUNA_CONNS` / `RUNA_QUEUE_KB` | `168` / `2048` | the queue is never less than 2048 |
 | `RUNA_NEIGHBOUR_URL` | *(unset)* | a service to health-check afterwards |
@@ -176,18 +176,30 @@ worst case is whatever you configure:
 peak ≈ 25 MB baseline
      + 40 MB rate-limiter tables, every one full
      + 16 MB stacks of the eight threads that read files
-     + 1.05 × RUNA_MAX_TOTAL_LOG_MB      (the allocator's slack)
+     + 2 × RUNA_MAX_TOTAL_LOG_MB         (history, and the allocator's holes in it)
      + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB
                                + 4 × (RUNA_MAX_FRAME + 8 KB) + 2 × (RUNA_MAX_FRAME + 24 KB)
                                + 2 × RUNA_SOCKET_RCVBUF_KB + 2 × RUNA_SOCKET_SNDBUF_KB)
      + 160 B × max(64 × RUNA_MAX_ROOMS, 65,536)   (records of ended rooms)
      + 544 KB × RUNA_MAX_HTTP_CONNECTIONS × listeners   (HTTP connections)
+     + RUNA_MAX_CONNECTIONS × (2 × RUNA_SOCKET_RCVBUF_KB + 2 × RUNA_SOCKET_SNDBUF_KB)
+                                         (sockets of ended connections)
 ```
 
-The history budget needs only the allocator's slack on top, because it counts
-what an entry really costs: the server charges every entry 176 bytes beside
-its frame, for its record and its allocations. The thread stacks are there
-because the server locks its memory, so a thread's whole stack is resident
+The history budget counts what an entry costs, 176 bytes beside its frame for
+its record and its allocations, and the sum counts the whole budget twice. The
+second half is for memory the allocator can't use again. The server makes each
+history entry just before the copies of it that go to the room's members.
+Members who stop reading keep those copies waiting, and once they read on, every
+entry is left with a hole behind it that a slightly larger frame doesn't fit
+into. In a test on Linux with the shipped unit, 382 MB of history held 737 MB
+that way, and 202 MB sent from one address held 423 MB. The server locks its
+memory, so it can't hand even the empty pages back. This sum used to allow 5%.
+Two times is what I measured and I haven't shown that nothing does worse: the
+same pattern run against the allocator alone, with no network limits in the way,
+went to four times. That is one reason the unit's caps sit above the sum.
+
+The thread stacks are there because the server locks its memory, so a thread's whole stack is resident
 from the start.
 
 Two things in the connection term are easy to miss. The queue is never less
@@ -321,29 +333,44 @@ measured). RÚNA holds the unsent part of each answer to 32 KiB with
 `TCP_NOTSENT_LOWAT`; without it, 128 held downloads pinned 313 MiB of socket
 memory.
 
-The shipped values, 400 MB of history, 168 concurrent websockets (42 from one
+The last term is for connections that have already ended. When the server closes
+a connection whose client has not taken everything yet, the kernel keeps the
+socket and what is left in it, and offers it to the client for over five
+minutes. In a test on Linux, members who stopped reading, were dropped and
+joined again left 10,850 such sockets and 425 MB behind in five minutes, and
+nothing counted them. The server now gives such a client up to 30 seconds
+without taking a byte, and two minutes in all, and then resets the connection,
+which frees the memory at once, and the same test holds 8 MB. That is long enough for someone on a slow link
+to get the last thing they were sent, which may be the new link of their room or
+the ticket that brings it back after a restart. At most as many sockets as
+`RUNA_MAX_CONNECTIONS` wait like this at once, over both listeners, so a restart
+can close every websocket at the same moment. When there are more, the client
+that holds the most of them loses the one that has gone longest without taking
+anything. A server that is stopping waits up to three seconds for them.
+
+The shipped values, 256 MB of history, 168 concurrent websockets (42 from one
 address, and 84 from all the clients of one IPv6 /48 or from all Tor visitors
-together) and 128 HTTP places on each of two listeners, work out to 2046 MB.
-That leaves about 150 MB under `MemoryHigh=2200M` and about 510 MB under the
+together) and 128 HTTP places on each of two listeners, work out to 2180 MB.
+That leaves 20 MB under `MemoryHigh=2200M` and 380 MB under the
 `MemoryMax=2560M` cap for what the formula does not model. Without the onion
-service it is 1978 MB. On a box that can only spare 2 GB,
-`RUNA_MAX_CONNECTIONS=126` and `RUNA_MAX_CONNS_PER_IP=31` come to 1696 MB, which
+service it is 2112 MB. On a box that can only spare 2 GB,
+`RUNA_MAX_CONNECTIONS=112` and `RUNA_MAX_CONNS_PER_IP=28` come to 1699 MB, which
 fits `RUNA_MEM_HIGH=1700M RUNA_MEM_MAX=2G`.
 
 **A box set up before 0.6.0 needs three lines changed by hand.** Every release
 from 0.5.0 to 0.5.6 shipped 700 MB of history, 512 websockets and 64 from one
-address. That really comes to 5226 MB with the onion service on, or 5158
+address. That really comes to 6019 MB with the onion service on, or 5951
 without, and a redeploy keeps an existing `/etc/runa/runa.env`. Set these there
 before you deploy 0.6.0:
 
 ```
-RUNA_MAX_TOTAL_LOG_MB=400
+RUNA_MAX_TOTAL_LOG_MB=256
 RUNA_MAX_CONNECTIONS=168
 RUNA_MAX_CONNS_PER_IP=42
 ```
 
 The connections alone are not enough: with 700 MB of history left in, it is
-still 2361 MB. The deploy works out what the kept file allows and prints a
+still 3068 MB. The deploy works out what the kept file allows and prints a
 warning if it is over `MemoryHigh`, or if it holds a value the server can't read.
 
 The server prints its own figure for whatever it was given at boot, as
@@ -476,11 +503,13 @@ take over from there.
 The stop limit comes after the restart countdown and the handover. The
 handover gives every member still connected their room's ticket at once,
 ahead of anything queued for them, waits up to 2 s in all for the tickets to
-be written, then waits up to 3 s for the connections to close. So the
-longest stop is `RUNA_SHUTDOWN_GRACE_SECS`, plus 2 s, plus 3 s, plus the 10 s
-drain, however many members there are, and that has to stay below
-`TimeoutStopSec` in `runa.service` (90 s as shipped). With the shipped 60 s
-grace that is 75 s. Through 0.5.6 the tickets went out one member at a time,
+be written, then waits up to 3 s for the connections to close. After the drain,
+the server waits up to 3 s more for clients that are still taking the last of
+what they were sent, because once the process is gone, someone who is still
+typing would lose their ticket to a reset. So the longest stop is
+`RUNA_SHUTDOWN_GRACE_SECS`, plus 2 s, plus 3 s, plus the 10 s drain, plus 3 s,
+however many members there are, and that has to stay below `TimeoutStopSec` in
+`runa.service` (90 s as shipped). With the shipped 60 s grace that is 78 s. Through 0.5.6 the tickets went out one member at a time,
 with up to 2 s for each member whose connection was backed up, behind
 whatever was already queued for them.
 
@@ -629,10 +658,11 @@ curl -s https://runa.example.com/version
   changes it ends every open room. A crash skips the handover, so
   `Restart=on-failure` brings the service back without them. A non-zero
   restart count in `systemctl status runa` is worth investigating.
-- **The handover needs about five seconds after the countdown.** Tickets go
+- **The handover needs up to eight seconds after the countdown.** Tickets go
   to every member at once, ahead of anything queued for them, with at most
   2 s spent waiting for them to be written, and the process then waits up to
-  3 s for the connections to close. `TimeoutStopSec` must cover `RUNA_SHUTDOWN_GRACE_SECS`
+  3 s for the connections to close and 3 s for the last bytes to be taken.
+  `TimeoutStopSec` must cover `RUNA_SHUTDOWN_GRACE_SECS`
   plus that; the shipped 90 s against a 60 s countdown does.
 - **Shared rooms cannot be created for a minute after each start** while a
   restart key is set: `POST /api/rooms/named` answers 503 `RESTARTING`, and

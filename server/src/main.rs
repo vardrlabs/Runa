@@ -64,8 +64,9 @@ async fn run(hardening: memguard::HardeningReport) -> Result<()> {
         http_listeners = cfg.http_listeners(),
         worst_case_mib = cfg.worst_case_bytes() / (1024 * 1024),
         "resource ceiling: retained ciphertext will not exceed max_total_log_mib \
-         across all rooms, and clients cannot make the process hold more than \
-         worst_case_mib; set RUNA_MAX_TOTAL_LOG_MB and RUNA_MAX_CONNECTIONS to fit the host"
+         across all rooms. worst_case_mib is the memory to allow for: every limit at its fullest, \
+         history at twice its budget for what the allocator loses between entries. Set \
+         RUNA_MAX_TOTAL_LOG_MB and RUNA_MAX_CONNECTIONS to fit the host"
     );
     // The unit or the container caps this process on its own, from another
     // file, and the two drift apart: a kept runa.env can allow far more than
@@ -125,7 +126,7 @@ async fn run(hardening: memguard::HardeningReport) -> Result<()> {
         onion_task = Some(tokio::spawn(serve::serve(
             onion::TorListener::new(listener),
             onion_app,
-            limits,
+            limits.clone(),
             stopped(),
         )));
         tracing::info!(%onion_addr, "onion listener ready: one client per Tor circuit");

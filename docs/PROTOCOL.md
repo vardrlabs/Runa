@@ -356,6 +356,12 @@ link is slower than the room's budget can still be dropped by a member who
 sends frames it must have (DOC_UPDATE) at the budget: the server drops a
 reader that cannot keep up rather than slow the whole room down to it.
 
+What the server had already written when it closed a connection, the close code
+included, is still delivered to a client that goes on taking it. One that takes
+nothing for 30 seconds, or has not finished after two minutes, is reset. The
+number of closed connections waiting this way is bounded, and past the bound
+the client holding the most of them loses one of its own.
+
 ## Amendments to the master spec's table (documented honestly)
 
 **A · PURGE_ACK (0x14).** Spec §5.6 step 9 has clients acknowledge a shred so

@@ -258,7 +258,18 @@ async fn join(server: &str, k: &Keys, key: Signer) -> Member {
 
 /// `join`, asking for what `caps` says as well.
 async fn join_with(server: &str, k: &Keys, key: Signer, caps: Value) -> Member {
-    let mut ws = connect(server, &k.hex).await;
+    join_on(connect(server, &k.hex).await, k, key, caps).await
+}
+
+/// `join`, over a connection the test made.
+async fn join_over(stream: tokio::net::TcpStream, server: &str, k: &Keys, key: Signer) -> Member {
+    let url = format!("{}/socket/{}", server.replacen("http://", "ws://", 1), k.hex);
+    let stream = tokio_tungstenite::MaybeTlsStream::Plain(stream);
+    let ws = tokio_tungstenite::client_async(url.into_client_request().unwrap(), stream).await.unwrap().0;
+    join_on(ws, k, key, json!({})).await
+}
+
+async fn join_on(mut ws: Ws, k: &Keys, key: Signer, caps: Value) -> Member {
     let mut body = json!({
         "auth_key": B64.encode(k.auth),
         "pubkey": B64.encode(key.public()),
@@ -418,6 +429,54 @@ async fn a_commit_removes_the_target_and_swaps_the_way_in() {
     assert_eq!(ack["root_epoch"], 1);
     assert_eq!(ack["kdf"]["salt"], B64.encode(c.salt));
     assert_eq!(ack["config_blob"], B64.encode(&c.config));
+}
+
+/// The reason is the last thing a removed member is sent, so on a slow link it
+/// is still in the kernel, behind their backlog, when the server is done with
+/// them. They go on typing meanwhile, since their page doesn't know yet, and a
+/// socket closed with that unread was reset and took the reason with it.
+#[tokio::test]
+async fn a_removed_member_on_a_slow_link_who_goes_on_typing_is_still_told_why() {
+    use runa_server::bifrost::serve;
+    // Through the server's own accept loop, which is what ends the socket.
+    let c = cfg();
+    let listener = serve::bind_listener("127.0.0.1:0".parse().unwrap(), c.socket_recv_buffer, c.socket_send_buffer).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let limits = serve::HttpLimits::from_config(&c);
+    tokio::spawn(serve::serve(listener, build_router(runa_server::AppState::new(c)), limits, std::future::pending()));
+    let s = format!("http://{addr}");
+    let k = create(&s).await;
+    let mut a = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::p256()).await;
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_recv_buffer_size(4096).unwrap();
+    let mut t = join_over(sock.connect(addr).await.unwrap(), &s, &k, Signer::ed()).await;
+    // More than the member's own side takes unread (about 320 KB on macOS).
+    let edits = if cfg!(target_os = "macos") { 64 } else { 5 };
+    for _ in 0..edits {
+        a.ws.send(frame(&k.hex, 0x03, 0, &[7u8; 5 * 1024])).await.unwrap();
+    }
+    let c = Commit::new(0, named(&t));
+    let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
+    propose_and_commit(&k, &mut a, &mut [&mut b], 0, &body).await;
+    for _ in 0..4 {
+        let _ = t.ws.send(frame(&k.hex, 0x03, 0, &[1u8; 1024])).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The server has let them go; what they were sent is still on its way.
+    assert_eq!(json_body(&next_ft(&mut b.ws, 0x08).await)["reason"], 4014);
+    let mut seen = 0;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), t.ws.next()).await.unwrap() {
+            Some(Ok(Message::Binary(f))) if f[3] == 0x03 => seen += 1,
+            Some(Ok(Message::Binary(f))) if f[3] == 0x30 => break assert_eq!(json_body(&f)["code"], 4014),
+            Some(Ok(_)) => {}
+            end => panic!("cut off after {seen} edits: {end:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(seen, edits, "the edits sent before the removal arrive first");
+    assert_eq!(close_code(&mut t.ws).await, 4014);
 }
 
 #[tokio::test]

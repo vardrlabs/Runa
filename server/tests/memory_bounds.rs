@@ -3,7 +3,8 @@
 //! ceiling claims, so a failing one means the published figure is wrong.
 //!
 //! The allocator below counts live heap bytes as asked for: no malloc header
-//! and no fragmentation, which the ceiling allows for separately. The count
+//! and no fragmentation, which the ceiling allows for separately (it counts
+//! history twice). The count
 //! is the whole process's, so the tests take turns (`alone`).
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -77,7 +78,7 @@ fn prod_cfg() -> runa_server::config::Config {
     let mut c = runa_server::config::Config {
         auth_floor: Duration::from_millis(10),
         dist_dir: "/nonexistent".into(),
-        max_total_log_bytes: 400 * 1024 * 1024,
+        max_total_log_bytes: 256 * 1024 * 1024,
         max_rooms: 512,
         max_connections: 168,
         // Production gives one address 42; this test has one address, where

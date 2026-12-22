@@ -74,9 +74,12 @@ END {
   kernel = 2 * rcv + 2 * snd
   tombs = 64 * rooms;                    if (tombs < 65536) tombs = 65536
   worst = (25 + 40 + 16) * 1024
-  worst += log_mb * 1024 * 21 / 20
+  # What history was measured to hold for each byte counted.
+  worst += log_mb * 1024 * 2
   worst += conns * (queue + 4 * (frame + 8) + 2 * (frame + 24) + kernel)
   worst += tombs * 160 / 1024
+  # Sockets of ended connections, as many as there are websockets.
+  worst += conns * kernel
   worst += listeners * http * (544 + (kernel > 256 ? kernel - 256 : 0))
   worst = worst / 1024
 

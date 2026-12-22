@@ -11,7 +11,6 @@ use runa_server::build_router;
 use runa_server::runar::ticket::RestartKey;
 use runa_server::sha2::{Digest, Sha256};
 use serde_json::{json, Value};
-use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -42,7 +41,11 @@ async fn spawn_fresh(cfg: runa_server::config::Config) -> (String, runa_server::
 }
 
 async fn serve_state(state: runa_server::AppState) -> (String, runa_server::AppState) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // With the buffers `main` gives it. Left to size them itself, Linux takes
+    // megabytes for a member who is not reading, and none of that backlog can
+    // be thrown away for a ticket.
+    let (recv, send) = (state.cfg.socket_recv_buffer, state.cfg.socket_send_buffer);
+    let listener = runa_server::bifrost::serve::bind_listener("127.0.0.1:0".parse().unwrap(), recv, send).unwrap();
     let addr = listener.local_addr().unwrap();
     let app = build_router(state.clone());
     tokio::spawn(async move {
