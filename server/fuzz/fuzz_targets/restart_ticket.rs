@@ -26,7 +26,7 @@
 //!   the room changes which tickets replace it: no link change applies, so
 //!   the ticket it came back from stays the one to beat. Without that,
 //!   someone the room had removed could bring it back from an old ticket,
-//!   change the link alone and outrank everyone else (Mythos audit, MR-1).
+//!   change the link alone and outrank everyone else (second audit, MR-1).
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64U;
 use base64::Engine as _;
 use libfuzzer_sys::fuzz_target;

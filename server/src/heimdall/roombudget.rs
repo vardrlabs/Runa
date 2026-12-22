@@ -43,7 +43,7 @@
 //! large frame's tag slid back as fast as others were served: against 31
 //! addresses sending small frames a 1 MiB frame waited about 16 minutes, and
 //! one address reconnecting a few times a second held it for good, because an
-//! address was forgotten with its last connection (Mythos audit, MF-1). A
+//! address was forgotten with its last connection (second audit, MF-1). A
 //! page gives a held frame up after two minutes and comes back as a newcomer
 //! to every vote. An address is now remembered until the virtual time has
 //! passed its last frame, which is when remembering it stops making a
@@ -764,7 +764,7 @@ mod tests {
         None
     }
 
-    /// Mythos audit, MF-1. Whatever a room's other thirty-one connections
+    /// second audit, MF-1. Whatever a room's other thirty-one connections
     /// do, a whole frame passes within `longest_wait`: staying at 31
     /// addresses (977 s before), coming back after every frame from one
     /// address or many (never, before), sharing the victim's own address

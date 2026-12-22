@@ -27,7 +27,7 @@
 //!   keeps it: whoever is connected and has not acked when a room is purged
 //!   joined after a shred request, relayed when nobody had just left. P1 to
 //!   P3 were written from the mechanism, and let through two acks 30 seconds
-//!   apart around a member's reconnect (Mythos audit, MP-1);
+//!   apart around a member's reconnect (second audit, MP-1);
 //! - a room a ticket brings back counts as one everybody has just left until
 //!   it is a minute old (MP-2): the model starts there too;
 //! - exactness: a purge is carried out only on the room it was decided in,

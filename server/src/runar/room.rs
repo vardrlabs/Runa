@@ -898,7 +898,7 @@ struct PurgeAckSet {
     /// who the vote reached: the cohort is then only whoever was connected
     /// at the first ack, and one member's two tabs could ack 30 seconds
     /// apart, the first while everyone else was out for a moment, and purge
-    /// the room with them back in it (Mythos audit, MP-1). Set later, on any
+    /// the room with them back in it (second audit, MP-1). Set later, on any
     /// set, once someone has left without acking within
     /// `SHRED_DEPARTURE_GRACE` of when it would have completed, so the
     /// member who left, once back, has to agree.
@@ -987,7 +987,7 @@ const SHRED_DEPARTURE_GRACE: Duration = Duration::from_secs(30);
 ///
 /// Until it is over the first member back is not taken for the whole room:
 /// it counts as a departure that is still happening, so a shred waits for the
-/// end of it and then needs everyone connected (Mythos audit, MP-2), and the
+/// end of it and then needs everyone connected (second audit, MP-2), and the
 /// room takes no removal and no link change (MR-1). Someone removed before
 /// the restart can bring the room back first, from an older ticket. Alone in
 /// it they were everyone their own link change had to ask, and the ticket
@@ -1078,7 +1078,7 @@ fn check_commit(
     // Every voter's own EVICT_VOTE passed after this request. An approval is
     // a signature that stays good while the root and the voter's connection
     // do, so the sender could keep one from a vote the room refused and use
-    // it once whoever refused had gone (Mythos audit, MP-3). The sender's own
+    // it once whoever refused had gone (second audit, MP-3). The sender's own
     // approval is inside its request. The server cannot read a vote, so this
     // is the voter's latest answer to anyone's request.
     let answered = |id: &[u8; 16]| live(peers, id).is_some_and(|p| p.evict_voted > opened.order);
@@ -1905,7 +1905,7 @@ impl Room {
             // the voters only: the ticket holds the new verifier and salt,
             // and the voters are who the commit gives the new way in to. A
             // connection that arrived during the vote is not one of them, and
-            // may be a second one of the person being removed (Mythos audit,
+            // may be a second one of the person being removed (second audit,
             // MR-3).
             let asked = r.voters.iter().any(|(id, _)| *id == p.peer_id);
             if asked && ticket.as_ref().is_some_and(|t| p.tx.try_send(t.clone()).is_err()) {
@@ -2850,7 +2850,7 @@ impl RoomRegistry {
     /// room ended and the name was used again, so the later ticket says whose
     /// it is now. The older one is left over from before that, and was
     /// accepted only because the process that ended its room, and kept its
-    /// tombstone, has itself stopped (Mythos audit, MR-4). Its members are closed as a
+    /// tombstone, has itself stopped (second audit, MR-4). Its members are closed as a
     /// restart, and its tombstone refuses the ticket from here on. Call with
     /// no entry of any map held.
     fn yield_name(&self, name: &str, rank: u64) -> bool {
@@ -3709,7 +3709,7 @@ mod purge_ack_tests {
         );
     }
 
-    /// Mythos audit MP-1. The wait for a member who has just left was only
+    /// second audit MP-1. The wait for a member who has just left was only
     /// looked at by the ack that completes a set. One of a member's tabs
     /// acked while the other person was out for a moment, which fixed a
     /// cohort without them, and the other tab acked 30 seconds later, when
@@ -5125,7 +5125,7 @@ mod evict_tests {
         assert_eq!(r.commit_eviction(&rr, t0 + secs(149), &frame, a.id, &none, &none, None), Ok(1));
     }
 
-    /// Mythos audit MP-3. An approval is a signature that stays good for as
+    /// second audit MP-3. An approval is a signature that stays good for as
     /// long as the room's root and the voter's connection do. M and A
     /// approved removing T, B refused, and M kept A's signature: once B had
     /// gone, M sent any new request and the old commit, and T was removed on
@@ -5649,7 +5649,7 @@ mod carry_over_tests {
         id
     }
 
-    /// Mythos audit MP-2, one tab: the first member back acked at once, was
+    /// second audit MP-2, one tab: the first member back acked at once, was
     /// everyone connected, and ended the room for good, tombstone and all,
     /// a second before the others were back.
     #[test]
@@ -5787,7 +5787,7 @@ mod carry_over_tests {
         assert_eq!(r.commit_eviction(&rr, t + secs(62), &frame, m, &none, &none, None), Ok(2));
     }
 
-    /// Mythos audit MR-3. The ticket a commit hands out holds the new link's
+    /// second audit MR-3. The ticket a commit hands out holds the new link's
     /// verifier and salt, which for a shared room is enough to guess the new
     /// passphrase offline. Only the people who approved are given the new way
     /// in, so only they get the ticket: not a second connection the person
@@ -5828,7 +5828,7 @@ mod carry_over_tests {
         assert_eq!(r.ticket_holders().len(), 2, "whoever joins with the new link has it");
     }
 
-    /// Mythos audit MR-4. A shared room is shredded and its name used again
+    /// second audit MR-4. A shared room is shredded and its name used again
     /// for a new room, and the server stops twice inside ten minutes. The old
     /// room's ticket brought it back first and held the name, and everyone
     /// from the new room was told the name was taken and their room was gone.

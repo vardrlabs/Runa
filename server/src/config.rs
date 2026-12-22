@@ -479,7 +479,7 @@ impl Config {
     /// and the one it writes from. All three grow by doubling and none ever
     /// shrinks, so each is counted at twice the most it is asked to hold
     /// (measured 6.03 MiB on the shipped 1 MiB frames, where three frames'
-    /// worth had been counted; Mythos audit, MM-3).
+    /// worth had been counted; second audit, MM-3).
     pub fn transport_buffer_bytes(&self) -> u64 {
         4 * self.transport_message_cap() as u64 + 2 * self.transport_write_cap() as u64
     }
@@ -487,7 +487,7 @@ impl Config {
     /// The most the websocket layer may hold unwritten for a connection: one
     /// whole frame and a little. It answers a Ping by queueing a Pong whether
     /// or not the socket will take one, and with no cap a client that pinged
-    /// and never read grew that queue without end (Mythos audit, MM-1). Full,
+    /// and never read grew that queue without end (second audit, MM-1). Full,
     /// it keeps the latest Pong and drops the ones before it.
     ///
     /// The server's own frames have to fit whatever `RUNA_MAX_FRAME` says: a
@@ -592,7 +592,7 @@ pub const LIMITER_TABLES_MIB: u64 = 40;
 /// Threads that read static files. Tokio's own limit is 512, each with a
 /// 2 MiB stack, and under `mlockall` a whole stack is resident from the moment
 /// its thread starts: 128 page loads at once on Linux added 138 MiB, against
-/// 41 MiB without the lock (Mythos audit, MM-4). Files come out of the page
+/// 41 MiB without the lock (second audit, MM-4). Files come out of the page
 /// cache, so a few threads keep up; `main` holds the runtime to this many.
 pub const BLOCKING_THREADS: usize = 8;
 const BLOCKING_STACKS_MIB: u64 = 2 * BLOCKING_THREADS as u64;

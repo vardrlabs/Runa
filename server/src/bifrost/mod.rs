@@ -380,7 +380,7 @@ struct Held {
     /// When to tell the connection it is held (HELD). None for one that did
     /// not ask for heartbeats, which is never told: with a time that came and
     /// never moved on, its task span for as long as the hold lasted and wrote
-    /// nothing of what was queued for it (Mythos audit, MF-3).
+    /// nothing of what was queued for it (second audit, MF-3).
     notice: Option<tokio::time::Instant>,
 }
 
@@ -427,7 +427,7 @@ enum Wrote {
 /// member's only copy of the room's new link, which nobody sends again, and
 /// it goes ahead of the ticket anyway (`run_connection`). Given up here it
 /// was lost whenever the ticket was already in: the socket had then never
-/// been offered the frame (Mythos audit, MR-2). Nor is a PURGE, which goes
+/// been offered the frame (second audit, MR-2). Nor is a PURGE, which goes
 /// instead of the ticket.
 async fn write_frame<S>(
     sink: &mut S,
@@ -625,7 +625,7 @@ async fn run_connection(
 
     let join: JoinBody = serde_json::from_slice(&first[HEADER_LEN..]).unwrap_or_default();
     // The message is as large as the client made it, up to a whole frame, and
-    // so is what was parsed out of it. Neither outlives the join (Mythos
+    // so is what was parsed out of it. Neither outlives the join (second
     // audit, MF-2): kept for the connection's life, they held up to 2 MiB a
     // connection that nothing counted.
     drop(first);
@@ -888,7 +888,7 @@ async fn run_connection(
             // Except for a removal or link change still queued: the ticket
             // is for the room after it, and without the commit the member
             // never gets the new link and is refused by the room its own
-            // ticket brings back (Mythos audit, MR-2). Those go first, in
+            // ticket brings back (second audit, MR-2). Those go first, in
             // order. There are few: a commit needs the vote of every member
             // who was there when it was asked for, so all but one of those
             // queued here are ones this member approved. A key step is not
@@ -965,7 +965,7 @@ async fn run_connection(
                     // the deadline arm from ever being polled, so look here too.
                     // They are held to the connection's own limits like any
                     // message. They used to pass none of them, and each Ping
-                    // costs a Pong (Mythos audit, MM-1). No browser sends
+                    // costs a Pong (second audit, MM-1). No browser sends
                     // one from a page.
                     Some(Ok(Message::Ping(p) | Message::Pong(p))) => {
                         if idle.is_elapsed() {
@@ -2134,7 +2134,7 @@ mod closing_sender_tests {
 }
 
 /// What `write_frame` does with the frame in its hand when the restart ticket
-/// arrives (audit T2, and Mythos audit MR-2).
+/// arrives (audit T2, and second audit MR-2).
 #[cfg(test)]
 mod preempted_write_tests {
     use super::*;

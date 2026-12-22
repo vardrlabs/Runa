@@ -118,7 +118,7 @@ pub struct LogEntry {
 /// a replay has cloned it, and the allocator's own words for each. The budget
 /// used to count the frame alone, and a DOC_UPDATE may be as short as its
 /// 32-byte header, so a log of those held 2.75 times what it was charged and
-/// the memory ceiling was too low (Mythos audit, MM-2).
+/// the memory ceiling was too low (second audit, MM-2).
 pub const ENTRY_OVERHEAD: u64 = 176;
 
 /// What `entry` is charged against its room and the process.

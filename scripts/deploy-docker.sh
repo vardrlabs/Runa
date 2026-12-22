@@ -181,7 +181,9 @@ $SSH "RUNA_HOST=$HOST bash -euo pipefail -s" <<'REMOTE'
   BACKUP="${CADDYFILE}.bak.$(date +%s)"
   sudo cp "$CADDYFILE" "$BACKUP"
   printf '\n' | sudo tee -a "$CADDYFILE" >/dev/null
-  sudo tee -a "$CADDYFILE" < /tmp/Caddyfile.runa >/dev/null
+  # The shipped vhost names runa.example.com; this box serves RUNA_HOST.
+  sed "s/^runa\\.example\\.com[[:space:]]*{/${RUNA_HOST} {/" /tmp/Caddyfile.runa \
+    | sudo tee -a "$CADDYFILE" >/dev/null
   if ! sudo caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null 2>&1; then
     echo "  Caddyfile failed validation — restoring $BACKUP, Caddy untouched" >&2
     sudo cp "$BACKUP" "$CADDYFILE"
@@ -228,5 +230,5 @@ fi
 
 bold "DEPLOYED  https://$HOST/"
 echo "  Logs:    ssh … 'docker logs -f runa'"
-echo "  Restart: ssh … 'docker restart runa'   (warns open rooms, then ends every one)"
+echo "  Restart: ssh … 'docker restart runa'   (warns open rooms, then hands them over)"
 echo "  Remove:  ./scripts/rollback-docker.sh"

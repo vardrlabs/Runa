@@ -807,7 +807,7 @@ async fn a_member_who_joins_mid_flood_does_not_wait_for_the_floods_round() {
     }
 }
 
-/// Mythos audit, MF-1, end to end. Small presence frames from thirty-one
+/// second audit, MF-1, end to end. Small presence frames from thirty-one
 /// addresses held a 256 KiB edit for over two minutes, past the point where
 /// the member's page gives the connection up and comes back as a newcomer to
 /// every vote. A removal could then pass without that member. The edit now
@@ -884,7 +884,7 @@ async fn a_connection_whose_frame_is_held_is_told_so() {
     assert_eq!(w_held, 0, "a page that did not ask for heartbeats was sent HELD");
 }
 
-/// Mythos audit, MF-3. A connection that did not ask for heartbeats is never
+/// second audit, MF-3. A connection that did not ask for heartbeats is never
 /// told its frame is held, and the time to tell it came and never moved on.
 /// One second into a hold its task spun, 12 s of CPU in 6 s for sixteen of
 /// them, and wrote nothing of what the others sent it until the hold ended.

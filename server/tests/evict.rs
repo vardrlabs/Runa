@@ -1243,7 +1243,7 @@ async fn after_a_removal_in_a_carried_over_room_the_members_who_stayed_hold_the_
     }
 }
 
-/// Mythos audit MR-1. Someone removed from a room keeps the ticket from the
+/// second audit MR-1. Someone removed from a room keeps the ticket from the
 /// restart before. On the next process they presented it first, joined the
 /// room it brought back, and changed its link on their own vote, being the
 /// only one there. That commit made the server issue a ticket for their fork
@@ -1290,7 +1290,7 @@ async fn a_commit_in_a_room_never_carried_over_hands_out_no_ticket() {
     assert!(frames_of(&mut b.ws, 0x16, 300).await.is_empty());
 }
 
-/// Mythos audit MR-2. At a handover each member's writer threw away what was
+/// second audit MR-2. At a handover each member's writer threw away what was
 /// queued and sent the ticket. A link change applied moments before was in a
 /// slow member's queue: the member got a ticket for the room under the new
 /// link, never got the link, and was refused by the very room its ticket
@@ -1345,7 +1345,7 @@ async fn a_member_behind_a_backlog_at_a_handover_still_gets_the_link_change_befo
     assert_eq!(try_join(&next, &k.hex, c.new_auth).await.unwrap()["root_epoch"], 1, "the link B was sent opens the room");
 }
 
-/// Mythos audit MP-3, through the wire: a commit whose voter has sent no
+/// second audit MP-3, through the wire: a commit whose voter has sent no
 /// EVICT_VOTE since the request is dropped, although its signature is good.
 #[tokio::test]
 async fn a_commit_is_dropped_until_every_voter_has_answered_its_request() {

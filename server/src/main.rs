@@ -147,7 +147,7 @@ async fn run(hardening: memguard::HardeningReport) -> Result<()> {
     let addr: SocketAddr = cfg.bind_addr.parse()?;
     let listener = serve::bind_listener(addr, cfg.socket_recv_buffer, cfg.socket_send_buffer)?;
     if cfg.allow_insecure_ws {
-        tracing::warn!("RUNA_ALLOW_INSECURE=1: plain ws:// connections will be accepted");
+        tracing::warn!("RUNA_ALLOW_INSECURE=1 is for development: this server adds no TLS of its own");
     }
     tracing::info!(%addr, "runa server listening");
     serve::serve(listener, app, limits, stopped()).await;
