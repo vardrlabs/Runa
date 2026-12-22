@@ -471,6 +471,8 @@ function JoinableRoom(props: RoomProps) {
           },
           onRoomCarriedOver: () => {
             setRestartAt(null);
+            // That restart is over: if the room ends later, it was not that.
+            restartAnnouncedRef.current = false;
             announce("The server was updated, and this room carried over.");
           },
           onConnectionRefused: (message) => setConnRefused(message),
@@ -750,6 +752,11 @@ function JoinableRoom(props: RoomProps) {
     void sessionRef.current?.requestShred().catch(() => {});
   }, []);
 
+  const extend = useCallback(() => {
+    if (sessionRef.current?.extendExpiry(1800)) return;
+    announce("This tab isn't connected right now, so the room was not extended. Try again once it is.");
+  }, []);
+
   // Ctrl+\ still cycles, but over the modes that are actually distinguishable
   // at this width. Including split on a phone spent a press on a change nobody
   // could see: the first press appeared to do nothing at all.
@@ -785,8 +792,8 @@ function JoinableRoom(props: RoomProps) {
         : props.name
           ? `${window.location.origin}/${props.name}`
           : window.location.href;
-    void navigator.clipboard.writeText(link);
-    announce(
+    void copyThenSay(
+      link,
       props.name
         ? "Copied the room's address. Send the passphrase separately, never alongside it."
         : "Copied. The part after the # is the key. Send the whole thing.",
@@ -1015,7 +1022,7 @@ function JoinableRoom(props: RoomProps) {
           </span>
           {ladder.kind !== "burn" && (
             <>
-              {!cutOff && <button onClick={() => sessionRef.current?.extendExpiry(1800)}>Extend +30m</button>}
+              {!cutOff && <button onClick={extend}>Extend +30m</button>}
               <button onClick={() => void printPdf("normal")}>Export</button>
               {!cutOff && (
                 <button className="danger" onClick={startShred}>
@@ -1033,7 +1040,10 @@ function JoinableRoom(props: RoomProps) {
           </span>
           <button
             onClick={() => {
-              sessionRef.current?.resyncNow();
+              if (!sessionRef.current?.resyncNow()) {
+                announce("This tab isn't connected right now, so it could not ask for a full copy. Try again once it is.");
+                return;
+              }
               // Says what it did, not what it achieved: the server allows one
               // replay per connection and drops the rest silently, so a
               // request made during another replay simply does not happen.
@@ -1401,8 +1411,7 @@ function JoinableRoom(props: RoomProps) {
           wayKind={wayKind}
           returnFocus={focusFallback}
           onCopy={(text) => {
-            void navigator.clipboard.writeText(text);
-            announce(reRoot.link ? EVICT_COPY.copied : EVICT_COPY.copiedPassphrase);
+            void copyThenSay(text, reRoot.link ? EVICT_COPY.copied : EVICT_COPY.copiedPassphrase);
           }}
           onDone={() => setReRoot(null)}
         />
@@ -1601,6 +1610,19 @@ function restartMessage(msLeft: number, handover: boolean): string {
 
 export function announce(msg: string): void {
   announcer?.(msg);
+}
+
+/// Puts `text` on the clipboard and says `done` once it is there. The browser
+/// can refuse, and for a link that is only shown once, or a tab about to be
+/// reloaded, "copied" would cost the person the room.
+async function copyThenSay(text: string, done: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    announce("The browser did not let this page copy, so nothing is on the clipboard. Click in the page and try again.");
+    return;
+  }
+  announce(done);
 }
 
 function ToastRegion() {

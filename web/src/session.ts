@@ -1524,6 +1524,9 @@ export class Session {
       this.events.onTtlMismatch();
       return;
     }
+    // What it really added, which is less than was asked for once the server
+    // has cut it at the most a room may be extended.
+    let addedMs = addSecs * 1000;
     if (this.expiry.kind === "absolute") {
       const perfNow = performance.now();
       const wallNow = Date.now();
@@ -1534,6 +1537,7 @@ export class Session {
         return;
       }
       const remainingMs = Math.max(claimed, floor);
+      addedMs = Math.min(addedMs, remainingMs - floor);
       this.expiry.deadlinePerfMs = perfNow + remainingMs;
       this.expiry.anchor = { perfAt: perfNow, wallAt: wallNow, remainingMs };
     } else if (this.expiry.kind === "idle") {
@@ -1542,17 +1546,21 @@ export class Session {
         this.events.onTtlMismatch();
         return;
       }
+      addedMs = Math.min(addedMs, claimed - this.expiry.windowMs);
       this.expiry.windowMs = claimed;
       this.refreshActivity();
     }
     this.wiped = false;
-    this.events.onShredState(`EXTENDED +${Math.round(addSecs / 60)}m by ${addedBy.slice(0, 6)}…`);
+    const minutes = Math.round(addedMs / 60_000);
+    this.events.onShredState(
+      minutes > 0 ? `EXTENDED +${minutes}m by ${addedBy.slice(0, 6)}…` : "This room can't be extended any further.",
+    );
   }
 
-  extendExpiry(addSecs = 1800): void {
-    // Fire and wait: the server echoes the authoritative deadline back to
-    // every peer, this one included.
-    this.socket.sendTtlExtend(addSecs);
+  /// Returns whether it was asked for. Then fire and wait: the server echoes
+  /// the authoritative deadline back to every peer, this one included.
+  extendExpiry(addSecs = 1800): boolean {
+    return this.socket.sendTtlExtend(addSecs);
   }
 
   tallySummary(): { approved: number; total: number; waitingOn?: string } {
@@ -1770,15 +1778,17 @@ export class Session {
 
   /// Ask the relay for everything again, on request.
   ///
-  /// Returns nothing useful on purpose. The server allows one replay per
+  /// Returns false only when there was no connection to ask on. The server allows one replay per
   /// connection at a time and drops the rest without a reply. That is correct,
   /// since otherwise a peer could make it clone the whole log at the frame
   /// rate. So a request that arrives during another replay simply does not happen,
   /// and there is no way from here to tell which occurred. The caller must say
   /// it asked, not that it worked.
-  resyncNow(): void {
+  resyncNow(): boolean {
+    if (!this.socket.isConnected) return false;
     this.repairAttemptedAt = Date.now();
     this.doc.resyncFromStart();
+    return true;
   }
 
   ownDocumentHash(): string {

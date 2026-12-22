@@ -341,6 +341,18 @@ describe("a shred the server was not told about is never claimed", () => {
   });
 });
 
+describe("what else is asked of the server", () => {
+  it("is said not to have been asked when the tab isn't connected", async () => {
+    const { session } = await open();
+    const ws = await join(session);
+    expect(session.extendExpiry()).toBe(true);
+    expect(session.resyncNow()).toBe(true);
+    ws.serverClose(1006);
+    expect(session.extendExpiry()).toBe(false);
+    expect(session.resyncNow()).toBe(false);
+  });
+});
+
 describe("a room the server does not know when a tab that was in it comes back", () => {
   /// Joined once, disconnected, and refused on the way back in. Time is the
   /// test's own from the first refusal on.

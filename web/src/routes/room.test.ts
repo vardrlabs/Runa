@@ -190,3 +190,45 @@ describe("a shred that did not happen", () => {
     expect(status).not.toContain("SECURE");
   });
 });
+
+describe("what the page says it did", () => {
+  const toasts = () => [...document.querySelectorAll(".toast")].map((t) => t.textContent ?? "");
+  const clipboard = (writeText: () => Promise<void>) =>
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+
+  it("says the link is copied only once it is, and what to do when the browser refuses", async () => {
+    await live();
+    clipboard(() => Promise.reject(new Error("denied")));
+    await click("Copy link");
+    expect(toasts().join()).not.toContain("Copied");
+    expect(toasts().join()).toContain("The browser did not let this page copy");
+    clipboard(() => Promise.resolve());
+    await click("Copy link");
+    expect(toasts().join()).toContain("Copied. The part after the # is the key.");
+  });
+
+  it("says so when an extension or a resync could not be asked for", async () => {
+    await live();
+    await act(async () => {
+      events().onCountdown({ kind: "watch", remainingMs: 200_000 });
+      events().onDivergence(true);
+    });
+    await click("Extend +30m");
+    expect(toasts()).toEqual([]);
+    fake.answers = { extend: false, resync: false };
+    await click("Extend +30m");
+    expect(toasts().join()).toContain("the room was not extended");
+    await click("Resync");
+    expect(toasts().join()).toContain("could not ask for a full copy");
+    expect(toasts().join()).not.toContain("Asked the room");
+  });
+
+  it("does not blame an old restart for a room that ended later", async () => {
+    await live();
+    await act(async () => events().onServerRestart(0, true));
+    await act(async () => events().onRoomCarriedOver?.());
+    await act(async () => events().onRoomUnavailable(4001));
+    expect(page()).toContain("THIS ROOM IS GONE");
+    expect(page()).not.toContain("could not be brought back");
+  });
+});
