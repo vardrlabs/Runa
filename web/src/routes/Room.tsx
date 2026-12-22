@@ -55,7 +55,7 @@ import { type TemperState } from "../ui/temper";
 import { QuorumDial, useAccent } from "../ui/dial";
 import { ShredModal } from "../ui/ShredModal";
 import type { ShredRequest } from "../shred/machine";
-import { shredRefusalText } from "../shred/refusals";
+import { shredFailureText, shredRefusalText } from "../shred/refusals";
 import { MissingKey } from "./MissingKey";
 import { exportPdf, type ExportDensity } from "../export/paged";
 import { exportMarkdown } from "../export/markdown";
@@ -128,9 +128,13 @@ function JoinableRoom(props: RoomProps) {
   // roster size and feeds the shred consensus bar.
   const [livePeerCount, setLivePeerCount] = useState(1);
   const [temper, setTemper] = useState<TemperState>("COLD");
+  // What the session last said, under whatever a dialog shows meanwhile:
+  // closing one used to say SECURE, connected or not.
+  const sessionTemperRef = useRef<TemperState>("COLD");
   const [shredOpen, setShredOpen] = useState(false);
   const [shredPrompt, setShredPrompt] = useState<ShredRequest | null>(null);
   const [shredLabel, setShredLabel] = useState("IDLE");
+  const [shredFailure, setShredFailure] = useState<string | null>(null);
   const [fingerprint, setFingerprint] = useState<string>("");
   const [mode, setMode] = useState<"split" | "editor" | "preview">("split");
   const [ladder, setLadder] = useState<LadderPhase>({ kind: "normal", remainingMs: 0 });
@@ -377,8 +381,12 @@ function JoinableRoom(props: RoomProps) {
             setLivePeerCount(sessionRef.current?.livePeerCount ?? 1);
             setAwayNames(sessionRef.current?.awayPeers().map((p) => p.handle) ?? []);
           },
-          onTemper: (t) => setTemper(t),
+          onTemper: (t) => {
+            sessionTemperRef.current = t;
+            setTemper(t);
+          },
           onShredPrompt: (req) => {
+            setShredFailure(null);
             setShredPrompt(req);
             setShredOpen(true);
             setTemper("ARMED");
@@ -414,6 +422,22 @@ function JoinableRoom(props: RoomProps) {
             // was never sent.
             const text = shredRefusalText(reason);
             if (text) announce(text);
+          },
+          onShredFailed: (why) => {
+            if (strandedRef.current) return;
+            const text = shredFailureText(why);
+            // An answer to someone else's request is said in passing. A shred
+            // that everyone agreed to, or that this person asked for, is said
+            // in the dialog, which stays until it has been read.
+            if (why === "answer-not-sent" || why === "vote-over") {
+              announce(text);
+              setTemper(sessionTemperRef.current);
+              return;
+            }
+            setShredPrompt(null);
+            setShredLabel("IDLE");
+            setShredFailure(text);
+            setShredOpen(true);
           },
           onHistoryPressure: (m) => setHistoryPressure(m),
           onKeyStatus: (m, alarming) => setKeyStatus(m ? { text: m, alarming } : null),
@@ -693,6 +717,7 @@ function JoinableRoom(props: RoomProps) {
   const startShred = useCallback(() => {
     setAwayNames(sessionRef.current?.awayPeers().map((p) => p.handle) ?? []);
     setShredLabel("IDLE");
+    setShredFailure(null);
     setShredOpen(true);
     setTemper("ARMED");
   }, []);
@@ -701,6 +726,7 @@ function JoinableRoom(props: RoomProps) {
   /// Shred anyway.
   const confirmShred = useCallback(() => {
     setShredLabel("VOTING");
+    setShredFailure(null);
     void sessionRef.current?.requestShred().catch(() => {});
   }, []);
 
@@ -1273,11 +1299,12 @@ function JoinableRoom(props: RoomProps) {
             : []
         }
         state={shredLabel}
+        failure={shredFailure}
         onCancel={() => {
           shredOpenRef.current = false;
           setShredOpen(false);
           sessionRef.current?.cancelShred();
-          setTemper("SECURE");
+          setTemper(sessionTemperRef.current);
         }}
         onConfirm={confirmShred}
       />
@@ -1369,6 +1396,7 @@ function JoinableRoom(props: RoomProps) {
             const req = shredPrompt;
             setShredPrompt(null);
             setShredOpen(false);
+            if (choice === "REJECT") setTemper(sessionTemperRef.current);
             void sessionRef.current?.respondToShred(req, choice);
           }}
         />

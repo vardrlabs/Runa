@@ -336,6 +336,9 @@ export interface SessionEvents {
   onTtlMismatch(): void;
   /// This client declined to take part in a shred vote, and why.
   onShredRejected(reason: string): void;
+  /// A shred this person asked for or agreed to did not happen here, and why.
+  /// Nothing was wiped.
+  onShredFailed?(why: ShredFailure): void;
   /// Edits are no longer reaching other people, or soon will not be.
   onHistoryPressure(message: string): void;
   /// Raised with true when this copy is genuinely behind or ahead of an
@@ -399,6 +402,12 @@ export interface SessionEvents {
   /// vote was open here).
   onLeftOut?(): void;
 }
+
+/// Why a shred did not happen on this tab (`shredFailureText` has the words):
+/// it was not connected when asked, it holds no key to ask the others with,
+/// the connection went before the server answered its ack, its answer to
+/// someone else's request did not arrive, or that vote was already over.
+export type ShredFailure = "offline" | "no-key" | "unconfirmed" | "answer-not-sent" | "vote-over";
 
 /// What the server said to a restart ticket: the room is back (whoever
 /// brought it back), try again shortly, or it is not coming back.
@@ -645,7 +654,12 @@ export class Session {
         onShredFrame: (ft, sender, pt) => void sessionRef?.handleShredFrame(ft, sender, pt),
         onPeerJoin: (entry) => peerJoined(entry, true),
         onPeerLeave: (peerId, reason) => peerLeft(peerId, reason),
-        onPurge: (reason) => events.onPurge(reason),
+        onPurge: (reason) => {
+          // This tab's own shred, answered by the room's end: the wipe that
+          // follows leads to the same page, and clears the tab first.
+          if (sessionRef?.finishing) return;
+          events.onPurge(reason);
+        },
         onTtlExtended: (remaining, added, addedBy, kind) =>
           sessionRef?.handleTtlExtended(remaining, added, addedBy, kind),
         onError: (code) => {
@@ -1945,27 +1959,103 @@ export class Session {
   private async flushPendingPurge(): Promise<void> {
     if (!this.pendingPurge) return;
     this.pendingPurge = null;
-    await this.purgeNow();
+    await this.finishShred();
+  }
+
+  /// Between this tab's PURGE_ACK and the server's answer to it.
+  private finishing = false;
+
+  /// Everyone agreed. The tab wipes itself, and its tombstone says the room
+  /// is destroyed, so first the server has to have read this tab's ack.
+  /// Through 0.5.6 the wipe never looked: someone alone who pressed Shred
+  /// while the connection was down (a laptop just woken, say) was shown the
+  /// tombstone although nothing had left the tab, and the room stayed open to
+  /// anyone with the link.
+  private async finishShred(): Promise<void> {
+    if (this.finishing) return;
+    this.finishing = true;
+    this.machine.beginPurge();
+    let told = false;
+    try {
+      told = this.socket.sendPurgeAck("consensus") && (await this.socket.serverHasRead());
+    } finally {
+      this.finishing = false;
+    }
+    // The page was closed, or its own expiry wiped it, meanwhile.
+    if (this.destroyed) return;
+    if (told) {
+      await this.purgeNow(true);
+      return;
+    }
+    this.shredFailed("unconfirmed");
+  }
+
+  /// Ends the vote here and says why. The frozen roster names a connection
+  /// that is gone, so the vote cannot be picked up again, only asked anew.
+  private shredFailed(why: ShredFailure): void {
+    this.pendingPurge = null;
+    this.machine.reset();
+    this.events.onShredFailed?.(why);
   }
 
   async requestShred(deadlineMs = 60_000): Promise<void> {
+    if (this.finishing) return;
+    // Not kept for later: by the time the connection is back, who is in the
+    // room may have changed, and they were never asked.
+    if (!this.socket.isConnected) {
+      this.shredFailed("offline");
+      return;
+    }
     const roomB64 = toB64(hexToBytes(this.cfg.roomIdHex));
     const request = await this.machine.createRequest(roomB64, 0, deadlineMs);
     // The request goes out before any purge it leads to: someone alone in the
     // room is approved the instant they ask, and the server has to see the
     // request before the ack.
-    await this.socket.sendShredFrame(FT.SHRED_REQUEST, cbor2.encode({ ...request }));
+    const sent = await this.socket.sendShredFrame(FT.SHRED_REQUEST, cbor2.encode({ ...request }));
+    // Someone alone has nobody to ask, so a request that could not be sealed
+    // (a room whose key can no longer be handed over) stops nothing: what
+    // ends the room is the ack.
+    if (!sent && !this.pendingPurge) {
+      this.shredFailed(this.socket.isConnected ? "no-key" : "offline");
+      return;
+    }
     await this.flushPendingPurge();
   }
 
   async respondToShred(request: ShredRequest, choice: "APPROVE" | "REJECT"): Promise<void> {
+    if (this.finishing) return;
+    // Checked before the ballot is counted here: this member's approval can
+    // be the last one its own machine waits for, and one that never left the
+    // tab must not wipe it.
+    if (!this.socket.isConnected) {
+      this.shredFailed("answer-not-sent");
+      return;
+    }
     const vote = await this.machine.castMyVote(request.requestId, choice);
-    if (!vote) return;
-    await this.socket.sendShredFrame(FT.SHRED_VOTE, cbor2.encode({ ...vote }));
-    await this.flushPendingPurge();
+    if (!vote) {
+      // The vote ended, or this tab joined again since under another peer id.
+      this.events.onShredFailed?.("vote-over");
+      return;
+    }
+    if (!(await this.socket.sendShredFrame(FT.SHRED_VOTE, cbor2.encode({ ...vote })))) {
+      this.shredFailed("answer-not-sent");
+      return;
+    }
+    if (this.pendingPurge) {
+      await this.flushPendingPurge();
+      return;
+    }
+    // Others are still to answer. If this ballot never arrived, their
+    // approvals must not wipe this tab later: the vote cannot pass without
+    // it, and the room stays.
+    if (await this.socket.serverHasRead()) return;
+    if (this.destroyed || this.finishing || this.machine.currentRequest()?.requestId !== request.requestId) return;
+    this.shredFailed("answer-not-sent");
   }
 
   cancelShred(): void {
+    // The ack is out, and the server may be ending the room already.
+    if (this.finishing) return;
     const current = this.machine.currentRequest();
     if (current) {
       void this.socket.sendShredFrame(
@@ -1977,12 +2067,17 @@ export class Session {
     this.events.onShredState("IDLE");
   }
 
-  async purgeNow(): Promise<void> {
+  /// Wipes this tab. `acked` when the server has already read its PURGE_ACK;
+  /// a room that ran out of time is wiped whether or not one can be sent,
+  /// since the server ends it by its own clock.
+  async purgeNow(acked = false): Promise<void> {
     this.machine.beginPurge();
-    try {
-      this.socket.sendPurgeAck("consensus");
-    } catch {
-      void 0;
+    if (!acked) {
+      try {
+        this.socket.sendPurgeAck("consensus");
+      } catch {
+        void 0;
+      }
     }
     await executeWipe(browserHost(this));
   }

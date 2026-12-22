@@ -331,7 +331,15 @@ never replayed, so a peer who arrives mid-vote can neither see it nor vote in
 it, and the voters' clients count them out too, since the roster is frozen
 into the request. Counting them here meant one arrival mid-vote kept a room
 alive that every voter had shredded. Each client acks before its wipe closes
-its socket, so every voter is still connected at the first ack. If any
+its socket, so every voter is still connected at the first ack. It wipes only
+once the server has read that ack: it sends a PING right behind it, and since
+the server reads a connection's frames in order, the PONG proves it (the
+room's PURGE does as well). With no answer within the time an ack is given, or
+once the connection drops, the client wipes nothing and says that the room may
+still be there. A client that is not connected sends no request, counts no
+approval of its own, and says so. Through 0.5.6 it wiped either way, so
+someone alone who shredded while their connection was down was shown the
+tombstone for a room that was still open. If any
 connection the request reached has gone (left, reloaded, reconnected after a
 network blip, or been dropped by the server), the record is void and every
 connected peer is in the cohort, as with no request in the last 180 seconds:

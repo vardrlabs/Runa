@@ -13,6 +13,8 @@ export interface ShredModalProps {
   peers: DialPeer[];
   waitingOnHandle?: string;
   state: string;
+  /// Why the last try did not shred anything, said until the next one.
+  failure?: string | null;
   onConfirm(): void;
   onCancel(): void;
 }
@@ -77,7 +79,9 @@ export function ShredModal(props: ShredModalProps) {
             while away, so shredding now decides without them.
           </p>
         )}
-        {props.state === "IDLE" ? (
+        {props.failure ? (
+          <p className="error-text" role="alert">{props.failure}</p>
+        ) : props.state === "IDLE" ? (
           <p className="hint">{whoDecides(props.peerCount)}</p>
         ) : (
           <p className="hint">
@@ -133,7 +137,8 @@ function humanState(state: string): string {
     case "REJECTED":
       return "Someone declined. The room stays.";
     case "EXPIRED":
-      return "Nobody answered in time. The room stays.";
+      // Also said when some did answer, or answered while this tab was away.
+      return "Not everyone answered in time. The room stays.";
     case "PURGING":
     case "GONE":
       return "Destroying the room";

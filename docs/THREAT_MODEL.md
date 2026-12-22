@@ -141,6 +141,13 @@ lets extra tabs outvote anyone, because a shred is never decided by counting
 heads. Against whoever runs the server it is enforced by nothing, because they
 are the one telling you who the peers are.
 
+A page wipes itself for a shred only once the server has answered it, so that
+it never says a room is destroyed when the server was not told. A hostile
+operator can use that to keep a page from wiping, by not answering, as they
+could already by not passing on the votes. The page then stays as it was and
+says that the room may still be there. And the answer only shows that the
+server was told: nothing can show that it kept no copy.
+
 The server's half of that is the purge cohort (PROTOCOL.md, amendment A). It
 waits for an ack from every connection the latest shred request reached, and
 it does not wait for someone who arrived after it, because they never saw the

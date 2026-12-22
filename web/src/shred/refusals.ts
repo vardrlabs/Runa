@@ -1,3 +1,5 @@
+import type { ShredFailure } from "../session";
+
 /// What the page says when this tab ignores a shred frame. The machine and the
 /// session report a short code; a person reads a sentence about this tab.
 ///
@@ -34,4 +36,23 @@ const TEXT: Record<string, string> = {
 export function shredRefusalText(reason: string): string | null {
   if (reason === "unknown-request" || reason.startsWith("state-")) return null;
   return TEXT[reason] ?? `This tab ignored a shred message (${reason}).`;
+}
+
+/// What the page says when a shred this person asked for, or agreed to, did
+/// not happen on this tab. Each one says that the room or this tab's copy is
+/// still there, which is what they would otherwise have to guess.
+const FAILURE_TEXT: Record<ShredFailure, string> = {
+  offline: "This tab isn't connected to the room right now, so nothing was shredded. You can shred it once the tab is connected again.",
+  "no-key":
+    "This tab is still waiting for the room's current key, so it couldn't ask the others. Nothing was shredded.",
+  unconfirmed:
+    "The connection dropped before the server confirmed the shred, so the room may still be there. If it's still open once this tab is connected again, shred it again.",
+  "answer-not-sent":
+    "This tab lost its connection, so your answer to the shred vote may not have arrived. Nothing was shredded on this tab.",
+  "vote-over":
+    "That shred vote had already ended, or this tab had reconnected since it was asked, so your answer wasn't counted. Nothing was shredded on this tab.",
+};
+
+export function shredFailureText(why: ShredFailure): string {
+  return FAILURE_TEXT[why];
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { shredRefusalText } from "./refusals";
+import { shredFailureText, shredRefusalText } from "./refusals";
 
 /// Every reason a tab gives for ignoring a shred frame that points at a
 /// mixed-version room, a mistake or someone misbehaving.
@@ -61,5 +61,18 @@ describe("what a tab says when it ignores a shred frame", () => {
     expect(text).toContain("something-new");
     expect(text).toMatch(/^This tab ignored /);
     expect(text).not.toContain("\u2014");
+  });
+});
+
+describe("what a tab says when a shred did not happen on it", () => {
+  it("says in each case that something is still there, and never that the room is gone", () => {
+    const all = (["offline", "no-key", "unconfirmed", "answer-not-sent", "vote-over"] as const).map(shredFailureText);
+    expect(new Set(all).size).toBe(all.length);
+    for (const text of all) {
+      expect(text).toMatch(/nothing was shredded|may still be there/i);
+      expect(text).not.toMatch(/destroyed|gone/);
+      expect(text).not.toContain("\u2014");
+      expect(text.endsWith(".")).toBe(true);
+    }
   });
 });

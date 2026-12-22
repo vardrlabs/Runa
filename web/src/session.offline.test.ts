@@ -1,0 +1,339 @@
+// The real Session and the real RunaSocket behind a stand-in WebSocket: what
+// a tab claims when its connection is down, or dies halfway. A shred is only
+// ever claimed (the wipe and its tombstone) once the server has read this
+// tab's PURGE_ACK. `purgeNow`, which wipes the
+// tab and navigates, is replaced by a recorder, since there is no page here.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as cbor2 from "cbor2";
+import { Session, type SessionConfig, type SessionEvents } from "./session";
+import { FrameCipher } from "./crypto/aead";
+import { generateIdentity } from "./crypto/identity";
+import { ShredMachine, type ShredRequest } from "./shred/machine";
+import type { RosterEntry } from "./shred/roster";
+import { FT, PROTOCOL_VERSION, buildJsonFrame, concatBytes, encodeHeader } from "./transport/frame";
+import { toB64 } from "./transport/socket";
+
+const ROOM_HEX = "07".repeat(16);
+const ROOM = new Uint8Array(16).fill(7);
+const ME = new Uint8Array(16).fill(0x11);
+const OTHER = new Uint8Array(16).fill(0x22);
+
+class FakeWS {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
+  static all: FakeWS[] = [];
+  readyState = 0;
+  binaryType = "blob";
+  sent: Uint8Array[] = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: ArrayBuffer }) => void) | null = null;
+  onclose: ((ev: { code: number }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor(readonly url: string) {
+    FakeWS.all.push(this);
+  }
+  send(b: Uint8Array) {
+    this.sent.push(b.slice());
+  }
+  close() {
+    this.readyState = 3;
+  }
+  open() {
+    this.readyState = 1;
+    this.onopen?.();
+  }
+  deliver(f: Uint8Array) {
+    this.onmessage?.({ data: f.slice().buffer });
+  }
+  serverClose(code: number) {
+    this.readyState = 3;
+    this.onclose?.({ code });
+  }
+}
+
+const realWS = (globalThis as { WebSocket?: unknown }).WebSocket;
+const realDocument = (globalThis as { document?: unknown }).document;
+const sessions: Session[] = [];
+
+beforeEach(() => {
+  FakeWS.all = [];
+  (globalThis as { WebSocket: unknown }).WebSocket = FakeWS;
+  (globalThis as { document: unknown }).document = { addEventListener() {}, removeEventListener() {} };
+});
+
+afterEach(() => {
+  for (const s of sessions.splice(0)) s.destroySession();
+  vi.useRealTimers();
+  (globalThis as { WebSocket: unknown }).WebSocket = realWS;
+  (globalThis as { document: unknown }).document = realDocument;
+});
+
+const lastWS = () => FakeWS.all[FakeWS.all.length - 1];
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const waitFor = (check: () => void) => vi.waitFor(check, { timeout: 3000, interval: 5 });
+const types = (ws: FakeWS) => ws.sent.map((f) => f[3]);
+const server = (ft: number, body: unknown) => buildJsonFrame(ft, ROOM, 0, body);
+const pong = () => server(FT.PONG, {});
+
+async function open(extra: Partial<SessionConfig> = {}) {
+  const contentKey = await crypto.subtle.importKey("raw", new Uint8Array(32).fill(9), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  const chainKey = await crypto.subtle.importKey("raw", new Uint8Array(32).fill(8), "HKDF", false, ["deriveBits", "deriveKey"]);
+  const seen = {
+    wiped: 0,
+    failed: [] as string[],
+    prompts: [] as ShredRequest[],
+    unavailable: [] as number[],
+    purges: [] as string[],
+  };
+  const events: SessionEvents = {
+    onJoinAck: () => {},
+    onPeersChanged: () => {},
+    onTemper: () => {},
+    onShredPrompt: (r) => void seen.prompts.push(r),
+    onShredState: () => {},
+    onShredFailed: (why) => void seen.failed.push(why),
+    onPurge: (r) => void seen.purges.push(r),
+    onCountdown: () => {},
+    onTtlMismatch: () => {},
+    onShredRejected: () => {},
+    onHistoryPressure: () => {},
+    onDivergence: () => {},
+    onRoomUnavailable: (c) => void seen.unavailable.push(c),
+    onReloadRequired: () => {},
+    onServerRestart: () => {},
+    onConnectionRefused: () => {},
+  };
+  const session = await Session.create(
+    { url: "wss://relay.invalid/socket", roomIdHex: ROOM_HEX, authKey: new Uint8Array(32).fill(1), contentKey, chainKey, wayKind: "link", ...extra },
+    events,
+  );
+  sessions.push(session);
+  (session as unknown as { purgeNow: () => Promise<void> }).purgeNow = async () => void (seen.wiped += 1);
+  const machine = (session as unknown as { machine: ShredMachine }).machine;
+  return { session, seen, contentKey, machine };
+}
+
+/// Another member: its own identity and shred machine, seeing the same
+/// roster, and its frames as the relay delivers them.
+async function other(session: Session, key: CryptoKey) {
+  const identity = await generateIdentity();
+  const roster: RosterEntry[] = [
+    { peerId: ME, pubkey: session.identity.publicKeyRaw, joinedAtSeq: 1 },
+    { peerId: OTHER, pubkey: identity.publicKeyRaw, joinedAtSeq: 2 },
+  ];
+  const quiet = () => {};
+  const machine = new ShredMachine(identity, toB64(OTHER), () => roster, {
+    onApproved: quiet,
+    onRejected: quiet,
+    onExpired: quiet,
+    onStalled: quiet,
+    onVoteRejectedByGuard: quiet,
+  });
+  const cipher = new FrameCipher(key, OTHER);
+  const frame = async (ft: number, value: object) => {
+    const header = encodeHeader({ version: PROTOCOL_VERSION, frameType: ft, roomId: ROOM, epoch: 0, nonceSess: cipher.sess, flags: 0 });
+    return concatBytes(header, OTHER, await cipher.encrypt(header, cbor2.encode({ ...value })));
+  };
+  return { machine, frame, entry: { peer_id: toB64(OTHER), pubkey: toB64(identity.publicKeyRaw), joined_at_seq: 2 } };
+}
+
+type Other = Awaited<ReturnType<typeof other>>;
+
+/// Answers the newest socket's JOIN.
+async function join(session: Session, others: Other[] = [], over: Record<string, unknown> = {}, peer = ME, last: number = FT.DOC_SYNC_REQ) {
+  const ws = lastWS();
+  ws.open();
+  const roster = [
+    { peer_id: toB64(peer), pubkey: toB64(session.identity.publicKeyRaw), joined_at_seq: peer === ME ? 1 : 9 },
+    ...others.map((o) => o.entry),
+  ];
+  ws.deliver(
+    server(FT.JOIN_ACK, {
+      peer_id: toB64(peer),
+      epoch: 0,
+      root_epoch: 0,
+      log_len: 0,
+      base_index: 0,
+      has_snapshot: false,
+      ttl: { kind: "none", secs: 0 },
+      ceiling_optout: false,
+      kdf: { alg: "argon2id", m_kib: 65536, t: 3, p: 1, salt: "" },
+      roster,
+      acks: true,
+      indexed: true,
+      heartbeat: true,
+      log_id: "log-1",
+      limits: { max_frame_bytes: 1 << 20, frames_per_sec: 100, bytes_per_sec: 1 << 20 },
+      ...over,
+    }),
+  );
+  // The sync request is the last thing a join does, unless it waits for keys.
+  await waitFor(() => expect(types(ws)).toContain(last));
+  await sleep(5);
+  return ws;
+}
+
+const settle = () => sleep(60);
+
+describe("a shred the server was not told about is never claimed", () => {
+  it("alone and offline: nothing is wiped, and the page is told it isn't connected", async () => {
+    const { session, seen, machine } = await open();
+    const ws = await join(session);
+    ws.serverClose(1006);
+    await session.requestShred();
+    await settle();
+    expect(seen.wiped).toBe(0);
+    expect(seen.failed).toEqual(["offline"]);
+    expect(machine.state).toBe("IDLE");
+  });
+
+  it("with others in the room and offline: no vote is opened that nobody was asked in", async () => {
+    const { session, seen, contentKey, machine } = await open();
+    const bob = await other(session, contentKey);
+    const ws = await join(session, [bob]);
+    ws.serverClose(1006);
+    await session.requestShred();
+    expect(seen.failed).toEqual(["offline"]);
+    expect(machine.state).toBe("IDLE");
+    expect(seen.wiped).toBe(0);
+  });
+
+  it("after the server turned the page away for good (4016): the same", async () => {
+    const { session, seen } = await open();
+    const ws = await join(session);
+    ws.deliver(server(FT.ERROR, { code: 4016 }));
+    ws.serverClose(4016);
+    await session.requestShred();
+    await settle();
+    expect(seen.failed).toEqual(["offline"]);
+    expect(seen.wiped).toBe(0);
+  });
+
+  it("alone and connected: wipes once the server has read the ack, and not before", async () => {
+    const { session, seen } = await open();
+    const ws = await join(session);
+    void session.requestShred();
+    await waitFor(() => expect(types(ws)).toContain(FT.PING));
+    await settle();
+    expect(types(ws).slice(-3)).toEqual([FT.SHRED_REQUEST, FT.PURGE_ACK, FT.PING]);
+    expect(seen.wiped).toBe(0);
+    ws.deliver(pong());
+    await waitFor(() => expect(seen.wiped).toBe(1));
+    expect(seen.failed).toEqual([]);
+  });
+
+  it("alone and connected: the room's PURGE is as good an answer", async () => {
+    const { session, seen } = await open();
+    const ws = await join(session);
+    void session.requestShred();
+    await waitFor(() => expect(types(ws)).toContain(FT.PING));
+    ws.deliver(server(FT.PURGE, { reason: "shred-consensus" }));
+    await waitFor(() => expect(seen.wiped).toBe(1));
+    // The wipe is this tab's own, so the page is not sent away before it ran.
+    expect(seen.purges).toEqual([]);
+  });
+
+  it("on a connection that is dead but still looks open, as after a laptop wakes: nothing is wiped, and it can be asked again", async () => {
+    const { session, seen, machine } = await open();
+    const ws = await join(session);
+    void session.requestShred();
+    await waitFor(() => expect(types(ws)).toContain(FT.PING));
+    ws.serverClose(1006);
+    await waitFor(() => expect(seen.failed).toEqual(["unconfirmed"]));
+    expect(seen.wiped).toBe(0);
+    expect(machine.state).toBe("IDLE");
+    // Back in the room, the same button works.
+    await waitFor(() => expect(FakeWS.all).toHaveLength(2));
+    const again = await join(session);
+    void session.requestShred();
+    await waitFor(() => expect(types(again)).toContain(FT.PING));
+    again.deliver(pong());
+    await waitFor(() => expect(seen.wiped).toBe(1));
+  });
+
+  it("alone in a room whose key it cannot be given: there is nobody to ask, and it can still shred", async () => {
+    const { session, seen } = await open();
+    const ws = await join(session, [], { epoch: 3 }, ME, FT.JOIN);
+    void session.requestShred();
+    await waitFor(() => expect(types(ws)).toContain(FT.PURGE_ACK));
+    expect(types(ws)).not.toContain(FT.SHRED_REQUEST);
+    ws.deliver(pong());
+    await waitFor(() => expect(seen.wiped).toBe(1));
+  });
+
+  describe("asked by someone else", () => {
+    async function asked() {
+      const { session, seen, contentKey, machine } = await open();
+      const bob = await other(session, contentKey);
+      const ws = await join(session, [bob]);
+      const request = await bob.machine.createRequest(toB64(ROOM), 0, 60_000);
+      ws.deliver(await bob.frame(FT.SHRED_REQUEST, request));
+      await waitFor(() => expect(seen.prompts).toHaveLength(1));
+      return { session, seen, machine, bob, ws, request };
+    }
+
+    it("wipes after approving, once the server has the vote and the ack", async () => {
+      const { session, seen, ws, request } = await asked();
+      void session.respondToShred(request, "APPROVE");
+      await waitFor(() => expect(types(ws)).toContain(FT.PING));
+      expect(types(ws).slice(-3)).toEqual([FT.SHRED_VOTE, FT.PURGE_ACK, FT.PING]);
+      expect(seen.wiped).toBe(0);
+      ws.deliver(pong());
+      await waitFor(() => expect(seen.wiped).toBe(1));
+    });
+
+    it("does not count an approval given while the connection is down, though it was the last one needed", async () => {
+      const { session, seen, machine, ws, request } = await asked();
+      ws.serverClose(1006);
+      await session.respondToShred(request, "APPROVE");
+      await settle();
+      expect(seen.wiped).toBe(0);
+      expect(seen.failed).toEqual(["answer-not-sent"]);
+      expect(machine.state).toBe("IDLE");
+    });
+
+    it("does not count an approval whose connection drops while it is being sealed", async () => {
+      const { session, seen, ws, request } = await asked();
+      const answering = session.respondToShred(request, "APPROVE");
+      ws.serverClose(1006);
+      await answering;
+      await settle();
+      expect(seen.wiped).toBe(0);
+      expect(seen.failed).toEqual(["answer-not-sent"]);
+    });
+
+    it("says so when the tab has joined again since it was asked, and its answer can no longer count", async () => {
+      const { session, seen, bob, ws, request } = await asked();
+      ws.serverClose(1006);
+      await waitFor(() => expect(FakeWS.all).toHaveLength(2));
+      await join(session, [bob], {}, new Uint8Array(16).fill(0x12));
+      await session.respondToShred(request, "APPROVE");
+      await settle();
+      expect(seen.wiped).toBe(0);
+      expect(seen.failed).toEqual(["vote-over"]);
+    });
+  });
+
+  it("a vote of its own that is open when the connection drops wipes nothing, and finishes if the last answer comes after it is back", async () => {
+    const { session, seen, contentKey, machine } = await open();
+    const bob = await other(session, contentKey);
+    const ws = await join(session, [bob]);
+    await session.requestShred();
+    // As it went out: without the roster this tab froze for itself.
+    const { frozenRoster, ...request } = machine.currentRequest() as ShredRequest & { frozenRoster: unknown };
+    void frozenRoster;
+    ws.serverClose(1006);
+    await settle();
+    expect(seen.wiped).toBe(0);
+    await waitFor(() => expect(FakeWS.all).toHaveLength(2));
+    const back = await join(session, [bob], {}, new Uint8Array(16).fill(0x12));
+    expect(await bob.machine.onRequestIncoming(request)).toBe(true);
+    const vote = (await bob.machine.castMyVote(request.requestId, "APPROVE"))!;
+    back.deliver(await bob.frame(FT.SHRED_VOTE, vote));
+    await waitFor(() => expect(types(back)).toContain(FT.PURGE_ACK));
+    back.deliver(pong());
+    await waitFor(() => expect(seen.wiped).toBe(1));
+  });
+});
