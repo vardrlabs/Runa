@@ -190,11 +190,12 @@ someone who has sent little lately (an edit, a vote, a cancel, a join) goes
 next whatever the flood sends: measured on the shipped settings under 31
 connections flooding whole 1 MiB frames, from one address or 31, it waits 0
 to 4 ms. A large frame (a paste, or the snapshot the longest member takes)
-waits about what its share takes to carry it, not for as long as the flood
-runs: under 31 connections sending small frames, 0.1 seconds for 64 KiB and
-3 seconds for a whole 1 MiB snapshot when the flood comes from another
-address, and 1.9 and 31 seconds when it comes from the member's own address
-(an office, or the onion service). The server keeps the longest such wait
+waits its share, and once it has waited ten seconds it goes by age, oldest
+first, so nobody can hold it for longer than one frame from every other
+connection takes: 76 seconds at the very most on the shipped settings, and 2 to
+12 seconds for a whole 1 MiB frame in a simulation of floods from 31
+connections, whether they came from one address, from 31, from the member's own
+address, or left and came back after every frame. The server keeps that bound
 under 100 seconds by capping the room's size. While a
 connection's frame waits for more than a second, the server tells its page so
 every few seconds, and the page counts its acknowledgement and heartbeat
@@ -226,7 +227,10 @@ Changing that tradeoff would mean letting one slow reader hold back everyone
 else's edits, and it is not made here. Someone with many client addresses
 (many IPv6 ranges, or many Tor circuits) still gets a share per address, so
 a member who keeps sending large frames against them gets one share among
-that many.
+that many, and each frame waits up to the bound above. The bound holds for a
+connection that keeps asking for its turn. A member whose own link needs more
+than half a second for each frame it is sent asks less often than that, and
+their large frames can wait longer while the flood lasts.
 
 If that distinction matters for your use, the mitigation is the same as for
 every other A3 risk: run the server yourself. Nothing in the protocol can fix

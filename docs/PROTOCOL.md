@@ -250,35 +250,45 @@ the same way. Frames from one connection keep their order. Waiting frames are
 served in turn by weighted fair queueing on two levels: client addresses take
 turns, and within an address its connections take turns. Each frame gets a
 finishing tag, where its address's (or connection's) previous frame finished
-or the room's virtual time if that is later, plus its cost; the virtual time
-moves on by each frame's cost over the addresses (or connections) that have
-something waiting, as a perfectly fair server's would. Frames go in order of
-their tags, smaller frame first on a tie, and a frame passes once the budget
-holds enough for it and for every frame ahead of it, so nobody spends what a
-frame ahead of them is waiting for. Bytes are therefore shared evenly between
-the client addresses that keep something waiting, and evenly between one
-address's connections: a member with 31 connections from one address gets
+or the room's virtual time when it started waiting if that is later, plus its
+cost; the virtual time moves on by each frame's cost over the addresses (or
+connections) that have something waiting, as a perfectly fair server's would.
+An address keeps its place while it waits, and is remembered after its last
+connection leaves for as long as it still owes the room a turn. Frames go in
+order of their tags, smaller frame first on a tie, and a frame passes once the
+budget holds enough for it and for every frame ahead of it, so nobody spends
+what a frame ahead of them is waiting for. Bytes are therefore shared evenly
+between the client addresses that keep something waiting, and evenly between
+one address's connections: a member with 31 connections from one address gets
 one address's share, not 31. A small frame from someone who has sent little
 lately finishes early and goes next, whatever size the flood's frames are:
 measured on the shipped settings, a typed edit or a join under a flood of
 whole 1 MiB frames from 31 connections waits 0 to 4 ms, whether they come
-from one address or 31. A large frame waits about what its share takes to
-carry it, its size times the addresses (or, within its own address, the
-connections) waiting, over the room's rate: under 31 connections sending
-4 KiB frames, 0.1 seconds for 64 KiB and 3 seconds for a whole 1 MiB frame
-from another address, 1.9 and 31 seconds from the flood's own address. The
-server keeps the worst wait for one frame, a whole frame from every
-connection in the room, under 100 seconds by capping the room's size if it
-has to (see `RUNA_MAX_PEERS`), so it stays within the two minutes a client
-allows each held frame. That bound is per frame: a long run of large frames
-from one member, a big paste in parts, waits that long for each part in
-turn, and a client counts each part's two minutes from when it becomes the
-oldest waiting (amendment G). An IPv6 client counts by its /64, as for every per-address limit. A client
+from one address or 31.
+
+A frame that has waited ten seconds is served by age instead, oldest first,
+and while any such frame waits the aged ones get at least three bytes in every
+four. A connection has one frame waiting at a time, so at most one from each
+other connection can be older. That gives every frame a bound that does not
+depend on what the others do: ten seconds, plus four thirds of the time one
+whole frame from every connection takes, counting up to half a second for each
+that lets its turn lapse. With the shipped 1 MiB frames, 1 MiB a second and 32
+people that is 76 seconds, and in a simulation a whole 1 MiB frame waited 2 to
+12 seconds under floods from 31 connections: from one address, from 31, coming
+back under the same address after every frame, or sharing the member's own
+address. The server keeps the bound under 100 seconds by capping the room's
+size if it has to (see `RUNA_MAX_PEERS`), so it stays within the two minutes a
+client allows each held frame. It is per frame: a long run of large frames
+from one member, a big paste in parts, waits for each part in turn, and a
+client counts each part's two minutes from when it becomes the oldest waiting
+(amendment G). An IPv6 client counts by its /64, as for every per-address limit. A client
 over Tor arrives with an address per circuit, so an onion flooder gets a
 share per circuit, as every connection did before; nobody gets less than one
 connection's share. A frame whose connection has not asked for 500 ms (busy
 writing to a slow link, say) is passed over until it asks again, so one
-stalled connection cannot hold the room. Once the budget takes a frame that
+stalled connection cannot hold the room; the bound above is for a connection
+that keeps asking, which a member whose own link needs more than half a second
+for each frame it is sent does not always do. Once the budget takes a frame that
 waited, or once a write to a member whose link had stalled finally goes
 out (the server reads nothing from that member meanwhile either), the
 connection's own frame and byte limits are credited with what they refilled

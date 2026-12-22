@@ -1,6 +1,6 @@
 #![no_main]
-//! A room's shared inbound budget (`heimdall::roombudget`), the start-time
-//! fair queue every frame sent to a room passes through, under arbitrary
+//! A room's shared inbound budget (`heimdall::roombudget`), the fair
+//! queue every frame sent to a room passes through, under arbitrary
 //! rates, bursts, connections, client addresses, frame sizes and clock steps,
 //! some of them backwards (a caller that read the time before waiting for
 //! the lock).
@@ -13,12 +13,14 @@
 //!   exceeds the burst plus the rate times the time that has passed;
 //! - liveness: once the clock moves on, with every connection that has a
 //!   frame waiting asking again in good time, every waiting frame passes
-//!   within the time the bucket takes to refill for all of them, plus slack.
+//!   within the time the bucket takes to refill for all of them, plus slack;
+//! - the bound a room promises: no frame whose connection keeps asking waits
+//!   past `longest_wait`, however the others come, go, stall or withdraw.
 //!
 //! A connection's held frame is offered again with the same size until it
 //! passes, as `bifrost` does: a frame keeps its place and its cost.
 use libfuzzer_sys::fuzz_target;
-use runa_server::heimdall::roombudget::RoomBudget;
+use runa_server::heimdall::roombudget::{longest_wait, RoomBudget};
 use std::time::{Duration, Instant};
 
 struct Input<'a>(&'a [u8]);
@@ -131,6 +133,49 @@ fuzz_target!(|data: &[u8]| {
             }
         }
     }
+
+    // The promise. One more connection offers the largest frame there is and
+    // asks when told to, while the others keep a frame of their own waiting,
+    // some leaving after every one and some asking late.
+    let mut promised = budget.flow("z");
+    let since = clock;
+    let bound = longest_wait(MAX_FLOWS + 1, capacity as usize, rate) + Duration::from_millis(500);
+    let mut ask_at = clock;
+    let mut turn = 0usize;
+    loop {
+        assert!(clock - since <= bound, "a frame waited past {bound:?} (rate {rate}, burst {capacity})");
+        latest = latest.max(clock);
+        if clock >= ask_at {
+            match budget.take(&mut promised, capacity as usize, t0 + clock) {
+                Ok(()) => {
+                    charged += capacity as f64;
+                    break;
+                }
+                Err(wait) => ask_at = clock + wait,
+            }
+        }
+        for (i, slot) in flows.iter_mut().enumerate() {
+            turn = turn.wrapping_mul(31).wrapping_add(i + 7);
+            if turn % 5 == 0 {
+                continue;
+            }
+            let Some((f, held)) = slot.as_mut() else { continue };
+            let cost = held.unwrap_or((turn % 97 + 1) * 700);
+            if budget.take(f, cost, t0 + clock).is_ok() {
+                charged += cost.min(capacity as usize) as f64;
+                *held = None;
+                if i % 3 == 0 {
+                    *slot = None;
+                    *slot = Some((budget.flow(["a", "b", "c", "d"][turn % 4]), None));
+                }
+            } else {
+                *held = Some(cost);
+            }
+        }
+        check_allowance(charged, latest);
+        clock += Duration::from_millis(50);
+    }
+    drop(promised);
 
     // Liveness. Every frame still waiting passes once the bucket has refilled
     // for all of them, with every connection asking every 100 ms (well

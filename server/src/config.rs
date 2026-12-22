@@ -366,14 +366,18 @@ impl Config {
         c.socket_recv_buffer = c.socket_recv_buffer.clamp(16 * 1024, 4 * 1024 * 1024);
         c.socket_send_buffer = c.socket_send_buffer.clamp(16 * 1024, 4 * 1024 * 1024);
         // A frame can wait for a whole frame from every connection in the
-        // room, at the room's rate, and the page allows a held frame two
-        // minutes (flood review 2, R3). Past `HELD_WAIT_BUDGET` the room is
-        // made smaller rather than let a page give up on a member who is only
-        // waiting their turn. The room's rate is at least half a frame a
-        // second, so this never goes below 49 people.
-        let frame_secs = (c.max_frame_bytes + crate::runar::room::RELAY_OVERHEAD) as f64 / c.room_bytes_per_sec as f64;
-        let fits = (HELD_WAIT_BUDGET.as_secs_f64() / frame_secs).floor() as usize;
-        c.max_peers_per_room = c.max_peers_per_room.min(fits.max(2));
+        // room and the others' part beside them (`roombudget::longest_wait`),
+        // and the page allows a held frame two minutes (flood review 2, R3).
+        // Past `HELD_WAIT_BUDGET` the room is made smaller rather than let a
+        // page give up on a member who is only waiting their turn. The room's
+        // rate is at least half a frame a second, so this never goes below 26
+        // people.
+        let cost = c.max_frame_bytes + crate::runar::room::RELAY_OVERHEAD;
+        while c.max_peers_per_room > 2
+            && crate::heimdall::roombudget::longest_wait(c.max_peers_per_room, cost, c.room_bytes_per_sec) > HELD_WAIT_BUDGET
+        {
+            c.max_peers_per_room = c.max_peers_per_room.min(1024) - 1;
+        }
         // Under five seconds a congested but honest client would be cut off;
         // past ten minutes the limit no longer bounds anything.
         c.http_write_stall = c.http_write_stall.clamp(Duration::from_secs(5), Duration::from_secs(600));
@@ -526,11 +530,11 @@ pub const TRANSPORT_READ_BUFFER: usize = 32 * 1024;
 /// How much it gathers before writing. Every frame here is flushed as it is
 /// sent, so this only has to be smaller than `Config::transport_write_cap`.
 pub const TRANSPORT_WRITE_BUFFER: usize = 4 * 1024;
-/// The longest one frame may have to wait for the room's budget: a whole
-/// frame from every connection in the room ahead of it, at the room's rate.
-/// The page counts its deadlines from the server's HELD notices for up to two
-/// minutes after it sent (PROTOCOL.md amendment G), and gives up ten seconds
-/// after that; this leaves room for both and for a slow link.
+/// The longest one frame may have to wait for the room's budget
+/// (`roombudget::longest_wait`). The page counts its deadlines from the
+/// server's HELD notices for up to two minutes after it sent (PROTOCOL.md
+/// amendment G), and gives up ten seconds after that; this leaves room for
+/// both and for a slow link.
 pub const HELD_WAIT_BUDGET: Duration = Duration::from_secs(100);
 
 /// The process before anyone connects.
@@ -702,8 +706,8 @@ mod tests {
     fn the_longest_wait_for_one_frame_fits_the_pages_allowance() {
         const MIB: usize = 1024 * 1024;
         let worst = |c: &super::Config| {
-            c.max_peers_per_room as f64 * (c.max_frame_bytes + crate::runar::room::RELAY_OVERHEAD) as f64
-                / c.room_bytes_per_sec as f64
+            let cost = c.max_frame_bytes + crate::runar::room::RELAY_OVERHEAD;
+            crate::heimdall::roombudget::longest_wait(c.max_peers_per_room, cost, c.room_bytes_per_sec).as_secs_f64()
         };
         let mut big = super::Config {
             max_peers_per_room: 64,
@@ -714,10 +718,11 @@ mod tests {
         };
         big.settle();
         assert!(worst(&big) <= super::HELD_WAIT_BUDGET.as_secs_f64(), "{} people, worst wait {:.0} s", big.max_peers_per_room, worst(&big));
-        assert!(big.max_peers_per_room >= 32, "clamped to {}", big.max_peers_per_room);
+        assert!(big.max_peers_per_room >= 25, "clamped to {}", big.max_peers_per_room);
         let mut usual = super::Config::default();
         usual.settle();
         assert_eq!(usual.max_peers_per_room, 32, "the shipped room size is left alone");
+        assert!(worst(&usual) < 80.0, "{:.0} s", worst(&usual));
     }
 
     /// The room-size cap above lowers RUNA_MAX_PEERS on its own. An operator

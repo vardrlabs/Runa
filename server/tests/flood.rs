@@ -807,6 +807,37 @@ async fn a_member_who_joins_mid_flood_does_not_wait_for_the_floods_round() {
     }
 }
 
+/// Mythos audit, MF-1, end to end. Small presence frames from thirty-one
+/// addresses held a 256 KiB edit for over two minutes, past the point where
+/// the member's page gives the connection up and comes back as a newcomer to
+/// every vote. A removal could then pass without that member. The edit now
+/// waits its turn, and is told so meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paste_gets_through_a_flood_of_small_frames_from_many_addresses() {
+    let (server, _) = spawn(runa_server::config::Config { trusted_proxy: true, ..deployed() }).await;
+    let k = create_room(&server).await;
+    let ws = connect_from(&server, &k.room, "198.51.100.7").await;
+    let (v, _) = join_on(ws, &k, &[1; 32], json!({ "acks": true })).await;
+    let (mut v_tx, v_seen) = watch(v);
+    let mut ps = Vec::new();
+    for i in 0..31 {
+        let address = format!("2001:db8:{}::1", i + 1);
+        ps.extend(puppets_from(&server, &k, 1, Arc::new(AtomicUsize::new(0)), Some(&address)).await);
+    }
+    let room = k.room.clone();
+    let floods = flood(&mut ps, move || sized(&room, FT_AWARENESS, 4 * KIB, 0x41), usize::MAX);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let t = std::time::Instant::now();
+    v_tx.send(sized(&k.room, FT_DOC_UPDATE, 256 * KIB, 0x56)).await.unwrap();
+    until("V's ack", 60, || v_seen.first(FT_DOC_ACK).is_some()).await;
+    for h in floods {
+        h.abort();
+    }
+    let acked = v_seen.first(FT_DOC_ACK).map(|at| at - t);
+    eprintln!("256 KiB against 31 addresses of small frames: acked after {acked:?}");
+    assert!(acked.is_some_and(|d| d < Duration::from_secs(30)), "the edit waited {acked:?}");
+}
+
 /// Flood review F1, the page's side. While the room's budget holds a
 /// connection's frame for more than a second, the server tells it so with a
 /// HELD frame, and again every few seconds, so the page does not give up a
