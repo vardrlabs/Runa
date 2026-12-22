@@ -11,9 +11,10 @@ import { toB64 } from "./transport/socket";
 /// collaborator records what was asked of it.
 function fakeSession(opts: { throwingPage?: boolean; wayKind?: "link" | "pass" } = {}) {
   const calls: string[] = [];
-  const shown: { reRooted: unknown[]; removed: number; ignored: string[]; prompts: unknown[]; keyStatus: (string | null)[] } = {
+  const shown: { reRooted: unknown[]; removed: number; leftOut: number; ignored: string[]; prompts: unknown[]; keyStatus: (string | null)[] } = {
     reRooted: [],
     removed: 0,
+    leftOut: 0,
     ignored: [],
     prompts: [],
     keyStatus: [],
@@ -53,6 +54,9 @@ function fakeSession(opts: { throwingPage?: boolean; wayKind?: "link" | "pass" }
     onRemoved: () => {
       shown.removed += 1;
       if (opts.throwingPage) boom();
+    },
+    onLeftOut: () => {
+      shown.leftOut += 1;
     },
     onEvictIgnored: (reason: string) => shown.ignored.push(reason),
     onEvictPrompt: (p: unknown) => shown.prompts.push(p),
@@ -432,6 +436,44 @@ describe("what the session says about eviction frames", () => {
     session.evictRefused("commit-signature");
     expect(shown.keyStatus).toEqual([KEY_STATUS_TEXT.refused]);
     expect(shown.ignored).toEqual([]);
+  });
+
+  // The server had already applied every one of these: it relays a commit
+  // only then. Whatever this tab makes of it, its old key opens nothing now,
+  // and it used to reconnect with that key, be refused, and let the text go.
+  it.each(["malformed-commit", "commit-signature", "commit-policy", "commit-keys", "commit-config", "commit-kdf"])(
+    "stops, and keeps its text, after refusing a commit the room took (%s, audit SC-2)",
+    (reason) => {
+      const { session, calls, shown } = fakeSession();
+      session.evictRefused(reason);
+      session.evictRefused(reason);
+      expect(calls.filter((c) => c === "stopReconnecting")).toHaveLength(1);
+      expect(calls).not.toContain("doc destroy");
+      expect(shown.leftOut).toBe(1);
+      expect((session as unknown as { awaitRoom(): boolean }).awaitRoom()).toBe(false);
+    },
+  );
+
+  it("stops the same way, with no alarm, when the commit it refuses is its own", () => {
+    const { session, calls, shown } = fakeSession();
+    session.evictStateChanged("FAILED", "commit-config");
+    session.evictRefused("commit-config");
+    expect(calls).toContain("stopReconnecting");
+    expect(shown.leftOut).toBe(1);
+    expect(shown.keyStatus).toEqual([]);
+  });
+
+  it("says it was left out, not that someone interfered, when Argon2id could not run here", () => {
+    const { session, shown } = fakeSession();
+    session.evictRefused("commit-kdf");
+    expect(shown.keyStatus).toEqual([KEY_STATUS_TEXT["left-out"]]);
+  });
+
+  it("goes on when a commit only lost a race, or a request was ignored", () => {
+    const { session, calls } = fakeSession();
+    session.evictRefused("commit-stale");
+    session.evictRefused("roster-mismatch");
+    expect(calls).not.toContain("stopReconnecting");
   });
 
   it("passes on any other refusal as a request ignored", () => {

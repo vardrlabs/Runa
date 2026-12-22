@@ -1377,10 +1377,19 @@ export class Session {
   }
 
   /// A commit that failed a check may mean tampering: it is a key change
-  /// refused, and raises the alarm. Two commit faults do not: `commit-stale`
-  /// (the keyring had already moved, a benign race with another commit) and
-  /// any fault in this tab's own commit, whose vote the page was already told
-  /// failed. Anything else is a request ignored.
+  /// refused, and raises the alarm. Three commit faults do not: `commit-stale`
+  /// (the keyring had already moved, a benign race with another commit),
+  /// `commit-kdf` (this device could not run Argon2id to check a new
+  /// passphrase), and any fault in this tab's own commit, whose vote the page
+  /// was already told failed. Anything else is a request ignored.
+  ///
+  /// The server relays a commit only once it has applied it, and it cannot
+  /// read most of what is checked here. So whatever the fault, but for
+  /// `commit-stale`, the room has moved to a way in this tab does not hold,
+  /// and the tab stops as a left-out one does. It used to go on: its next
+  /// frame past the overlap was refused, it joined again with the old key,
+  /// was told there is no such room, and about a minute later let go of the
+  /// text (second audit, SC-2).
   private evictRefused(reason: string): void {
     const own = this.ownCommitFailed !== null && reason === this.ownCommitFailed;
     this.ownCommitFailed = null;
@@ -1389,8 +1398,9 @@ export class Session {
       this.events.onEvictIgnored?.(reason);
       return;
     }
-    if (own || reason === "commit-stale") return;
-    this.reportKeyStatus("refused");
+    if (reason === "commit-stale") return;
+    if (!own) this.reportKeyStatus(reason === "commit-kdf" ? "left-out" : "refused");
+    this.leftOutOfReRoot();
   }
 
   /// After a rotation the elected member snapshots straight away, so the log

@@ -1,8 +1,9 @@
 import * as cbor2 from "cbor2";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { decryptWithExplicitNonce, encryptWithExplicitNonce } from "../crypto/aead";
 import { deriveChainKey, stepKeys } from "../crypto/epoch";
 import { generateIdentity, signPayload, type Identity } from "../crypto/identity";
+import { KdfUnavailableError } from "../crypto/kdf";
 import { generateKx, sealWrap, wrapKey, type KxPair } from "../crypto/kx";
 import type { MemberView } from "../epoch/coordinator";
 import { Keyring } from "../epoch/keyring";
@@ -20,8 +21,14 @@ import {
 } from "./coordinator";
 import { decodeCommit, decodeRequest, decodeVote, encodeCancel, encodeCommit, encodeRequest, encodeVote, MAX_VOTES, type EvictRequest } from "./frame";
 import { COMMIT_WAIT_MS, MAX_SEEN_REQUESTS, type EvictState } from "./machine";
-import { deriveReRoot, encodeWayIn, newLinkWayIn, newPassWayIn, type WayIn, type WayKind } from "./reroot";
+import { deriveReRoot, encodeWayIn, newLinkWayIn, newPassWayIn, wayInHolds, type WayIn, type WayKind } from "./reroot";
 import { bytesEqual, hexOf, keyDigest, rosterDigest, voteStatement } from "./statement";
+
+// `wayInHolds` runs Argon2id, which one test needs to fail.
+vi.mock("./reroot", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./reroot")>();
+  return { ...real, wayInHolds: vi.fn(real.wayInHolds) };
+});
 
 const ROOM = new Uint8Array(16).fill(7);
 const IV = new Uint8Array(12).fill(1);
@@ -440,6 +447,14 @@ describe("EvictCoordinator (amendment K)", () => {
       const { b } = await commitWith("link", way);
       expect(b.refusals).toContain("commit-keys");
       expect(b.keyring.rootEpoch).toBe(0);
+    }, 30_000);
+
+    it("leaves a member out, with no word of tampering, when Argon2id cannot run there (audit SC-2)", async () => {
+      vi.mocked(wayInHolds).mockRejectedValueOnce(new KdfUnavailableError());
+      const { b } = await commitWith("pass", await newPassWayIn(STRONG));
+      expect(b.refusals).toEqual(["commit-kdf"]);
+      expect(b.keyring.rootEpoch).toBe(0);
+      expect(b.applied).toHaveLength(0);
     }, 30_000);
 
     it("cannot be swapped for a link", async () => {

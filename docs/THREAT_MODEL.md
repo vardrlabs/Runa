@@ -531,8 +531,8 @@ What that buys, exactly:
   earlier usable again, as long as neither their connection nor the room's
   link has changed. The members' own pages refuse a change like that and say
   a key change was refused, because its votes don't cover everyone its request
-  needed. They keep the text they have, and the person who sent the change
-  ends up alone under the new link.
+  needed. They stop there and keep the text they have on screen, read-only,
+  and the person who sent the change ends up alone under the new link.
 - **A copy of someone's signing key counts as them.** A JOIN carries no proof
   that the connection holds the private half of the signing key it presents,
   so the server treats a connection that presents a copy of someone's public

@@ -928,14 +928,15 @@ export class EvictCoordinator {
       // A way in this member did not make is held to the room's kind, and a
       // passphrase to its strength check, to being typeable as shown, and to
       // the secret it came with. Last of the checks, since it runs Argon2id.
-      // Argon2id failing here (a phone short of memory) is a refusal too:
-      // the room has moved on and this member has to be told.
+      // Argon2id failing here (a phone short of memory) says nothing about
+      // the way in, but it cannot be taken unchecked, and the room has moved
+      // on: a refusal of its own kind, so nobody is told of tampering.
       if (!mine && !mineLate) {
         let holds = false;
         try {
           holds = await wayInHolds(way, this.d.wayKind());
         } catch {
-          holds = false;
+          return refuse("commit-kdf");
         }
         if (!holds) return refuse("commit-keys");
       }

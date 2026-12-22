@@ -1406,8 +1406,14 @@ apart by index, against the log length the server gave in JOIN_ACK, so a server
 that lies about its log can still pass such entries as a sync response, and it
 can relay a SNAPSHOT under the old root, until the member has forgotten the old
 root's keys. A commit ends any open shred vote. A commit that fails a check is
-refused and shown. A member left without a wrap cannot follow and stops, as
-described below; one offline at the commit finds its next JOIN refused with
+refused and shown, and the member then stops as one that was left out does,
+described below: the server had applied the commit before it relayed it, so the
+member's old key opens nothing any more (audit SC-2, December 2026). The one
+fault that does not stop it is a commit that lost a race here to another one
+already applied. A device that cannot run Argon2id, a phone short of memory
+say, cannot check a new passphrase and stops the same way, and is told that it
+was left out, not that a check failed. A member left without a wrap cannot
+follow and stops, as described below; one offline at the commit finds its next JOIN refused with
 4001, and either needs the new link or passphrase from someone who was there. A
 member that joined during the vote is told by 4017, without the commit. A
 commit signed by a voter for an epoch above the one this member holds means the
