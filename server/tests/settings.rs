@@ -36,6 +36,24 @@ fn field(log: &str, name: &str) -> u64 {
     log[at + name.len() + 2..].split_whitespace().next().unwrap().parse().unwrap()
 }
 
+/// Most Linux systems let a process lock 8 MiB. The server used to lock its
+/// memory under that limit, before it had started its threads, and then could
+/// not start them. It has to come up. (A debug build is over the limit before
+/// it asks for anything, so only `cargo test --release` can show the old
+/// fault here; the browser jobs in CI run the release build as well.)
+#[cfg(target_os = "linux")]
+#[test]
+fn the_server_starts_under_the_usual_limit_on_locked_memory() {
+    let out = Command::new("sh")
+        .args(["-c", "ulimit -l 8192 && exec timeout 5 \"$0\"", env!("CARGO_BIN_EXE_runa-server")])
+        .env("RUNA_BIND", "127.0.0.1:0")
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("sh starts");
+    let log = String::from_utf8_lossy(&out.stdout);
+    assert!(log.contains("runa server listening"), "{log}{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// MD-6: `RUNA_MAX_CONNECTIONS=168 # was 256` in an env file reaches the
 /// server whole, and it used to run with 1024 connections without a word.
 #[test]

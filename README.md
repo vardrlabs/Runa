@@ -793,9 +793,10 @@ limit it runs under (the unit's or the container's) and logs an error if it
 doesn't fit.
 
 > On Linux the server calls `mlockall(MCL_CURRENT | MCL_FUTURE)` so key
-> material cannot reach swap. It needs a raised `RLIMIT_MEMLOCK` (or
-> `CAP_IPC_LOCK`) to take effect, and gets neither by default: under Docker's
-> 64 KB limit, or systemd's `DynamicUser=yes`, the call fails with `ENOMEM`.
+> material cannot reach swap. It does so only when `RLIMIT_MEMLOCK` is
+> unlimited or it holds `CAP_IPC_LOCK`, and by default it has neither: most
+> systems, Docker and systemd included, let a process lock a few MB at most.
+> Locking under such a limit would stop the server as soon as it reached it.
 >
 > Both shipped deploy paths now raise it (`--ulimit memlock=-1:-1` for the
 > container, `LimitMEMLOCK=infinity` for the unit), and the server says at
@@ -803,7 +804,7 @@ doesn't fit.
 >
 > ```
 > INFO  memory locked; this process will not be swapped
-> WARN  mlockall failed: this process CAN be swapped to disk …
+> WARN  memory is not locked: this process CAN be swapped to disk …
 > ```
 >
 > If you see the warning on a host with swap enabled, the no-swap guarantee is
@@ -917,8 +918,10 @@ and sets `RUNA_TRUSTED_PROXY=1`.
 > before the restart. See amendment I in [PROTOCOL.md](docs/PROTOCOL.md).
 >
 > What still ends a room: a restart without the key, a room nobody had open at
-> that moment, and a reboot or a killed process, which skips the handover
-> altogether. So deploy at a quiet time all the same.
+> that moment, and a killed process or a power cut, which skips the handover
+> altogether. A reboot of the machine is handed over like a restart, as long as
+> RÚNA stops before the proxy in front of it, which the shipped unit sees to for
+> Caddy and tor. Deploy at a quiet time all the same.
 
 ---
 
