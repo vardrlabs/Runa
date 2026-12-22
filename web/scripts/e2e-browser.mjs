@@ -1519,6 +1519,44 @@ async function main() {
     );
   }
 
+  // Undo takes back what you wrote and nothing of anyone else's. Up to 0.6.0
+  // it undid at the place the text used to be: with someone writing above, it
+  // deleted three of the letters before yours and left yours standing.
+  {
+    // From the page and not the host, as with the shortcuts further down.
+    const mac = await alice.evaluate(() => navigator.userAgent.includes("Macintosh"));
+    const key = mac ? "Meta" : "Control";
+    const settles = async (want, what) => {
+      let a = "";
+      let b = "";
+      for (let i = 0; i < 60; i++) {
+        a = await editorText(alice);
+        b = await editorText(bob);
+        if (a === want && b === want) return;
+        await alice.waitForTimeout(250);
+      }
+      throw new Error(
+        `[undo] ${what}\n  wanted: ${JSON.stringify(want)}\n  alice:  ${JSON.stringify(a)}\n  bob:    ${JSON.stringify(b)}`,
+      );
+    };
+    const start = srcA;
+    await focusEditor(alice);
+    await alice.keyboard.press(mac ? "Meta+ArrowDown" : "Control+End");
+    await alice.keyboard.type("undo-this", { delay: 10 });
+    await settles(`${start}undo-this`, "what Alice typed at the end did not arrive");
+    await focusEditor(bob);
+    await bob.keyboard.press(mac ? "Meta+ArrowUp" : "Control+Home");
+    await bob.keyboard.type("12345", { delay: 10 });
+    await settles(`12345${start}undo-this`, "what Bob typed at the top did not arrive");
+    await alice.keyboard.press(`${key}+z`);
+    await settles(`12345${start}`, "Alice's undo did not take out exactly what she typed");
+    await alice.keyboard.press(`${key}+Shift+z`);
+    await settles(`12345${start}undo-this`, "Alice's redo did not put it back");
+    await alice.keyboard.press(`${key}+z`);
+    await bob.keyboard.press(`${key}+z`);
+    await settles(start, "after both undid, the document is not what it was");
+  }
+
   // And the divergence warning must not be crying wolf. It compared the local
   // hash at that instant against hashes peers had broadcast up to a heartbeat
   // earlier, on every update, and latched forever on the first mismatch, so

@@ -688,6 +688,18 @@ later edit, by anyone, out of every PDF without a word. Markdown export
 writes the editor's text and is not affected. The worker holds a copy of
 the text; it is stopped in the wipe and dies with the page.
 
+Undo needs the text you deleted, so your tab keeps it. It is in that tab's
+memory only (`web/src/doc/history.ts`), about 8 MB on top of the largest single
+step, and it goes back into the shared document only when you press undo, as an
+ordinary encrypted edit. It is overwritten when a step is dropped,
+in the wipe, and when you leave the room, with the limits on wiping JavaScript
+memory named above. I don't use the undo manager that comes with Yjs, because
+it keeps deleted text inside the shared document, and every snapshot and every
+person who joins later would get it from there. Undo only takes out characters
+that your tab wrote. What you type and delete still reached the room when you
+typed it: the encrypted edits stay in the server's log until a snapshot
+replaces them, and someone with the key who joins before then receives them.
+
 The unlisted room key travels in the URL fragment. A fragment is never sent
 to the server, but browsers write the full URL into their history, and a
 browser with sync on copies that history to its vendor. So the client keeps

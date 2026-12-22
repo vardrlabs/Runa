@@ -4,6 +4,28 @@ Newest first. The release workflow reads the section matching the tag and
 publishes it as the release notes, and refuses to build a tag that has no
 section, so this file is not documentation of the release, it is part of it.
 
+## Unreleased
+
+### Fixed
+
+- **Undo takes back your own edits and leaves everyone else's alone.** The
+  editor used to undo at the position where your text had been, and that
+  position didn't move when somebody else wrote above it. If you had typed "ABC"
+  after "hello world" and somebody put "12345" at the top, your undo deleted
+  "wor" and left "ABC" where it was. This was the known limit in the 0.6.0
+  notes. RÚNA now has an undo of its own that knows which characters you wrote,
+  wherever they have moved to since. If somebody deleted part of what you typed,
+  undo takes out the part that is left. If you deleted something, undo puts it
+  back in the same place, around whatever was written there in the meantime.
+- **Text you delete is no longer held by a second undo history inside the
+  editor.** The new one is kept in your tab's memory and nowhere else, so undo
+  adds nothing to the document's history that somebody who joins later could
+  dig out. The text goes back into the document only when you press undo. The
+  history is emptied when the room is shredded or runs out and when you leave
+  it. It holds about 8 MB on top of your largest single edit, and past that the
+  oldest steps go first. As before, reloading the page or opening a new tab
+  starts without anything to undo.
+
 ## 0.6.0
 
 **Upgrading from 0.5.x: copy your documents out before the upgrade, because

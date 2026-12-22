@@ -1,4 +1,5 @@
 import * as Y from "yjs";
+import { OwnHistory } from "./history";
 
 export interface Binding {
   dispose(): void;
@@ -230,6 +231,52 @@ function difference(have: string, want: string): Splice {
 /// everywhere else.
 const LF_ONLY = (s: string): string => s.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 
+/// The parts of Monaco's model that its published types leave out.
+interface ModelInternals {
+  undo(): void;
+  redo(): void;
+  canUndo(): boolean;
+  canRedo(): boolean;
+  _commandManager?: { clear(): void; _undoRedoService?: unknown };
+}
+
+/// Stands where Monaco's undo stack was, and remembers nothing.
+const NO_STACK = { getLastElement: () => null, pushElement: () => undefined, removeElements: () => undefined };
+
+/// Puts `history` in place of Monaco's undo stack, whose offsets a remote edit
+/// does not move.
+///
+/// Every way to undo, from a shortcut to the command palette, asks the model,
+/// and every stop between two steps is given to it, so those calls are answered
+/// here. `edited` hears how many carets an edit is made with.
+function replaceUndo(
+  model: import("monaco-editor").editor.ITextModel,
+  history: OwnHistory,
+  reverse: (how: "undo" | "redo") => void,
+  edited: (cursors: number) => void,
+): void {
+  const inner = model as unknown as ModelInternals;
+  inner.undo = () => reverse("undo");
+  inner.redo = () => reverse("redo");
+  inner.canUndo = () => history.canUndo;
+  inner.canRedo = () => history.canRedo;
+  model.pushStackElement = () => history.stop();
+  model.popStackElement = () => history.resume();
+  const push = model.pushEditOperations.bind(model);
+  model.pushEditOperations = (before, ...rest) => {
+    edited(before?.length || 1);
+    return push(before, ...rest);
+  };
+  // Monaco's own stack is never asked again, and would only be a second place
+  // that holds deleted text. The field is private: if a later Monaco has it no
+  // more, undo is still right and a test says so.
+  const own = inner._commandManager;
+  if (own?._undoRedoService) {
+    own.clear();
+    own._undoRedoService = NO_STACK;
+  }
+}
+
 /// Half a surrogate pair on its own. It reaches every other tab as U+FFFD, so
 /// it is written as that here too.
 const LONE_SURROGATE = /\p{Surrogate}/gu;
@@ -239,8 +286,13 @@ export function bindMonaco(
   model: import("monaco-editor").editor.ITextModel,
   ydoc: Y.Doc,
   text: Y.Text,
+  /// Shows where an undo or a redo changed the text.
+  editor?: Pick<import("monaco-editor").editor.ICodeEditor, "setSelections" | "revealRangeInCenterIfOutsideViewport">,
 ): Binding {
   let applyingRemote = false;
+  const history = new OwnHistory(text);
+  /// How many carets the edit being made has.
+  let cursors = 1;
 
   /// Whether the shared text holds anything the editor does not show, as of
   /// the last look at it.
@@ -262,8 +314,7 @@ export function bindMonaco(
     }
   };
 
-  /// By edits and never by `setValue`, which throws away the undo stack and
-  /// the caret, and drops a byte order mark at the start of the text.
+  /// By edits and never by `setValue`, which throws away the caret, and drops a byte order mark at the start of the text.
   const applyToModel = (splices: Splice[]): void =>
     quietly(() => {
       model.applyEdits(
@@ -322,17 +373,58 @@ export function bindMonaco(
     if (applyingRemote) return;
     // Monaco reports a change of line ends as the whole text replaced. Nobody
     // wrote that, so the shared text stays as it is and the model is put right.
-    if (!event.isEolChange) ydoc.transact(() => write(event.changes), "local");
+    if (!event.isEolChange) {
+      ydoc.transact((tr) => {
+        const from = history.mark();
+        write(event.changes);
+        history.record(tr, from, cursors);
+      }, "local");
+      cursors = 1;
+    }
     reconcile();
   });
 
-  const observer = (event: Y.YTextEvent, tr: Y.Transaction): void => {
-    if (tr.origin === "local") return;
-    const old = model.getValue();
-    const splices = remoteSplices(text, event, old);
+  /// Where the last undo or redo changed the text: the end of each change.
+  let reversed: number[] = [];
+  /// Shows what a transaction changed.
+  const show = (tr: Y.Transaction): void => {
+    const event = {
+      adds: (item: Y.AbstractStruct) => item.id.clock >= (tr.beforeState.get(item.id.client) ?? 0),
+      deletes: (item: Y.AbstractStruct) => Y.isDeleted(tr.deleteSet, item.id),
+    };
+    const splices = remoteSplices(text, event, model.getValue());
     if (splices.length > 0) applyToModel(splices);
+    if (tr.origin === history) {
+      let moved = 0;
+      reversed = splices.map(({ from, to, text: s }) => {
+        const end = from + moved + s.length;
+        moved += s.length - (to - from);
+        return end;
+      });
+    }
     reconcile();
   };
+  const observer = (_event: Y.YTextEvent, tr: Y.Transaction): void => {
+    if (tr.origin !== "local") show(tr);
+  };
+
+  /// An undo or a redo is a change to the shared text like any other of this
+  /// tab's, which the observer then shows here.
+  const reverse = (how: "undo" | "redo"): void => {
+    reversed = [];
+    const made = history[how]();
+    if (!editor || reversed.length === 0) return;
+    const carets = reversed.map((end) => {
+      const at = model.getPositionAt(end);
+      return new monaco.Selection(at.lineNumber, at.column, at.lineNumber, at.column);
+    });
+    // One for each place when it was typed with that many, and otherwise at
+    // the end of the last.
+    const shown = made > 1 && carets.length === made ? carets : carets.slice(-1);
+    editor.setSelections(shown);
+    editor.revealRangeInCenterIfOutsideViewport(shown[0]);
+  };
+  replaceUndo(model, history, reverse, (n) => (cursors = n));
 
   text.observe(observer);
 
@@ -362,6 +454,7 @@ export function bindMonaco(
       return repairs;
     },
     dispose(): void {
+      history.drop();
       onChange.dispose();
       text.unobserve(observer);
       ydoc.off("beforeTransaction", beforeTransaction);

@@ -2350,7 +2350,7 @@ export class Session {
     if (seeded && model.getValue() !== seeded) {
       model.setValue(seeded);
     }
-    this.binding = bindMonaco(monaco, model, this.doc.ydoc, this.doc.text);
+    this.binding = bindMonaco(monaco, model, this.doc.ydoc, this.doc.text, editor);
     // refreshOwnHash used to run only for remote updates, so after typing the
     // local hash described a document that no longer existed and compared
     // unequal against everyone else by construction. This covers both

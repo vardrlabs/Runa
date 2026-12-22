@@ -64,3 +64,11 @@ declare module "monaco-editor/esm/vs/base/browser/markdownRenderer.js" {
     },
   ): { element: HTMLElement };
 }
+
+// For the tests only: Monaco's own undo stack, to see that nothing is in it.
+declare module "monaco-editor/esm/vs/platform/undoRedo/common/undoRedo.js" {
+  export const IUndoRedoService: import("monaco-editor/esm/vs/platform/opener/common/opener.js").ServiceId<{
+    getElements(resource: import("monaco-editor").Uri): { past: unknown[]; future: unknown[] };
+  }>;
+}
+declare module "monaco-editor/esm/vs/editor/browser/coreCommands.js" {}

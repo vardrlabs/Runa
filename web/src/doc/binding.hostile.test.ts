@@ -101,6 +101,28 @@ describe("what a member can write that the editor cannot hold", () => {
     expect([a.binding.repairs, b.binding.repairs]).toEqual([0, 0]);
   });
 
+  it.each(HOSTILE)("%s: deleting everything, undoing and redoing it do what they say, on every tab", (_name, evil) => {
+    const a = tab("The quick brown fox.");
+    remote(a.ydoc, evil);
+    const all = a.model.getValue();
+    const other = new Y.Doc();
+    const b = open(other);
+    const model = a.model as unknown as { undo(): void; redo(): void };
+    type(a.model, 0, "", all.length);
+    for (let i = 0; i < 2; i++) {
+      model.undo();
+      expect(a.model.getValue()).toBe(all);
+      Y.applyUpdate(other, Y.encodeStateAsUpdate(a.ydoc, Y.encodeStateVector(other)), "remote");
+      expect(b.model.getValue()).toBe(all);
+      remote(a.ydoc, (t) => t.insert(0, ""));
+      model.redo();
+      expect(a.model.getValue()).toBe("");
+    }
+    expect([a.binding.repairs, b.binding.repairs]).toEqual([0, 0]);
+    a.model.dispose();
+    b.model.dispose();
+  });
+
   it("an emoji split by a write that no event reports is shown as every other tab has it", () => {
     const a = tab("ab😀cd");
     const item = a.text._start!;
@@ -262,6 +284,8 @@ describe("a deletion takes what was selected and nothing after it", () => {
     type(a.model, 0, "Now ", 8);
     expect(a.model.getValue()).toBe("Now " + before.slice(17));
     (a.model as unknown as { undo(): void }).undo();
+    // Both, since nothing came between them to make two steps of it.
+    expect(a.model.getValue()).toBe(before);
     expect(a.model.getValue()).toBe(a.text.toString());
     expect([a.binding.repairs, b.binding.repairs]).toEqual([0, 0]);
   });
