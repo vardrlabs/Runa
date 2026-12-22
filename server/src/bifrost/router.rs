@@ -35,10 +35,14 @@ pub async fn ws_route(
     // fragments so far, and the next fragment's buffer, reserved in full when
     // its header arrives): about 4 MiB a connection that nothing counted.
     // Now it is the frame limit plus a little (`transport_message_cap`), and
-    // the per-connection term in `Config::worst_case_bytes` counts two of it.
+    // `Config::transport_buffer_bytes` counts what the buffers can grow to.
+    // The write side needs its own cap: see `Config::transport_write_cap`.
     let cap = state.cfg.transport_message_cap();
     ws.max_message_size(cap)
         .max_frame_size(cap)
+        .read_buffer_size(crate::config::TRANSPORT_READ_BUFFER)
+        .write_buffer_size(crate::config::TRANSPORT_WRITE_BUFFER)
+        .max_write_buffer_size(state.cfg.transport_write_cap())
         .on_upgrade(move |socket| bifrost::handle_socket(socket, state, room_id, ip))
 }
 

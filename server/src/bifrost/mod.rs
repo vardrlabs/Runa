@@ -329,14 +329,29 @@ fn budget_cost(data: &[u8]) -> usize {
     len + crate::runar::room::RELAY_OVERHEAD
 }
 
+/// The longest a connection being closed is given to take its close frame.
+/// It keeps its place in the room and its slot until then, so a client that
+/// reads nothing must not get the whole write limit for it.
+const CLOSE_WRITE_LIMIT: Duration = Duration::from_secs(5);
+
 /// A frame this connection sent that the room's budget has not taken yet.
 struct Held {
     data: Bytes,
     since: tokio::time::Instant,
     /// When to ask the budget again.
     retry: tokio::time::Instant,
-    /// When to tell the connection it is held (HELD).
-    notice: tokio::time::Instant,
+    /// When to tell the connection it is held (HELD). None for one that did
+    /// not ask for heartbeats, which is never told: with a time that came and
+    /// never moved on, its task span for as long as the hold lasted and wrote
+    /// nothing of what was queued for it (Mythos audit, MF-3).
+    notice: Option<tokio::time::Instant>,
+}
+
+impl Held {
+    /// When the connection's loop has something to do for this frame.
+    fn wake(&self) -> tokio::time::Instant {
+        self.notice.map_or(self.retry, |n| self.retry.min(n))
+    }
 }
 
 /// `write`, with the time it took credited to the connection's limits when
@@ -432,10 +447,8 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, room_hex: Str
         refuse(&mut socket, WireCode::TooManyConnections).await;
         return;
     }
-    let ip_for_release = ip.clone();
-    let result =
-        run_connection(socket, state.clone(), room_hex, cfg_of(&state), ip).await;
-    state.conn_guard.release(&ip_for_release);
+    let _address_slot = AddressSlot { guard: state.conn_guard.clone(), ip: ip.clone() };
+    let result = run_connection(socket, state.clone(), room_hex, cfg_of(&state), ip).await;
     if let Err(code) = result {
         tracing::debug!(closed_by = u16::from(code), "socket closed");
     }
@@ -470,6 +483,18 @@ impl Drop for ConnSlot {
                 |n| Some(n.saturating_sub(1)),
             )
             .ok();
+    }
+}
+
+/// Returns the client's own slot on every exit path, a panic included.
+struct AddressSlot {
+    guard: std::sync::Arc<limits::ConnGuard>,
+    ip: String,
+}
+
+impl Drop for AddressSlot {
+    fn drop(&mut self) {
+        self.guard.release(&self.ip);
     }
 }
 
@@ -547,7 +572,13 @@ async fn run_connection(
     }
 
     let join: JoinBody = serde_json::from_slice(&first[HEADER_LEN..]).unwrap_or_default();
+    // The message is as large as the client made it, up to a whole frame, and
+    // so is what was parsed out of it. Neither outlives the join (Mythos
+    // audit, MF-2): kept for the connection's life, they held up to 2 MiB a
+    // connection that nothing counted.
+    drop(first);
     let wants_acks = join.acks;
+    let indexed = join.indexed;
     let caps = Caps { acks: join.acks, heartbeat: join.heartbeat };
 
     // A throttled room must not answer differently from a room that does not
@@ -609,8 +640,10 @@ async fn run_connection(
     // reach anyone. Copy your work out", keep its text on screen and keep
     // trying, which is the safest for that text, though the reason it gives
     // is wrong. Its key has been checked, so this says nothing to a guesser.
-    if join.heartbeat && kx.is_none() {
-        let code = if join.reload_notice { WireCode::ReloadRequired } else { WireCode::FrameTooLarge };
+    let reload_notice = join.reload_notice;
+    drop(join);
+    if caps.heartbeat && kx.is_none() {
+        let code = if reload_notice { WireCode::ReloadRequired } else { WireCode::FrameTooLarge };
         let _ = sink.send(Message::Binary(error_frame(room_id, code))).await;
         let _ = sink
             .send(Message::Close(Some(axum::extract::ws::CloseFrame { code: u16::from(code), reason: "".into() })))
@@ -639,7 +672,7 @@ async fn run_connection(
     let (tx, mut rx) =
         mpsc::channel::<Bytes>(crate::runar::room::slots_for(cfg.max_queued_bytes_per_conn));
     let peer_tx = crate::runar::room::PeerTx::new(tx, cfg.max_queued_bytes_per_conn)
-        .with_indexes(join.indexed);
+        .with_indexes(indexed);
     let queue_meter = peer_tx.meter();
     let final_error = peer_tx.close_flag();
     let dropped = peer_tx.drop_flag();
@@ -727,8 +760,8 @@ async fn run_connection(
                 frames_per_sec: cfg.frames_per_conn_per_sec,
                 bytes_per_sec: cfg.bytes_per_conn_per_sec,
             }),
-            indexed: join.indexed,
-            heartbeat: join.heartbeat,
+            indexed,
+            heartbeat: caps.heartbeat,
             log_id: hex::encode(room.log_id),
             config_blob: view.config_blob.as_ref().map(|b| B64.encode(b)),
             roster: roster_json(&room),
@@ -788,7 +821,7 @@ async fn run_connection(
     let mut write_stalled = false;
 
     loop {
-        let wake = held.as_ref().map_or_else(tokio::time::Instant::now, |h| h.retry.min(h.notice));
+        let wake = held.as_ref().map_or_else(tokio::time::Instant::now, Held::wake);
         tokio::select! {
             // A message that has arrived is read before the idle deadline is
             // checked, so a connection whose presence frames waited unread
@@ -836,7 +869,8 @@ async fn run_connection(
                             break;
                         }
                         let now = tokio::time::Instant::now();
-                        held = Some(Held { data, since: now, retry: now, notice: now + HELD_NOTICE_AFTER });
+                        let notice = caps.heartbeat.then(|| now + HELD_NOTICE_AFTER);
+                        held = Some(Held { data, since: now, retry: now, notice });
                     }
                     Some(Ok(Message::Text(_))) => {
                         conn_ok = Err(WireCode::ProtocolError);
@@ -845,12 +879,22 @@ async fn run_connection(
                     // Control frames do not reset the idle deadline, and with the
                     // inbound arm read first a steady stream of them could keep
                     // the deadline arm from ever being polled, so look here too.
-                    Some(Ok(_)) => {
+                    // They are held to the connection's own limits like any
+                    // message. They used to pass none of them, and each Ping
+                    // costs a Pong (Mythos audit, MM-1). No browser sends
+                    // one from a page.
+                    Some(Ok(Message::Ping(p) | Message::Pong(p))) => {
                         if idle.is_elapsed() {
                             conn_ok = Err(WireCode::Idle);
                             break;
                         }
+                        if !limits.allow(p.len(), std::time::Instant::now()) {
+                            conn_ok = Err(WireCode::RateLimited);
+                            break;
+                        }
                     }
+                    // A Close: the stream ends next.
+                    Some(Ok(Message::Close(_))) => {}
                     Some(Err(_)) | None => break,
                 }
             }
@@ -927,7 +971,7 @@ async fn run_connection(
         // Held for a while: say so, straight to the socket, at most once
         // every few seconds. Nothing is queued for it, so it is charged to
         // nobody's budget and can never fill a queue.
-        if caps.heartbeat && now >= h.notice {
+        if h.notice.is_some_and(|at| now >= at) {
             let body = serde_json::json!({ "held_ms": (now - h.since).as_millis() as u64 });
             match credited(&mut limits, write_frame(&mut sink, json_frame(room_id, FT_HELD, &body), write_limit, &dropped, &ticket_slot, false)).await {
                 Wrote::Ok => {}
@@ -943,7 +987,7 @@ async fn run_connection(
                     break;
                 }
             }
-            h.notice = now + HELD_NOTICE_EVERY;
+            h.notice = Some(now + HELD_NOTICE_EVERY);
         }
         // The room's inbound budget, shared by all of its connections, for
         // every frame that reaches anyone else (ADR 0017). A frame it cannot
@@ -1015,7 +1059,7 @@ async fn run_connection(
             code: u16::from(code),
             reason: "".into(),
         })));
-        let _ = timeout(write_limit, close).await;
+        let _ = timeout(write_limit.min(CLOSE_WRITE_LIMIT), close).await;
     }
 
     room.remove_peer(&peer_id);

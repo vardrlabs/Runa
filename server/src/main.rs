@@ -11,11 +11,19 @@ use runa_server::{build_router, memguard, AppState};
 /// and it carries the I/O error alone, never a client's address or request.
 const DEFAULT_LOG_FILTER: &str = "runa_server=info,axum=error";
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    // Harden first — before any allocation that could hold key material —
-    // but report afterwards, because the subscriber does not exist yet.
+fn main() -> Result<()> {
+    // Harden first, before any allocation that could hold key material and
+    // before the runtime starts a thread, but report afterwards, because the
+    // subscriber does not exist yet.
     let hardening = memguard::harden()?;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .max_blocking_threads(runa_server::config::BLOCKING_THREADS)
+        .build()?
+        .block_on(run(hardening))
+}
+
+async fn run(hardening: memguard::HardeningReport) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

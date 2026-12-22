@@ -48,8 +48,8 @@ SystemCallErrorNumber=EPERM
 # ── Limits. MemoryMax must stay in step with runa.env. ───────────────────
 # MemoryHigh throttles and reclaims first; MemoryMax kills. A throttled
 # RUNA is recoverable, a killed one has destroyed every live room.
-MemoryHigh=1700M
-MemoryMax=2G
+MemoryHigh=2200M
+MemoryMax=2560M
 TasksMax=256
 LimitNOFILE=16384
 # Lets mlockall(2) actually succeed, which is what keeps room ciphertext and

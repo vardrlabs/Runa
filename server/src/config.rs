@@ -403,46 +403,63 @@ impl Config {
     }
 
     /// The most this configuration lets clients make the process hold, in
-    /// bytes, by the closed form in docs/DEPLOY.md.
+    /// bytes, by the closed form in docs/DEPLOY.md. `server/tests/
+    /// memory_bounds.rs` measures the terms a test can.
     ///
-    /// Each connection may have its whole queue full, and three transport
-    /// caps besides. Two are inbound: a fragmented message the websocket
-    /// layer is assembling, and the next fragment's buffer, which it reserves
-    /// in full as soon as that fragment's header arrives. The third is
-    /// outbound: the websocket layer copies every frame it writes into a
-    /// buffer it drains but never shrinks, so a connection that has once been
-    /// sent a full frame keeps that much for the rest of its life, and the
-    /// queue stops counting a frame once it is written. A frame the room's
-    /// inbound budget holds back is a whole message the websocket layer has
-    /// handed over, and while it is held the socket is not read, so it takes
-    /// the place of the message being assembled, and the one copy made of it
-    /// while it is handled takes the place of the next fragment's buffer.
-    /// Flood review F4 asked for a held frame's own term: measured, 64
-    /// connections each holding 1 MiB frames peaked at about 2.4 MiB each,
-    /// under the five frames' worth counted here. A sync replay holds nothing
-    /// outside the queue while it waits, and retained history is the log
-    /// budget, plus the 56-byte record and allocation of every entry. The
-    /// registry also remembers every room it ended for fifteen minutes, up to
-    /// `tombstone_cap` of them with the live rooms. Each listener may also
-    /// hold `max_http_connections` HTTP connections, at `http_conn_bytes`
-    /// each, until they finish, become websockets or stop taking their
-    /// answer for `http_write_stall`. Each websocket also has the kernel's
-    /// receive queue, up to twice `socket_recv_buffer`: the peer fills it
-    /// while a held frame keeps the socket unread (FR-2); and its send queue,
-    /// up to twice `socket_send_buffer`, which a slow reader leaves full
-    /// (R2-2).
+    /// - The process before anyone connects, the rate limiters' tables all
+    ///   full, and the stacks of the threads that read files.
+    /// - The log budget, which counts every entry's record and allocations as
+    ///   well as its bytes (`log::ENTRY_OVERHEAD`), and a twentieth for the
+    ///   allocator's slack.
+    /// - For each websocket (`websocket_bytes`): its outbound queue, full; the
+    ///   websocket layer's three buffers (`transport_buffer_bytes`); and the
+    ///   kernel's receive and send queues, up to twice what each is set to
+    ///   (FR-2, R2-2). A frame the room's budget holds back takes the place of
+    ///   the message being assembled, since the socket is not read meanwhile,
+    ///   and the one copy made of it while it is handled the place of the
+    ///   read buffer's growth: 64 connections each holding 1 MiB frames peaked
+    ///   at about 2.4 MiB each (flood review F4).
+    /// - The rooms the registry remembers ending, up to `tombstone_cap` of
+    ///   them with the live ones.
+    /// - `max_http_connections` places on each listener, at `http_conn_bytes`
+    ///   each, until they finish, become websockets or stop taking their
+    ///   answer for `http_write_stall`.
     pub fn worst_case_bytes(&self) -> u64 {
         const MIB: u64 = 1024 * 1024;
-        let per_conn = self.max_queued_bytes_per_conn as u64
-            + 3 * self.transport_message_cap() as u64
-            + self.kernel_recv_queue()
-            + self.kernel_send_queue();
         let tombstones = crate::runar::room::tombstone_cap(self.max_rooms) as u64 * crate::runar::room::TOMBSTONE_BYTES;
-        (BASELINE_MIB + LIMITER_TABLES_MIB) * MIB
-            + self.max_total_log_bytes / 10 * 14
-            + self.max_connections as u64 * per_conn
+        (BASELINE_MIB + LIMITER_TABLES_MIB + BLOCKING_STACKS_MIB) * MIB
+            + self.max_total_log_bytes / 20 * 21
+            + self.max_connections as u64 * self.websocket_bytes()
             + tombstones
             + self.http_listeners() * self.max_http_connections as u64 * self.http_conn_bytes()
+    }
+
+    /// The most one websocket can make the service hold: its queue, its
+    /// transport buffers and the kernel's two.
+    pub fn websocket_bytes(&self) -> u64 {
+        self.max_queued_bytes_per_conn as u64
+            + self.transport_buffer_bytes()
+            + self.kernel_recv_queue()
+            + self.kernel_send_queue()
+    }
+
+    /// The most the websocket layer's own buffers hold for one connection:
+    /// the one it reads into, the one it assembles a fragmented message in
+    /// and the one it writes from. All three grow by doubling and none ever
+    /// shrinks, so each is counted at twice the most it is asked to hold
+    /// (measured 6.03 MiB on the shipped 1 MiB frames, where three frames'
+    /// worth had been counted; Mythos audit, MM-3).
+    pub fn transport_buffer_bytes(&self) -> u64 {
+        4 * self.transport_message_cap() as u64 + 2 * self.transport_write_cap() as u64
+    }
+
+    /// The most the websocket layer may hold unwritten for a connection: one
+    /// whole frame and a little. It answers a Ping by queueing a Pong whether
+    /// or not the socket will take one, and with no cap a client that pinged
+    /// and never read grew that queue without end (Mythos audit, MM-1). Full,
+    /// it keeps the latest Pong and drops the ones before it.
+    pub fn transport_write_cap(&self) -> usize {
+        self.transport_message_cap().saturating_add(TRANSPORT_WRITE_SLACK)
     }
 
     /// The most the kernel queues for one accepted socket that is not being
@@ -501,6 +518,14 @@ pub const MAX_CONFIG_BLOB_CEILING: usize = 32 * 1024;
 
 /// See `Config::transport_message_cap`.
 const TRANSPORT_SLACK: usize = 8 * 1024;
+/// See `Config::transport_write_cap`.
+const TRANSPORT_WRITE_SLACK: usize = 16 * 1024;
+/// How much the websocket layer reads from a socket at once, allocated as
+/// soon as a connection opens. Its own default is 128 KiB.
+pub const TRANSPORT_READ_BUFFER: usize = 32 * 1024;
+/// How much it gathers before writing. Every frame here is flushed as it is
+/// sent, so this only has to be smaller than `Config::transport_write_cap`.
+pub const TRANSPORT_WRITE_BUFFER: usize = 4 * 1024;
 /// The longest one frame may have to wait for the room's budget: a whole
 /// frame from every connection in the room ahead of it, at the room's rate.
 /// The page counts its deadlines from the server's HELD notices for up to two
@@ -510,8 +535,16 @@ pub const HELD_WAIT_BUDGET: Duration = Duration::from_secs(100);
 
 /// The process before anyone connects.
 const BASELINE_MIB: u64 = 25;
-/// The rate limiters' tables, every one full.
-const LIMITER_TABLES_MIB: u64 = 32;
+/// The rate limiters' tables, every one full (measured 36.7 MiB).
+pub const LIMITER_TABLES_MIB: u64 = 40;
+
+/// Threads that read static files. Tokio's own limit is 512, each with a
+/// 2 MiB stack, and under `mlockall` a whole stack is resident from the moment
+/// its thread starts: 128 page loads at once on Linux added 138 MiB, against
+/// 41 MiB without the lock (Mythos audit, MM-4). Files come out of the page
+/// cache, so a few threads keep up; `main` holds the runtime to this many.
+pub const BLOCKING_THREADS: usize = 8;
+const BLOCKING_STACKS_MIB: u64 = 2 * BLOCKING_THREADS as u64;
 
 /// An onion address as `Onion-Location` needs it: scheme, a v3 address (56
 /// base32 characters), and nothing else. Anything looser is refused rather
@@ -746,7 +779,7 @@ mod tests {
         assert_eq!(usual.kernel_send_queue(), 128 * 1024);
         assert_eq!(
             two.worst_case_bytes() - one.worst_case_bytes(),
-            usual.max_queued_bytes_per_conn as u64 + 3 * usual.transport_message_cap() as u64 + 256 * 1024
+            usual.max_queued_bytes_per_conn as u64 + usual.transport_buffer_bytes() + 256 * 1024
         );
         let mut big = super::Config { socket_recv_buffer: 1024 * 1024, ..super::Config::default() };
         big.settle();

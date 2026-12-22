@@ -853,6 +853,44 @@ async fn a_connection_whose_frame_is_held_is_told_so() {
     assert_eq!(w_held, 0, "a page that did not ask for heartbeats was sent HELD");
 }
 
+/// Mythos audit, MF-3. A connection that did not ask for heartbeats is never
+/// told its frame is held, and the time to tell it came and never moved on.
+/// One second into a hold its task spun, 12 s of CPU in 6 s for sixteen of
+/// them, and wrote nothing of what the others sent it until the hold ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_connection_that_did_not_ask_for_heartbeats_is_still_sent_the_others_edits() {
+    let (server, _) = spawn(deployed()).await;
+    let k = create_room(&server).await;
+    let (w, _) = joined(&server, &k, &[2; 32], json!({ "acks": true })).await;
+    let (mut w_tx, w_seen) = watch(w);
+    let (e, _) = joined(&server, &k, &[3; 32], json!({ "acks": true })).await;
+    let (mut e_tx, _e_seen) = watch(e);
+    let mut ps = puppets(&server, &k, 30, Arc::new(AtomicUsize::new(0))).await;
+    let room = k.room.clone();
+    let floods = flood(&mut ps, move || sized(&room, FT_AWARENESS, 4 * KIB, 0x41), usize::MAX);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    // W's whole frame waits its share, one part in thirty-two, for far longer
+    // than the six seconds watched.
+    let t0 = std::time::Instant::now();
+    w_tx.send(sized(&k.room, FT_DOC_UPDATE, MIB - 64, 0x57)).await.unwrap();
+    let mut marks = vec![t0];
+    while t0.elapsed() < Duration::from_secs(6) {
+        e_tx.send(sized(&k.room, FT_DOC_UPDATE, 200, 0x45)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let end = std::time::Instant::now();
+    for h in floods {
+        h.abort();
+    }
+    assert!(w_seen.first(FT_DOC_ACK).is_none(), "W's frame was not held, so the test proves nothing");
+    marks.extend(w_seen.all(FT_DOC_UPDATE).iter().map(|f| f.0).filter(|at| *at > t0 && *at < end));
+    marks.push(end);
+    let gap = marks.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+    eprintln!("W was sent {} edits in 6 s with its own frame held; longest gap {gap:?}", marks.len() - 2);
+    assert!(gap < Duration::from_secs(2), "nothing was written to W for {gap:?} of its hold");
+}
+
 /// Flood review F2. Joins used to reach every member outside the room's
 /// budget: each join and leave puts a PEER_JOIN and a PEER_LEAVE in every
 /// queue, and successful joins were not limited at all, so one address

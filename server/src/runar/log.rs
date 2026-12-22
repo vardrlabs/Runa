@@ -112,6 +112,23 @@ pub struct LogEntry {
     pub frame: Bytes,
 }
 
+/// What one entry costs beyond its frame's bytes, and so what the budget
+/// charges for it on top of them: its place in the table (56 bytes, in a
+/// table that may just have doubled), the shared header its frame gets once
+/// a replay has cloned it, and the allocator's own words for each. The budget
+/// used to count the frame alone, and a DOC_UPDATE may be as short as its
+/// 32-byte header, so a log of those held 2.75 times what it was charged and
+/// the memory ceiling was too low (Mythos audit, MM-2).
+pub const ENTRY_OVERHEAD: u64 = 176;
+
+/// What `entry` is charged against its room and the process.
+fn charge(frame: &Bytes) -> u64 {
+    frame.len() as u64 + ENTRY_OVERHEAD
+}
+
+/// A table this small is left alone however few entries it holds.
+const TABLE_KEPT: usize = 64;
+
 #[derive(Debug)]
 pub struct RoomLog {
     entries: Vec<LogEntry>,
@@ -173,6 +190,8 @@ impl RoomLog {
         self.start_index
     }
 
+    /// What the log is charged: every frame's bytes and `ENTRY_OVERHEAD` for
+    /// each.
     pub fn byte_size(&self) -> u64 {
         self.total_bytes
     }
@@ -188,7 +207,7 @@ impl RoomLog {
         epoch: u32,
         frame: Bytes,
     ) -> Result<u64, AppendError> {
-        let entry_len = frame.len() as u64;
+        let entry_len = charge(&frame);
         if self.total_bytes.saturating_add(entry_len) > self.max_bytes {
             return Err(AppendError::LogFull);
         }
@@ -213,14 +232,23 @@ impl RoomLog {
         // budget was full, the snapshot that would have freed it was refused
         // too, and no room could compact its way out.
         let drop_count = (covers - self.start_index) as usize;
-        let freed: u64 = self.entries[..drop_count].iter().map(|e| e.frame.len() as u64).sum::<u64>()
-            + self.snapshot.as_ref().map_or(0, |s| s.frame.len() as u64);
+        let freed: u64 = self.entries[..drop_count].iter().map(|e| charge(&e.frame)).sum::<u64>()
+            + self.snapshot.as_ref().map_or(0, |s| charge(&s.frame));
         let before = self.total_bytes;
-        let after = before - freed + snapshot_entry.frame.len() as u64;
-        if after > before && !self.budget.try_grow(before, after) {
+        let after = before - freed + charge(&snapshot_entry.frame);
+        // One that would grow the log is held to the room's own limit as an
+        // update is. One that shrinks it is always taken.
+        if after > before && (after > self.max_bytes || !self.budget.try_grow(before, after)) {
             return false;
         }
         drop(self.entries.drain(..drop_count));
+        // `drain` keeps the table as large as it ever was. A room filled with
+        // tiny entries and then compacted went on holding 56 MiB of empty
+        // table that nothing counted, and the budget it gave back let the
+        // next room do the same.
+        if self.entries.capacity() > TABLE_KEPT && self.entries.capacity() / 2 > self.entries.len() {
+            self.entries.shrink_to(self.entries.len().max(TABLE_KEPT));
+        }
         drop(self.snapshot.replace(snapshot_entry));
         self.total_bytes = after;
         if after < before {
@@ -328,23 +356,24 @@ impl Drop for RoomLog {
 mod tests {
     use super::*;
 
+    /// A frame that is charged `n` thousand bytes, entry and all.
     fn frame(n: usize) -> Bytes {
-        Bytes::from(vec![0xAB; n])
+        Bytes::from(vec![0xAB; n * 1000 - ENTRY_OVERHEAD as usize])
     }
 
     #[test]
     fn append_and_len() {
-        let mut log = RoomLog::new(1000);
+        let mut log = RoomLog::new(1_000_000);
         assert_eq!(log.log_len(), 0);
         log.append([1; 16], 0x03, 0, frame(10)).unwrap();
         log.append([1; 16], 0x03, 0, frame(10)).unwrap();
         assert_eq!(log.log_len(), 2);
-        assert_eq!(log.byte_size(), 20);
+        assert_eq!(log.byte_size(), 20_000);
     }
 
     #[test]
     fn refuses_when_full() {
-        let mut log = RoomLog::new(15);
+        let mut log = RoomLog::new(15_000);
         log.append([1; 16], 0x03, 0, frame(10)).unwrap();
         assert_eq!(log.append([1; 16], 0x03, 0, frame(10)), Err(AppendError::LogFull));
         assert_eq!(log.log_len(), 1);
@@ -352,7 +381,7 @@ mod tests {
 
     #[test]
     fn snapshot_truncates_and_rebases() {
-        let mut log = RoomLog::new(100_000);
+        let mut log = RoomLog::new(100_000_000);
         for _ in 0..5 {
             log.append([1; 16], 0x03, 0, frame(10)).unwrap();
         }
@@ -360,7 +389,7 @@ mod tests {
         assert_eq!(log.base_index(), 3);
         assert_eq!(log.log_len(), 5);
         assert_eq!(log.entries.len(), 2);
-        assert_eq!(log.byte_size(), 50 + 20);
+        assert_eq!(log.byte_size(), 70_000);
 
         let tail = log.tail_from(0);
         assert!(tail.snapshot.is_some());
@@ -377,7 +406,7 @@ mod tests {
 
     #[test]
     fn snapshot_rejects_rewind_and_future() {
-        let mut log = RoomLog::new(100_000);
+        let mut log = RoomLog::new(100_000_000);
         for _ in 0..5 {
             log.append([1; 16], 0x03, 0, frame(10)).unwrap();
         }
@@ -393,14 +422,14 @@ mod tests {
 
     #[test]
     fn replacement_snapshot_accounts_bytes() {
-        let mut log = RoomLog::new(100_000);
+        let mut log = RoomLog::new(100_000_000);
         for _ in 0..4 {
             log.append([1; 16], 0x03, 0, frame(10)).unwrap();
         }
         assert!(log.apply_snapshot(2, LogEntry { sender: [2; 16], frame_type: 0x21, epoch: 0, frame: frame(20) }));
         let after_first = log.byte_size();
         assert!(log.apply_snapshot(3, LogEntry { sender: [2; 16], frame_type: 0x21, epoch: 0, frame: frame(30) }));
-        assert_eq!(log.byte_size(), after_first - 20 - 10 + 30);
+        assert_eq!(log.byte_size(), after_first);
     }
 }
 
@@ -485,19 +514,20 @@ mod boundary_tests {
     use super::*;
     use bytes::Bytes;
 
+    /// A frame that is charged `n` thousand bytes, entry and all.
     fn frame(n: usize) -> Bytes {
-        Bytes::from(vec![0xAB; n])
+        Bytes::from(vec![0xAB; n * 1000 - ENTRY_OVERHEAD as usize])
     }
 
     #[test]
     fn log_refuses_at_exactly_max_bytes() {
         let max = 1024u64;
-        let mut log = RoomLog::new(max);
+        let mut log = RoomLog::new(max * 1000);
         // Exactly fill the log — must succeed
         let full_frame_size = (max / 2) as usize;
         log.append([1; 16], 0x03, 0, frame(full_frame_size)).unwrap();
         log.append([1; 16], 0x03, 0, frame(full_frame_size)).unwrap();
-        assert_eq!(log.byte_size(), max);
+        assert_eq!(log.byte_size(), max * 1000);
         // One more byte must fail
         assert_eq!(
             log.append([1; 16], 0x03, 0, frame(1)),
@@ -507,10 +537,10 @@ mod boundary_tests {
 
     #[test]
     fn log_accepts_at_one_byte_under_limit() {
-        let mut log = RoomLog::new(100);
+        let mut log = RoomLog::new(100_000);
         log.append([1; 16], 0x03, 0, frame(99)).unwrap();
         assert_eq!(log.log_len(), 1);
-        assert_eq!(log.byte_size(), 99);
+        assert_eq!(log.byte_size(), 99_000);
     }
 }
 
@@ -518,28 +548,29 @@ mod boundary_tests {
 mod budget_tests {
     use super::*;
 
+    /// A frame that is charged `n` thousand bytes, entry and all.
     fn frame(n: usize) -> Bytes {
-        Bytes::from(vec![0xAB; n])
+        Bytes::from(vec![0xAB; n * 1000 - ENTRY_OVERHEAD as usize])
     }
 
     #[test]
     fn the_process_wide_budget_bounds_every_room_together() {
-        let budget = Arc::new(LogBudget::new(300));
-        let mut a = RoomLog::with_budget(1_000_000, budget.clone());
-        let mut b = RoomLog::with_budget(1_000_000, budget.clone());
+        let budget = Arc::new(LogBudget::new(300_000));
+        let mut a = RoomLog::with_budget(1_000_000_000, budget.clone());
+        let mut b = RoomLog::with_budget(1_000_000_000, budget.clone());
         a.append([1; 16], 0x03, 0, frame(200)).unwrap();
         // Room B has plenty of its own headroom, but the process does not.
         assert_eq!(b.append([2; 16], 0x03, 0, frame(200)), Err(AppendError::LogFull));
         b.append([2; 16], 0x03, 0, frame(100)).unwrap();
-        assert_eq!(budget.used(), 300);
+        assert_eq!(budget.used(), 300_000);
     }
 
     #[test]
     fn purging_a_room_returns_its_share() {
-        let budget = Arc::new(LogBudget::new(1000));
-        let mut a = RoomLog::with_budget(1_000_000, budget.clone());
+        let budget = Arc::new(LogBudget::new(1_000_000));
+        let mut a = RoomLog::with_budget(1_000_000_000, budget.clone());
         a.append([1; 16], 0x03, 0, frame(400)).unwrap();
-        assert_eq!(budget.used(), 400);
+        assert_eq!(budget.used(), 400_000);
         a.drain_and_drop();
         assert_eq!(budget.used(), 0);
         assert_eq!(a.base_index(), 1, "drain must rebase past the dropped entries");
@@ -547,11 +578,11 @@ mod budget_tests {
 
     #[test]
     fn dropping_a_room_returns_its_share() {
-        let budget = Arc::new(LogBudget::new(1000));
+        let budget = Arc::new(LogBudget::new(1_000_000));
         {
-            let mut a = RoomLog::with_budget(1_000_000, budget.clone());
+            let mut a = RoomLog::with_budget(1_000_000_000, budget.clone());
             a.append([1; 16], 0x03, 0, frame(400)).unwrap();
-            assert_eq!(budget.used(), 400);
+            assert_eq!(budget.used(), 400_000);
         }
         assert_eq!(budget.used(), 0, "a room dropped without a purge must not leak budget");
     }
@@ -561,55 +592,55 @@ mod budget_tests {
         // S5: the snapshot used to reserve its own bytes before releasing
         // the entries it replaces, so once other rooms had filled the budget
         // no room could compact its way out.
-        let budget = Arc::new(LogBudget::new(1000));
-        let mut a = RoomLog::with_budget(1_000_000, budget.clone());
-        let mut b = RoomLog::with_budget(1_000_000, budget.clone());
+        let budget = Arc::new(LogBudget::new(1_000_000));
+        let mut a = RoomLog::with_budget(1_000_000_000, budget.clone());
+        let mut b = RoomLog::with_budget(1_000_000_000, budget.clone());
         for _ in 0..4 {
             a.append([1; 16], 0x03, 0, frame(100)).unwrap();
         }
         b.append([2; 16], 0x03, 0, frame(600)).unwrap();
-        assert_eq!(budget.used(), 1000);
+        assert_eq!(budget.used(), 1_000_000);
         assert!(a.apply_snapshot(4, LogEntry { sender: [1; 16], frame_type: 0x21, epoch: 0, frame: frame(50) }));
-        assert_eq!(budget.used(), 650);
-        assert_eq!(a.byte_size(), 50);
+        assert_eq!(budget.used(), 650_000);
+        assert_eq!(a.byte_size(), 50_000);
     }
 
     #[test]
     fn a_snapshot_needs_only_its_net_growth_to_fit() {
-        let budget = Arc::new(LogBudget::new(1000));
-        let mut a = RoomLog::with_budget(1_000_000, budget.clone());
-        let mut b = RoomLog::with_budget(1_000_000, budget.clone());
+        let budget = Arc::new(LogBudget::new(1_000_000));
+        let mut a = RoomLog::with_budget(1_000_000_000, budget.clone());
+        let mut b = RoomLog::with_budget(1_000_000_000, budget.clone());
         a.append([1; 16], 0x03, 0, frame(100)).unwrap();
         a.append([1; 16], 0x03, 0, frame(100)).unwrap();
         b.append([2; 16], 0x03, 0, frame(650)).unwrap();
         // Replaces 100 bytes with 200: 100 more, and 150 are free.
         assert!(a.apply_snapshot(1, LogEntry { sender: [1; 16], frame_type: 0x21, epoch: 0, frame: frame(200) }));
-        assert_eq!(budget.used(), 950);
+        assert_eq!(budget.used(), 950_000);
         // Replaces 200 + 100 with 400: 100 more, and only 50 are free.
         let before = (a.base_index(), a.byte_size());
         assert!(!a.apply_snapshot(2, LogEntry { sender: [1; 16], frame_type: 0x21, epoch: 0, frame: frame(400) }));
         assert_eq!((a.base_index(), a.byte_size()), before, "a refused snapshot changes nothing");
-        assert_eq!(budget.used(), 950);
+        assert_eq!(budget.used(), 950_000);
     }
 
     #[test]
     fn one_room_cannot_take_the_floor_every_other_room_is_owed() {
         // Four rooms at most, so each is owed 1000 / 2 / 4 = 125 bytes and
         // the 500 above that are shared.
-        let budget = Arc::new(LogBudget::with_room_floor(1000, 4));
-        let mut greedy = RoomLog::with_budget(1_000_000, budget.clone());
+        let budget = Arc::new(LogBudget::with_room_floor(1_000_000, 4));
+        let mut greedy = RoomLog::with_budget(1_000_000_000, budget.clone());
         let mut appended = 0;
         while greedy.append([1; 16], 0x03, 0, frame(25)).is_ok() {
             appended += 25;
         }
         assert_eq!(appended, 625, "its own floor plus the whole shared part");
         let mut others: Vec<RoomLog> =
-            (0..3).map(|_| RoomLog::with_budget(1_000_000, budget.clone())).collect();
+            (0..3).map(|_| RoomLog::with_budget(1_000_000_000, budget.clone())).collect();
         for room in &mut others {
             room.append([2; 16], 0x03, 0, frame(125)).expect("a room's floor is always there");
             assert_eq!(room.append([2; 16], 0x03, 0, frame(1)), Err(AppendError::LogFull));
         }
-        assert_eq!(budget.used(), 1000);
+        assert_eq!(budget.used(), 1_000_000);
         // Compacting the greedy room gives the shared part back.
         assert!(greedy.apply_snapshot(greedy.log_len(), LogEntry {
             sender: [1; 16],
@@ -617,7 +648,7 @@ mod budget_tests {
             epoch: 0,
             frame: frame(100),
         }));
-        assert_eq!(budget.used(), 475);
+        assert_eq!(budget.used(), 475_000);
         others[0].append([2; 16], 0x03, 0, frame(300)).unwrap();
         drop(greedy);
         drop(others);
@@ -626,8 +657,8 @@ mod budget_tests {
 
     #[test]
     fn snapshots_account_against_the_budget_too() {
-        let budget = Arc::new(LogBudget::new(1000));
-        let mut a = RoomLog::with_budget(1_000_000, budget.clone());
+        let budget = Arc::new(LogBudget::new(1_000_000));
+        let mut a = RoomLog::with_budget(1_000_000_000, budget.clone());
         for _ in 0..4 {
             a.append([1; 16], 0x03, 0, frame(100)).unwrap();
         }
@@ -637,7 +668,22 @@ mod budget_tests {
             epoch: 0,
             frame: frame(50),
         }));
-        assert_eq!(budget.used(), 50);
-        assert_eq!(a.byte_size(), 50);
+        assert_eq!(budget.used(), 50_000);
+        assert_eq!(a.byte_size(), 50_000);
+    }
+
+    /// A snapshot that would grow the log past the room's own limit is
+    /// refused like an update; one that shrinks a full log is always taken.
+    #[test]
+    fn a_snapshot_cannot_grow_a_room_past_its_own_limit() {
+        let mut log = RoomLog::new(100_000);
+        for _ in 0..10 {
+            log.append([1; 16], 0x03, 0, frame(10)).unwrap();
+        }
+        let snap = |n| LogEntry { sender: [1; 16], frame_type: 0x21, epoch: 0, frame: frame(n) };
+        assert!(!log.apply_snapshot(1, snap(11)));
+        assert_eq!((log.base_index(), log.byte_size()), (0, 100_000));
+        assert!(log.apply_snapshot(2, snap(20)));
+        assert_eq!((log.base_index(), log.byte_size()), (2, 100_000));
     }
 }
