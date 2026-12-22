@@ -1068,16 +1068,16 @@ current epoch's content key like the SHRED frames, relayed to the other
 members, held to the room's epoch like any frame that carries ciphertext, and
 never stored. When an EVICT_REQUEST passes through, the server records, for
 its sender, the time and the join sequence number the next peer would get. It
-cannot read the request, so
-the record is that sender's most recent request; one sender's request never
-replaces another's. In the first 60 seconds after a restart ticket brings a
-room back it records and relays no request (amendment I). The proposer's page
-is not told: its vote runs out as unanswered, or, when nobody else had to
-approve, its commit is not echoed. A record counts for 150 seconds. A step leaves these
-records as they are, and a re-root clears them all. For each connected member
-the server also notes when its latest EVICT_VOTE passed, as a count of the
-requests and votes the room has seen rather than a time. It cannot read
-whether a vote approves or refuses, or which request it answers.
+cannot read the request, so the record is that sender's most recent request;
+one sender's request never replaces another's. In the first 60 seconds after a
+restart ticket brings a room back it records and relays no request (amendment
+I). The proposer's page is not told: its vote runs out as unanswered, or, when
+nobody else had to approve, its commit is not echoed. A record counts for 150
+seconds. A step leaves these records as they are, and a re-root clears them
+all. For each connected member the server also notes when its latest
+EVICT_VOTE passed, as a count of the requests and votes the room has seen
+rather than a time. It cannot read whether a vote approves or refuses, or
+which request it answers.
 
 *The hold.* An EVICT_REQUEST from a connected sender also holds key changes in
 the room. For 150 seconds from when it passes, the server applies no EPOCH_KEY
