@@ -1,6 +1,7 @@
 pub mod frame;
 pub mod http;
 pub mod limits;
+pub mod linger;
 pub mod onion;
 pub mod router;
 pub mod serve;

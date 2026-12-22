@@ -465,6 +465,14 @@ impl Config {
             + self.http_listeners() * self.max_http_connections as u64 * self.http_conn_bytes()
     }
 
+    /// Ended connections whose peers are still taking what they were sent, on
+    /// both listeners together (`bifrost::linger`). As many as there are
+    /// websockets, so a restart can close every one of them at the same
+    /// moment and each still gets its ticket.
+    pub fn max_lingering_sockets(&self) -> usize {
+        self.max_connections
+    }
+
     /// The most one websocket can make the service hold: its queue, its
     /// transport buffers and the kernel's two.
     pub fn websocket_bytes(&self) -> u64 {

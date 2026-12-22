@@ -125,7 +125,7 @@ async fn run(hardening: memguard::HardeningReport) -> Result<()> {
         onion_task = Some(tokio::spawn(serve::serve(
             onion::TorListener::new(listener),
             onion_app,
-            limits,
+            limits.clone(),
             stopped(),
         )));
         tracing::info!(%onion_addr, "onion listener ready: one client per Tor circuit");
