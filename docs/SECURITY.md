@@ -12,8 +12,8 @@ It opens a private thread visible only to you and the maintainers, so nothing
 is disclosed while it is being fixed, and there is no address for scrapers to
 harvest.
 
-If you would rather not use GitHub, `security@vardrlabs.com` reaches the same
-people. It is a forwarding alias, not a personal inbox. The GitHub route is
+If you would rather not use GitHub, `security@vardrlabs.com` reaches me too. It
+is a forwarding alias, not a personal inbox. The GitHub route is
 preferred because it keeps the report, the fix and the advisory in one place.
 
 - Please include reproduction steps, affected commit or bundle hash

@@ -31,9 +31,13 @@ with it. Where a claim conflicts with this document, this document wins.
   compromise yields ciphertext.
 - **A2:** The server holds ciphertext, a 32-byte auth verifier, and connection
   state. There is no key material to steal, because none is ever sent.
-- **A5:** Argon2id at 64 MiB makes offline attack expensive, and there is no
-  offline attack surface anyway because the verifier is a SHA-256 of a 256-bit
-  random-equivalent value. Online guessing is rate-limited and locked out.
+- **A5:** Someone who has only the URL can guess only by asking the server, and
+  those guesses are rate-limited and locked out. Guessing offline takes the
+  room's salt and verifier, which the server and anyone holding a restart ticket
+  have. For a shared room Argon2id at 64 MiB makes each of those guesses
+  expensive, and the passphrase has to do the rest (see "Known limits stated
+  plainly"). A private room's link holds 256 random bits, so there is nothing to
+  guess.
 - **A6:** No disk persistence, `mlock` on secret buffers, core dumps disabled,
   `panic = "abort"`, and explicit zeroization on drop.
 
@@ -66,8 +70,8 @@ What can be done, and what RÚNA does:
   inside the preview's worker, so only sanitised HTML reaches the page. What the
   `default` policy does enforce is `createScriptURL`, which is restricted to
   same-origin URLs.
-- Reproducible builds, with the SHA-256 of the release bundle published in the
-  git tag and served at `/version`.
+- Reproducible builds of the web bundle. Its SHA-256 is served at `/version`, so
+  anyone can build the same commit and compare.
 - Release binaries, their SBOMs and the container image signed with `cosign`,
   keyless.
 - Every third-party GitHub Action pinned to a full commit SHA, so moving a
@@ -242,22 +246,26 @@ Presence frames are skipped for a member whose queue is busy rather than
 getting them dropped, and presence and log replay may fill only half of a
 queue, so the edits and removal frames behind them fit.
 
-What is left is a member whose link is slower than what one room may send
-(1 MiB a second by default). The server drops a member who cannot keep up
-with the frames it must deliver, such as edits, rather than slow the whole
-room down to that member, so a flooder sending edits at the room's budget can
-still push such a member out, and so can an honest paste on a busy day. Once
-out, that member is a newcomer to any vote that was running, and a link
-change or removal decided in the meantime leaves them out. The purge does
-not: the server waits for a dropped member to come back as described above.
-Changing that tradeoff would mean letting one slow reader hold back everyone
-else's edits, and it is not made here. Someone with many client addresses
-(many IPv6 ranges, or many Tor circuits) still gets a share per address, so
-a member who keeps sending large frames against them gets one share among
-that many, and each frame waits up to the bound above. The bound holds for a
-connection that keeps asking for its turn. A member whose own link needs more
-than half a second for each frame it is sent asks less often than that, and
-their large frames can wait longer while the flood lasts.
+What is left is a member whose link is slower than what one room may send (1 MiB
+a second by default). The server drops a member who cannot keep up with the
+frames it must deliver, such as edits, rather than slow the whole room down to
+that member, so a flooder sending edits at the room's budget can still push such
+a member out, and so can an honest paste on a busy day. Once out, that member is
+a newcomer to any vote that was running, and a link change or removal decided in
+the meantime leaves them out. The purge does not: the server waits for a dropped
+member to come back as described above. Changing that tradeoff would mean
+letting one slow reader hold back everyone else's edits, and it is not made
+here. Someone with many client addresses (many IPv6 ranges, or many Tor
+circuits) still gets a share per address, so a member who keeps sending large
+frames against them gets one share among that many, and each frame waits up to
+the bound above. Websockets are shared out by network as well: one client may
+hold a quarter of them by default, and the clients of one IPv6 /48, or everyone
+coming over Tor, half between them. So one network cannot shut everyone out, but
+someone who fills the Tor half with a few circuits does keep other Tor visitors
+out while they hold it. The bound holds for a connection that keeps asking for
+its turn. A member whose own link needs more than half a second for each frame
+it is sent asks less often than that, and their large frames can wait longer
+while the flood lasts.
 
 If that distinction matters for your use, the mitigation is the same as for
 every other A3 risk: run the server yourself. Nothing in the protocol can fix
@@ -850,41 +858,40 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   within ten minutes also hands its members a ticket at that moment (next
   point), and that ticket can bring the room back the same way if the process
   stops or crashes within ten minutes of the change, under the new way in.
-- **The newest ticket wins.** A process that brought a room back from one
-  ticket replaces it when a ticket from a later stop arrives: the room takes
-  the later ticket's way in, settings and epochs, and every connection that
-  joined under the older one is closed and has to join again with what it
-  holds. A ticket from the same stop or an earlier one changes nothing. A page
-  presents a ticket it was handed before it joins again, so a member from the
-  later stop replaces the room even when the older ticket's way in would still
-  let them in. A person removed from a room (amendment K) may still hold a
-  ticket from before the removal, from the restart that brought the room back.
-  So when a removal or a link change lands in a room that has had a ticket in
-  the last ten minutes, the server hands everyone who approved it a ticket for
-  the room's new state at once, newer than any the room had before, crash or
-  no crash (audit T1, December 2026). Before that fix, a crash after the
-  removal left the removed person's ticket the newest one: it brought the room
-  back under their old passphrase for the room's whole life, and members who
-  missed the removal, who still hold only the old link, were let in and their
-  pages sent the room their whole copy, which the removed person could read.
-  The removed person could also present their old ticket first, join alone and
-  change the link on their own vote, which made the server hand them a ticket
-  newer than everyone else's (audit MR-1, December 2026). A room brought back
-  by a ticket now takes no removal and no link change for its first minute, so
-  a member who stayed and is back within it still replaces the room. The cost
-  is that nobody can remove anyone or change the link in the first minute
-  after a restart. A request made then reaches nobody, and the page of the
-  person who asked says only that not everyone answered or that the server did
-  not take the change. What remains is the time between the removed person
-  presenting their old ticket on the next process and the first member who
-  stayed presenting theirs. A page presents its ticket on its next reconnect,
-  and pages back off up to 15 seconds (plus jitter) while the server is down,
-  so with a member who stayed online that is up to about 20 seconds after the
-  server is back; measured on a local run it was 0.1 to 9.5 seconds for
-  restarts of 0.5 to 10 seconds. A member who missed the removal and
-  reconnects in that time joins the removed person's room, and their page
-  sends it everything it has, which the removed person can read until the
-  newer ticket replaces the room (in that run, 6 of 12 times). If no member
+- **The newest ticket wins.** A process that brought a room back from one ticket
+  replaces it when a ticket from a later stop arrives: the room takes the later
+  ticket's way in, settings and epochs, and every connection that joined under
+  the older one is closed and has to join again with what it holds. A ticket
+  from the same stop or an earlier one changes nothing. A page presents a ticket
+  it was handed before it joins again, so a member from the later stop replaces
+  the room even when the older ticket's way in would still let them in. A person
+  removed from a room (amendment K) may still hold a ticket from before the
+  removal, from the restart that brought the room back. So when a removal or a
+  link change lands in a room that has had a ticket in the last ten minutes, the
+  server hands everyone who approved it a ticket for the room's new state at
+  once, newer than any the room had before, crash or no crash (audit T1,
+  December 2026). Before that fix, a crash after the removal left the removed
+  person's ticket the newest one: it brought the room back under their old
+  passphrase for the room's whole life, and members who missed the removal, who
+  still hold only the old link, were let in and their pages sent the room their
+  whole copy, which the removed person could read. The removed person could also
+  present their old ticket first, join alone and change the link on their own
+  vote, which made the server hand them a ticket newer than everyone else's
+  (audit MR-1, December 2026). A room brought back by a ticket now takes no
+  removal and no link change for its first minute, so a member who stayed and is
+  back within it still replaces the room. The cost is that nobody can remove
+  anyone or change the link in the first minute after a restart. A request made
+  then reaches nobody, and the page of the person who asked says only that not
+  everyone answered, or that the server did not confirm the change. What remains
+  is the time between the removed person presenting their old ticket on the next
+  process and the first member who stayed presenting theirs. A page presents its
+  ticket on its next reconnect, and pages back off up to 15 seconds (plus
+  jitter) while the server is down, so with a member who stayed online that is
+  up to about 20 seconds after the server is back; measured on a local run it
+  was 0.1 to 9.5 seconds for restarts of 0.5 to 10 seconds. A member who missed
+  the removal and reconnects in that time joins the removed person's room, and
+  their page sends it everything it has, which the removed person can read until
+  the newer ticket replaces the room (in that run, 6 of 12 times). If no member
   who stayed is back within a minute of the removed person bringing the room
   back, the removed person, alone in it, can change its link, and from then on
   their room outranks everyone else's ticket. The others need a new room, as
@@ -893,17 +900,16 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   standing when the server stops a third time, the removed person is handed a
   ticket from that stop, newer than everyone else's, and theirs wins from then
   on; that takes three restarts inside ten minutes with nobody from the second
-  stop presenting in between. Tickets are ordered by the server's clock in
-  whole seconds, so two stops within the same second count as one; tickets one
-  process issues for one room are always strictly ordered, by a count within
-  the second. If the clock steps backwards between two stops (a time
-  correction, or a virtual machine restored or moved), the earlier stop's
-  tickets rank as the newer ones and win, and a ticket stamped up to 60
-  seconds in the future is still accepted, to allow for small clock
-  differences. A clock that steps backwards within one process does not let a
-  held ticket bring back a room shredded there: the process keeps the room's
-  tombstone until its clock is past the expiry of every ticket the tombstone
-  refuses.
+  stop presenting in between. Tickets are ordered by the server's clock in whole
+  seconds, so two stops within the same second count as one; tickets one process
+  issues for one room are always strictly ordered, by a count within the second.
+  If the clock steps backwards between two stops (a time correction, or a
+  virtual machine restored or moved), the earlier stop's tickets rank as the
+  newer ones and win, and a ticket stamped up to 60 seconds in the future is
+  still accepted, to allow for small clock differences. A clock that steps
+  backwards within one process does not let a held ticket bring back a room
+  shredded there: the process keeps the room's tombstone until its clock is past
+  the expiry of every ticket the tombstone refuses.
 - **A shared room's name is held for its members for a minute.** Someone who
   knows a shared room's name could create it on the new process before the
   members' pages, which back off while the server is down, presented their

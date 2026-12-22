@@ -23,23 +23,24 @@ tab that reconnects at the wrong moment loses its restart ticket and is told
 the room is gone, which takes the text off its screen. So at this one
 upgrade a room may not come back at all.
 
-Before the upgrade, copy the whole document out of every tab you care about,
-and the room's link with it: select everything in the editor and copy it,
-not only what you typed recently. If a tab is still open afterwards, do the
-same as soon as it shows its notice. A tab opened since 0.5.6 says "RÚNA was
-updated while this tab was open, so this tab can no longer send your edits.
-Copy anything you need from it, and the room's link, then reload this tab."
-A tab from 0.5.0 to 0.5.5 says "This room is full and your latest edits
-did not reach anyone. Copy your work out and start a new room." instead;
-the room isn't full, but copying everything out is still the right thing to
-do. Then reload the tab, and have one person paste the document back into
-the room. Every paste is kept, so if several people paste it, it appears
-several times. If the reloaded tab says the room is gone, make a new room and
-paste it there. Do this before the room's idle time runs out: a tab from
-0.5.0 to 0.5.5 keeps counting the room's idle time while it is turned away,
+Before the upgrade, copy the whole document out of every tab you care about, and
+the room's link with it: select everything in the editor and copy it, not only
+what you typed recently. If a tab is still open afterwards, do the same as soon
+as it shows its notice. A tab opened since 0.5.6 says "RÚNA was updated while
+this tab was open, so this tab can no longer send your edits. Copy anything you
+need from it, and the room's link, then reload this tab." The restart notice
+above it still says to keep the tab open, because 0.5.6 doesn't take that one
+down. Follow the reload notice. A tab from 0.5.0 to 0.5.5 says "This room is
+full and your latest edits did not reach anyone. Copy your work out and start a
+new room." instead; the room isn't full, but copying everything out is still the
+right thing to do. Then reload the tab, and have one person paste the document
+back into the room. Every paste is kept, so if several people paste it, it
+appears several times. If the reloaded tab says the room is gone, make a new
+room and paste it there. Do this before the room's idle time runs out: a tab
+from 0.5.0 to 0.5.5 keeps counting the room's idle time while it is turned away,
 and when the time is up it clears itself, and the last copy with it. In a
-Highest-security room keep the link before you reload, because the tab is
-the only place that holds the room's key.
+Highest-security room keep the link before you reload, because the tab is the
+only place that holds the room's key.
 
 If you run a server, deploy 0.6.0 at a quiet hour and tell the people who
 use it beforehand to copy their documents out; `docs/DEPLOY.md` says the
@@ -79,30 +80,36 @@ under the fixed handover.
   several, because several requests can be open at once and all of theirs
   together take one place. Someone who has asked can close the dialog and still
   answer everyone else's requests while their own is open. Opening and closing
-  tabs under their own key doesn't stop a request from starting either, even
-  the tab the request names, because the room treats a person as their key. A
-  member who is determined to stay can still block their own removal, though,
-  with a second identity or a connection without one, and the threat model
-  says how. A tab still
-  running an earlier version can't vote, so
-  nothing can be removed or changed while one is open until it's reloaded. The
-  person who asks makes the new link first, or for a shared room types or
-  generates a new passphrase, held to the same strength check as a new room's.
-  Once everyone has agreed, each member receives it sealed to them alone, the
-  server stops accepting the old one, and the room's key starts again from the
-  new one. The removed person's page says they were removed, and their old link
-  or passphrase no longer opens the room. Their tab keeps what it already had on
-  screen, read-only, so they can still read, copy or export it, but nothing
-  written afterwards reaches it. Changing the link with nobody removed is what
-  an everyday room can do about someone who once had the link, and a shared room
-  changes its passphrase the same way. A member's tab applies a change only for
-  a request it saw itself; a tab that was left out of a change says so, stops
-  connecting, and keeps what it had, read-only. Anyone who was away at that
-  moment comes back to the same "this room is gone" page as for an expired room,
-  and needs the new link or passphrase from someone who was there. The room's
-  fingerprint changes, so it's worth comparing again. The limits, including what
-  a dishonest server can still do, are in `docs/THREAT_MODEL.md`, and the design
-  is in `docs/PROTOCOL.md` amendment K.
+  tabs under their own key doesn't stop a request from starting either, even the
+  tab the request names, because the room treats a person as their key. A member
+  who is determined to stay can still block their own removal, though, with a
+  second identity or a connection without one, and the threat model says how. A
+  tab still running an earlier version can't vote, so nothing can be removed or
+  changed while one is open until it's reloaded. The person who asks makes the
+  new link first, or for a shared room types or generates a new passphrase, held
+  to the same strength check as a new room's. An approval counts only for a
+  person who has answered since the request it is used for, so one given to a
+  request that failed can't simply be used again later. For the first minute
+  after a restart nobody can be removed and the link can't change, so whoever is
+  back first can't decide for the people still on their way. A change carries at
+  most 32 approvals, so on a server set up for bigger rooms than the default of
+  32 people, a room where more than that would have to agree can't do either
+  until some of them have left. Once everyone has agreed, each member receives
+  it sealed to them alone, the server stops accepting the old one, and the
+  room's key starts again from the new one. The removed person's page says they
+  were removed, and their old link or passphrase no longer opens the room. Their
+  tab keeps what it already had on screen, read-only, so they can still read,
+  copy or export it, but nothing written afterwards reaches it. Changing the
+  link with nobody removed is what an everyday room can do about someone who
+  once had the link, and a shared room changes its passphrase the same way. A
+  member's tab applies a change only for a request it saw itself; a tab that was
+  left out of a change says so, stops connecting, and keeps what it had,
+  read-only. Anyone who was away at that moment comes back to the same "this
+  room is gone" page as for an expired room, and needs the new link or
+  passphrase from someone who was there. The room's fingerprint changes, so it's
+  worth comparing again. The limits, including what a dishonest server can still
+  do, are in `docs/THREAT_MODEL.md`, and the design is in `docs/PROTOCOL.md`
+  amendment K.
 
 ### Fixed
 
@@ -135,13 +142,15 @@ under the fixed handover.
   the listener takes connections from loopback only. This shipped first in
   0.5.6.
 - **The deploy never actually let unattended-upgrades patch Caddy.** 0.5.4
-  through 0.5.6 checked where Caddy comes from with `apt-cache policy caddy | grep -q`, and
-  the deploy runs under `pipefail`. `grep -q` stops at the first match,
-  `apt-cache` then dies of SIGPIPE on its long output, and the check read as
-  false, so `/etc/apt/apt.conf.d/52runa-caddy` was never written. The check
+  through 0.5.6 checked where Caddy comes from with `apt-cache policy caddy |
+  grep -q`, and the deploy runs under `pipefail`. `grep -q` stops at the first
+  match, `apt-cache` then dies of SIGPIPE on its long output, and the check read
+  as false, so `/etc/apt/apt.conf.d/52runa-caddy` was never written. The check
   now captures the output and matches it without a pipe. The same shape was
-  removed from the running-config check and the Tor key check, where it had
-  not caused a failure.
+  removed from the running-config check and the Tor key check, where it had not
+  caused a failure. `deploy-docker.sh` had it too, in its check of whether the
+  site is in Caddy's running config, where a wrong answer restarts Caddy and
+  drops every connection of every site on the box. That is fixed as well.
 - **A deploy with the onion service on no longer cuts onion visitors off just
   before the restart.** `deploy-oracle.sh` restarted tor every time, seconds
   before it restarted RÚNA. That closed every onion visitor's connection, so
@@ -166,6 +175,47 @@ under the fixed handover.
   another commit or bundle was only a warning, and the script still said
   DEPLOYED. It now fails. Its check for client addresses in Caddy's log warned
   on every clean box and passed when it couldn't read the log; both are fixed.
+- **A tab that gets back before its room does keeps its text.** After a restart
+  a room comes back when someone who was handed a ticket presents it. A tab
+  without one, because its connection was down at that moment, could reach the
+  new server first. It was told there was no such room and dropped its text,
+  seconds before someone else brought the room back. Now a tab that was in the
+  room keeps its text, says what it is waiting for, and tries again every 15
+  seconds for a minute before it gives up. What you type meanwhile is sent if
+  the room returns. It can't tell a restart from a room that was shredded while
+  it was away, so in that case too the text stays on your screen for up to a
+  minute longer. This was in every release with restart tickets, from 0.5.0.
+- **A new shared room no longer loses its name to an old ticket.** If a shared
+  room was shredded, its name used for a new room, and the server then stopped
+  twice within ten minutes, a ticket for the old room could bring it back,
+  empty, and with the name. Everyone from the new room was then told that their
+  room was gone. When two tickets name the same shared room name, the newer one
+  has it now, and the older room ends. This was in every release with restart
+  tickets, from 0.5.0.
+- **A room shredded while the restart tickets go out leaves nobody a ticket.**
+  The stopping server made a room's ticket and then handed it out, and a shred
+  that finished in between still left members holding a ticket that would have
+  brought the room back, empty, under its old link. The server now looks at the
+  room again just before it hands its tickets out, and a member whose ticket is
+  still waiting to be written is told about the shred instead. What's left is a
+  member whose ticket was written a moment before the shred finished. This was
+  in every release with restart tickets, from 0.5.0.
+- **A PDF that couldn't be laid out completely isn't printed any more.** When
+  the layout failed part of the way through, the export printed whatever it had,
+  which could be the first few pages or a blank one, and said nothing. Now it
+  prints nothing and says why. If the layout code failed to download, the next
+  export tries again; until now every export after that failed too, until you
+  reloaded. Every release through 0.5.6 had this.
+- **The page says that it copied a link, or asked for something, only when it
+  did.** It said a link was copied without checking whether the browser had
+  allowed it, which matters most for a link that is shown once. On a tab that
+  wasn't connected Extend did nothing at all, and Resync said it had asked the
+  room for a full copy. All of this is in 0.5.6. The page now says that nothing
+  was copied, or that it isn't connected.
+- **A tab that has to be reloaded says only that.** When the server turns a tab
+  away because it is older than the server, the tab now takes down the restart
+  notice that says to keep it open, and hides the buttons that can't work any
+  more. Copy link and Export stay, because they are what the notice asks for.
 - **A setting the server can't read is no longer ignored in silence.**
   `RUNA_MAX_CONNECTIONS=168 # was 256` in `runa.env` reaches the server with
   the comment in it, because that is how systemd reads the file. The server
@@ -196,72 +246,144 @@ under the fixed handover.
 
 ### Security
 
+- **One connection could make the server hold memory without limit.** The
+  websocket layer answers every ping, and when a client didn't read the answers
+  it kept them, with no ceiling. Pings counted against none of a connection's
+  limits either, so a client that joined a room, one of its own would do, and
+  then pinged without reading made the server hold about a byte for every byte
+  it sent. Past the memory cap the kernel stops the service, and every open
+  document goes with it. I reproduced it on 0.5.6: 192 MiB of pings from one
+  connection took under three seconds and left 225 MiB held. By reading the
+  code, every release since 0.2.0-rc.2 has it. Now what a connection has waiting
+  to be written is capped at a little over one frame, and pings and pongs count
+  against its frame and byte limits like any other message. Nothing in a room
+  was exposed. If you run 0.5.6 or earlier, this is the entry to update for.
+- **A room's history kept its memory after a snapshot emptied it.** The table
+  behind a room's history grew with it and never shrank. A room filled with tiny
+  entries and then compacted by a snapshot went on holding 56 MiB that nothing
+  counted, and since the history budget had been given back, the next room could
+  do the same. The table now shrinks with the history. I found this by reading
+  the code, it is in every release from 0.2.0-rc.2 through 0.5.6, and a test now
+  measures it.
+- **The first member back after a restart could shred the room for everyone.** A
+  restart closes everyone's connection at once, and their pages come back over
+  the next seconds. The new server had no record that anyone had just left, so
+  whoever was back first looked like the whole room, and one acknowledgement
+  from them ended it for the others. This was in every release with restart
+  tickets, from 0.5.0; I checked it in 0.5.6 by reading the code. For its first
+  minute a room brought back by a ticket now treats its members as still on
+  their way. A shred that everyone agrees to in that minute finishes when the
+  minute is over, and only if everyone connected by then has agreed.
+- **A tab no longer says a room is destroyed when the server was never told.**
+  If you were alone in a room and pressed Shred while your connection was down,
+  the tab wiped itself and showed the page that says the room, its keys and its
+  history are gone. Nothing had left the tab, and the room stayed open to anyone
+  with the link. The same happened if yours was the last approval a vote needed,
+  and on a connection that had died without the browser noticing, as after a
+  laptop wakes. This was in every release from 0.2.0-rc.2 through 0.5.6. Now a
+  tab wipes itself only once the server has answered that it read the tab's
+  acknowledgement. Without a connection a shred isn't started and an approval
+  isn't counted, and if no answer comes nothing is wiped, and the dialog says
+  that the room may still be there. A vote that ran out no longer says that
+  nobody answered when somebody had.
+- **One network could take every connection the server has.** One client may
+  hold a quarter of the server's websockets, or 64 if that is less, and an IPv6
+  client is counted by its /64. So a single host with a routed /48, which is
+  free to get, or somebody with a handful of Tor circuits, could take all of
+  them, and then nobody else could join a room. This is in 0.5.6 too. The
+  clients of one /48 or /56 can now hold half of the websockets between them,
+  and so can everyone coming over Tor. The other side of that is that somebody
+  who fills the Tor half keeps other Tor visitors out, though no longer everyone
+  else.
+- **The client's address is read from the proxy's own X-Forwarded-For line.**
+  Behind a trusted proxy the server limits each client by the last address in
+  that header, which is the one the proxy added. It looked only at the first
+  header line, though, so behind a proxy that adds its own line after the
+  client's, the client chose the address its limits were counted under. This was
+  in every release from 0.2.0-rc.2 through 0.5.6. The Caddy and nginx setups in
+  the README send a single line and were not affected. The server now reads the
+  last line.
+- **A server could move a tab past edits it had never sent.** A tab counts what
+  it holds of the room's history, and an acknowledgement from the server moved
+  that count even when it answered nothing the tab had sent. So a server could
+  have a tab skip entries without missing them, and the next snapshot from that
+  tab would have left them out for people who join later. A server that holds
+  the history could always drop entries from it, so this gave it little that was
+  new. From 0.5.0 through 0.5.6. Only an acknowledgement for something the tab
+  sent counts now.
 - **One member with extra connections could knock other members off a room.**
-  The server drops a member whose outgoing queue is full, because a member
-  who misses an edit or a removal would silently fall out of step. Each
-  connection had its own sending limit, though, and a room takes 32 of them,
-  so from 0.2.0-rc.2 through 0.5.6 one person with extra tabs or scripted
-  connections could send many bursts into a room at once, fill a slower
-  member's queue and get them dropped. With that member out, everyone the
-  server counted as present was the flooder: their connections could approve
-  a shred nobody had asked for, keep the room full while the member tried to
-  get back in, or, with the removal feature added above, change the link on
-  their own votes alone.
-  A room now has one sending budget shared by all of its connections, the
-  same 1 MiB a second as a single connection by default (`RUNA_ROOM_BYTE_RATE`),
-  with a burst of at most half a member's queue. A frame the room can't take
-  yet waits on its sender's connection, so nobody is closed for it, and
-  waiting frames take turns, shared evenly between client addresses and then
-  between one address's connections, so 31 connections from one address get
-  one address's share. A typed edit, a vote or a join from someone who has
-  sent little lately goes next, a few milliseconds even behind whole-frame
-  floods, and a large paste or snapshot waits about what its share takes to
-  carry it (a few seconds, half a minute at worst on the shipped settings),
-  not for as long as the flood goes on. The server makes a room smaller
-  rather than let that wait pass the two minutes a page allows. While a frame
-  waits, the server tells the page so every few seconds, and the page doesn't
-  give the connection up for dead meanwhile (for up to two minutes). Joining
-  pays for the notices every member gets about the join and the leave, so
-  connecting and disconnecting over and over can't flood anyone either. What
-  a page kept sending while its frame waited, or while its own link stalled,
-  isn't taken for a burst once the wait ends, and each part of a long paste
-  gets its own two minutes from when the part before it is stored. Presence frames are now skipped for a member whose queue is busy
-  instead of getting them dropped: the page sends presence again every ten
-  seconds. Presence and log replay may only fill half of a member's queue, so
-  the edits, snapshots and removal frames behind them fit. A member whose
-  link is slower than what the room may send can still fall behind and be
-  dropped by a steady stream of edits, as before; the server drops a reader
-  that can't keep up rather than slow the whole room down. Nobody's key or
-  text was exposed.
-- **One member could purge a room with no shred request at all, by having
-  the others dropped first.** When no shred request is on record, the server
-  waits for everyone connected to acknowledge a purge. A peer whose queue
-  fills up is dropped from the room, and one connection may send 2 MiB at
-  once, so a member with several tabs could flood the others off a slow link
-  and acknowledge from all of its own tabs in the quarter of a second before
-  their pages reconnected. The room was purged with them in it, and their
-  pages came back to "this room is gone". I reproduced it over real sockets
-  against the current code. By reading the code, every release since
-  0.2.0-rc.2 has it, though I have not run it against a release build. Now,
-  if someone left without acknowledging less than 30 seconds before a purge
-  would complete, the purge waits until that is 30 seconds old and then needs
-  everyone connected at that point, including the person who left, once
-  back. Someone the server drops counts as leaving until their connection has
-  actually closed, and the server now closes it at once instead of first
-  sending everything that was queued for it, which on a slow link took longer
-  than the 30 seconds. A page reconnects within 20 seconds of seeing its
-  connection close, so it is back in time. An honest
-  purge with nobody leaving completes at once as before, and members closing
-  their pages right after they acknowledge do not hold it back. The room's
-  shared sending budget in the entry above now stops the flood itself, and
-  this wait covers a member who drops out for any other reason, such as a
-  bad link. Filling the room so the person who
-  left is turned away does not keep them out of the count: while they keep
-  being turned away because the room is full, the purge keeps waiting.
-  Someone turned away from a full room when nobody has left in the 30 seconds
-  before does not hold back an honest purge. Someone who can keep a member out for
-  longer than 30 seconds in another way, by using up the connections one
-  address or the whole server may hold, can still purge without them.
+  The server drops a member whose outgoing queue is full, because a member who
+  misses an edit or a removal would silently fall out of step. Each connection
+  had its own sending limit, though, and a room takes 32 of them, so from
+  0.2.0-rc.2 through 0.5.6 one person with extra tabs or scripted connections
+  could send many bursts into a room at once, fill a slower member's queue and
+  get them dropped. With that member out, everyone the server counted as present
+  was the flooder: their connections could approve a shred nobody had asked for,
+  keep the room full while the member tried to get back in, or, with the removal
+  feature added above, change the link on their own votes alone. A room now has
+  one sending budget shared by all of its connections, the same 1 MiB a second
+  as a single connection by default (`RUNA_ROOM_BYTE_RATE`), with a burst of at
+  most half a member's queue. A frame the room can't take yet waits on its
+  sender's connection, so nobody is closed for it, and waiting frames take
+  turns, shared evenly between client addresses and then between one address's
+  connections, so 31 connections from one address get one address's share. A
+  typed edit, a vote or a join from someone who has sent little lately goes
+  next, a few milliseconds even behind whole-frame floods, and each connection
+  has a small allowance of its own, so someone who shares an address with a
+  flooder can still type and vote. A large paste or snapshot waits its turn, and
+  once it has waited ten seconds it goes by age, so no flood can hold it for as
+  long as the flood goes on: in a simulation of floods from 31 connections a
+  whole 1 MiB frame waited 2 to 34 seconds, and on the shipped settings the
+  longest it can wait is 77 seconds. That is for a connection that keeps asking
+  for its turn, which one on a very slow link doesn't always do. The server
+  makes a room smaller rather than let that bound pass 100 seconds, because a
+  page allows two minutes. While a frame waits, the server tells the page so
+  every few seconds, and the page doesn't give the connection up for dead
+  meanwhile (for up to two minutes). Joining pays for the notices every member
+  gets about the join and the leave, so connecting and disconnecting over and
+  over can't flood anyone either. What a page kept sending while its frame
+  waited, or while its own link stalled, isn't taken for a burst once the wait
+  ends, and each part of a long paste gets its own two minutes from when the
+  part before it is stored. Presence frames are now skipped for a member whose
+  queue is busy instead of getting them dropped: the page sends presence again
+  every ten seconds. Presence and log replay may only fill half of a member's
+  queue, so the edits, snapshots and removal frames behind them fit. A member
+  whose link is slower than what the room may send can still fall behind and be
+  dropped by a steady stream of edits, as before; the server drops a reader that
+  can't keep up rather than slow the whole room down. Nobody's key or text was
+  exposed.
+- **One member could purge a room with no shred request at all, by having the
+  others dropped first.** When no shred request is on record, the server waits
+  for everyone connected to acknowledge a purge. A peer whose queue fills up is
+  dropped from the room, and one connection may send 2 MiB at once, so a member
+  with several tabs could flood the others off a slow link and acknowledge from
+  all of its own tabs in the quarter of a second before their pages reconnected.
+  The room was purged with them in it, and their pages came back to "this room
+  is gone". I reproduced it over real sockets against the current code. By
+  reading the code, every release since 0.2.0-rc.2 has it, though I have not run
+  it against a release build. Now, if someone left without acknowledging less
+  than 30 seconds before a purge would complete, the purge waits until that is
+  30 seconds old and then needs everyone connected at that point, including the
+  person who left, once back. And when no request says who was asked, everyone
+  connected when the last acknowledgement arrives has to have sent one, so one
+  member can't acknowledge from one tab while the others are out and from a
+  second tab once they're back. The price is that someone who joins between
+  those two acknowledgements keeps the room open. Someone the server drops
+  counts as leaving until their connection has actually closed, and the server
+  now closes it at once instead of first sending everything that was queued for
+  it, which on a slow link took longer than the 30 seconds. A page reconnects
+  within 20 seconds of seeing its connection close, so it is back in time. An
+  honest purge with nobody leaving completes at once as before, and members
+  closing their pages right after they acknowledge do not hold it back. The
+  room's shared sending budget in the entry above now stops the flood itself,
+  and this wait covers a member who drops out for any other reason, such as a
+  bad link. Filling the room so the person who left is turned away does not keep
+  them out of the count: while they keep being turned away because the room is
+  full, the purge keeps waiting. Someone turned away from a full room when
+  nobody has left in the 30 seconds before does not hold back an honest purge.
+  Someone who can keep a member out for longer than 30 seconds in another way,
+  by using up the connections one address or the whole server may hold, can
+  still purge without them.
 - **One member could purge a room alone once the others had reconnected.**
   Since 0.5.0 the server has decided who must agree to a purge from the
   latest shred request it passed on: everyone who was in the room then. It
@@ -593,57 +715,57 @@ under the fixed handover.
 - **The documented memory ceiling wasn't one.** `deploy/runa.env` and
   `docs/DEPLOY.md` gave the worst case as about 1549 MB under the unit's
   `MemoryMax=2G`, and a process the cgroup kills takes every live document with
-  it. Three things clients control were missing from that sum. The server
-  raises every connection's queue to at least two frames, so the shipped
-  `RUNA_MAX_QUEUE_KB=1024` was really 2048, and that alone put the sum over
-  2 GB. Each connection could also hold an unfinished message in the websocket
+  it. Three things clients control were missing from that sum. The server raises
+  every connection's queue to at least two frames, so the shipped
+  `RUNA_MAX_QUEUE_KB=1024` was really 2048, and that alone put the sum over 2
+  GB. Each connection could also hold an unfinished message in the websocket
   layer for as long as it liked, up to twice the frame limit, and twice that
   again when the message came in fragments: on the counting harness, 60
   connections held 130 MiB with one unfinished frame each and 253 MiB with
-  fragments. And a member who joined late and asked for the room's history got
-  a copy of the whole log, held until it was sent, even after a snapshot had
-  freed those entries from the log: from one address, in one room it made
-  itself, I measured 398 MiB of heap while the history budget never went past
-  30 MiB. Now the websocket layer takes a message only a little larger than
-  the frame limit, so the same 60 connections hold 70 MiB and 134 MiB. A
-  joined connection that finishes no message for three minutes is closed with
-  the new code 4015; the page sends a presence update every 10 seconds and
-  pings every 15, so it never sees that. A connection that stops reading its
-  socket used to leave the server waiting on one write for good, with the
-  idle timer never looked at; a write that takes longer than three minutes
-  now ends the connection too.
-  The history for a late joiner is read from the log as fast as their
-  connection takes it, so nothing is held outside the log while it waits, and
-  if a snapshot compacts the log partway through, they're sent that snapshot
-  and the rest after it, so they still get the whole document. The same test
-  against the fix peaked at 51 MiB. Part of the old figure was connections the
-  room had already dropped for a full queue: the replay kept them open and
-  kept sending to them until it ran out. A replay now stops as soon as its
-  member has left the room, whether or not it is waiting for queue space.
-  The sum itself was also too low in four places, and each now has a test that
-  measures it. The history budget counted only the bytes of each frame, and it
-  now charges 176 bytes more for every entry, for its record and its
-  allocations. The websocket layer's three buffers grow by doubling and never
-  shrink, so one connection's can reach 6 MiB, and each is counted at twice
-  what it may hold. The rate limiters' tables count 40 MB. The threads that
-  read files are now eight at most and count 16 MB, because the server locks
-  its memory and each thread's whole stack is then resident.
-  The server prints its own worst case at boot as `worst_case_mib`, and on
-  Linux it now logs an error if that is over the memory limit it runs under.
-  The values shipped through 0.5.6 come to 5226 MB with the onion service on,
-  so the shipped ones are now 400 MB of history and 168 connections (42 from
-  one address) with a 2048 KB queue. With the records of ended rooms and the
-  HTTP connections, both in their own entries, and the kernel's socket
-  buffers in the entry after this one, that is 2046 MB, under the unit's new
-  `MemoryHigh=2200M` and `MemoryMax=2560M`. Tests fail if the files that state
-  these figures drift apart. The Dockerfile's defaults said they suited a
-  256 MB container and allowed about 2 GB; they now come to 508 MB with 36
-  connections, 96 MB of history and 32 HTTP places, and a test holds them to
-  the 512 MB container they say they suit. **A server set up before this keeps
-  its own `/etc/runa/runa.env` through a redeploy, so three lines there have to
-  be changed by hand:** `RUNA_MAX_TOTAL_LOG_MB=400`, `RUNA_MAX_CONNECTIONS=168`
-  and `RUNA_MAX_CONNS_PER_IP=42`. The deploy warns if they don't fit. All of
-  this has been in every release since 0.2.0-rc.2.
+  fragments. And a member who joined late and asked for the room's history got a
+  copy of the whole log, held until it was sent, even after a snapshot had freed
+  those entries from the log: from one address, in one room it made itself, I
+  measured 398 MiB of heap while the history budget never went past 30 MiB. Now
+  the websocket layer takes a message only a little larger than the frame limit,
+  so the same 60 connections hold 70 MiB and 134 MiB. A joined connection that
+  finishes no message for three minutes is closed with the new code 4015; the
+  page sends a presence update every 10 seconds and pings every 15, so it never
+  sees that. A connection that stops reading its socket used to leave the server
+  waiting on one write for good, with the idle timer never looked at; a write
+  that takes longer than three minutes now ends the connection too. The history
+  for a late joiner is read from the log as fast as their connection takes it,
+  so nothing is held outside the log while it waits, and if a snapshot compacts
+  the log partway through, they're sent that snapshot and the rest after it, so
+  they still get the whole document. The same test against the fix peaked at 51
+  MiB. Part of the old figure was connections the room had already dropped for a
+  full queue: the replay kept them open and kept sending to them until it ran
+  out. A replay now stops as soon as its member has left the room, whether or
+  not it is waiting for queue space. The message a page joins with, up to 1 MiB
+  of it, also stayed in memory for as long as its connection did, and nothing
+  counted it. It is dropped now once it has been answered. The sum itself was
+  also too low in four places, and each now has a test that measures it. The
+  history budget counted only the bytes of each frame, and it now charges 176
+  bytes more for every entry, for its record and its allocations. The websocket
+  layer's three buffers grow by doubling and never shrink, so one connection's
+  can reach 6 MiB, and each is counted at twice what it may hold. The rate
+  limiters' tables count 40 MB. The threads that read files are now eight at
+  most and count 16 MB, because the server locks its memory and each thread's
+  whole stack is then resident. The server prints its own worst case at boot as
+  `worst_case_mib`, and on Linux it now logs an error if that is over the memory
+  limit it runs under. The values shipped through 0.5.6 come to 5226 MB with the
+  onion service on, so the shipped ones are now 400 MB of history and 168
+  connections (42 from one address) with a 2048 KB queue. With the records of
+  ended rooms and the HTTP connections, both in their own entries, and the
+  kernel's socket buffers in the entry after this one, that is 2046 MB, under
+  the unit's new `MemoryHigh=2200M` and `MemoryMax=2560M`. Tests fail if the
+  files that state these figures drift apart. The Dockerfile's defaults said
+  they suited a 256 MB container and allowed about 2 GB; they now come to 508 MB
+  with 36 connections, 96 MB of history and 32 HTTP places, and a test holds
+  them to the 512 MB container they say they suit. **A server set up before this
+  keeps its own `/etc/runa/runa.env` through a redeploy, so three lines there
+  have to be changed by hand:** `RUNA_MAX_TOTAL_LOG_MB=400`,
+  `RUNA_MAX_CONNECTIONS=168` and `RUNA_MAX_CONNS_PER_IP=42`. The deploy warns if
+  they don't fit. All of this has been in every release since 0.2.0-rc.2.
 - **A held connection could fill the box's TCP memory.** While the room's
   sending budget holds a member's message, the server stops reading that
   connection, and Linux let the sender keep filling the connection's receive
@@ -749,24 +871,26 @@ under the fixed handover.
   most two seconds in all, so a slow member only costs its own ticket. This was
   in every release with restart tickets, from 0.5.0.
 - **A member on a slow link now gets their restart ticket even behind a
-  backlog.** When the server restarts, every member still connected is handed
-  a ticket that brings their room back on the next process. The ticket went
-  to the back of everything already waiting to be sent to that member, and
-  the process stops a few seconds after handing the tickets out. A member on
-  an ordinary mobile link who was receiving a large paste, a history replay
-  or someone's flood at that moment never got to the ticket, and their page
-  said the room was gone. One member could do that to the others on purpose
-  by writing heavily just before a restart and then not presenting their own
-  ticket. The server counted the room as handed over all the same, because
-  the ticket had been queued. Now the ticket goes ahead of everything waiting,
-  and the backlog is thrown away, since the room on the next process starts
-  empty and every page sends its whole copy again. A room counts as handed
-  over only once a ticket has actually been written to a member's connection.
-  On a local run at 64, 256 and 512 KiB a second, the member lost the ticket
-  every time before and got it every time after. What the operating system
-  has already buffered for the connection still arrives first, so on a very
-  slow link the ticket can take a while to arrive, but it is no longer thrown
-  away. This was in every release with restart tickets, from 0.5.0.
+  backlog.** When the server restarts, every member still connected is handed a
+  ticket that brings their room back on the next process. The ticket went to the
+  back of everything already waiting to be sent to that member, and the process
+  stops a few seconds after handing the tickets out. A member on an ordinary
+  mobile link who was receiving a large paste, a history replay or someone's
+  flood at that moment never got to the ticket, and their page said the room was
+  gone. One member could do that to the others on purpose by writing heavily
+  just before a restart and then not presenting their own ticket. The server
+  counted the room as handed over all the same, because the ticket had been
+  queued. Now the ticket goes ahead of everything waiting, and the backlog is
+  thrown away, since the room on the next process starts empty and every page
+  sends its whole copy again. The one thing sent before the ticket is a removal
+  or a change of link still in the queue, because it holds that member's only
+  copy of the new link. A room counts as handed over only once a ticket has
+  actually been written to a member's connection. On a local run at 64, 256 and
+  512 KiB a second, the member lost the ticket every time before and got it
+  every time after. What the operating system has already buffered for the
+  connection still arrives first, so on a very slow link the ticket can take a
+  while to arrive, but it is no longer thrown away. This was in every release
+  with restart tickets, from 0.5.0.
 - **A page that reconnects in the last seconds of a restart no longer loses
   its room.** After handing out the restart tickets, the stopping server kept
   answering for up to three seconds while anyone was still connected, and it
@@ -791,32 +915,35 @@ under the fixed handover.
   back on the next process, and a room that is destroyed after that is
   remembered so the ticket can't bring it back. That memory is only in the
   running process, and tickets last ten minutes. So if the server restarted
-  twice inside ten minutes, a ticket from the first restart still worked on
-  the third process: a room destroyed in between came back, empty, under its
-  old link. With removals, which are new in this release, someone removed in
-  between could have used their older ticket to bring the room back under the
-  passphrase they were removed from, and everyone holding the new one would
-  have been refused. Now a ticket from a later restart replaces a room brought
-  back from an earlier one, and closes the connections that joined it under
-  the old way in, so they join again with what they hold. When someone is
-  removed or the link changes in a room brought back in the last ten minutes,
-  everyone who stayed is handed a newer ticket right away, so even if the
-  server then crashes and hands out nothing, the removed person's older
-  ticket loses to theirs. Without that, a crash left the removed person's
-  ticket the newest one, and anyone who had missed the removal, still holding
-  the old link, would join that room and their page would send it everything
-  they had. What's left is the few seconds between the removed person
-  bringing the room back and the first person who stayed reconnecting, up to
-  about 20 seconds after the server is back, which the threat model spells
-  out. The page now hands
-  its ticket to the server before it joins again, not only after being turned
-  away, so the newer ticket wins even when the older one would still let it
-  in. A ticket from the same restart or an earlier one changes nothing. The
-  destroyed-room case can't be closed without the server writing to disk,
-  which it never does, so the threat model now says plainly that two restarts
-  inside ten minutes can bring a destroyed room back as an empty room under
-  its old link. Nothing that was written in it comes back. This was in every
-  release with restart tickets, from 0.5.0.
+  twice inside ten minutes, a ticket from the first restart still worked on the
+  third process: a room destroyed in between came back, empty, under its old
+  link. With removals, which are new in this release, someone removed in between
+  could have used their older ticket to bring the room back under the passphrase
+  they were removed from, and everyone holding the new one would have been
+  refused. Now a ticket from a later restart replaces a room brought back from
+  an earlier one, and closes the connections that joined it under the old way
+  in, so they join again with what they hold. When someone is removed or the
+  link changes in a room brought back in the last ten minutes, everyone who
+  approved it is handed a newer ticket right away, so even if the server then
+  crashes and hands out nothing, the removed person's older ticket loses to
+  theirs. Someone who arrived during the vote and wasn't given the new link gets
+  no ticket, then or at the next stop, because a ticket holds enough to guess a
+  passphrase offline. Without that, a crash left the removed person's ticket the
+  newest one, and anyone who had missed the removal, still holding the old link,
+  would join that room and their page would send it everything they had. What's
+  left is the few seconds between the removed person bringing the room back and
+  the first person who stayed reconnecting, up to about 20 seconds after the
+  server is back, which the threat model spells out. In that time the removed
+  person can't change the link of the room they brought back, because a room
+  takes no removal and no link change for its first minute after a restart. The
+  page now hands its ticket to the server before it joins again, not only after
+  being turned away, so the newer ticket wins even when the older one would
+  still let it in. A ticket from the same restart or an earlier one changes
+  nothing. The destroyed-room case can't be closed without the server writing to
+  disk, which it never does, so the threat model now says plainly that two
+  restarts inside ten minutes can bring a destroyed room back as an empty room
+  under its old link. Nothing that was written in it comes back. This was in
+  every release with restart tickets, from 0.5.0.
 - **Two people creating a shared room with the same name at the same moment
   can no longer both get it.** The server checked whether the name was free
   and then claimed it as two separate steps, so two creates arriving together
@@ -863,7 +990,8 @@ under the fixed handover.
   off and the Docker build copies it in before it installs. The built bundle is
   byte-identical with and without them. I also changed the release workflow so
   each job gets only the permissions it uses, instead of write access to
-  everything.
+  everything, and so that the container image is pushed only once the release
+  binaries have built.
 - **url 2.5.9, clear of an advisory published in November 2026.**
   RUSTSEC-2026-0592 is a stack overflow in `Url::origin()`: a `blob:` URL
   nested thousands of times makes it call itself until the process aborts.
@@ -873,72 +1001,76 @@ under the fixed handover.
   since 23 November, and that check has to be green to mean anything. The
   bump brings `form_urlencoded` 1.2.3 with it, which the server does use to
   read query strings. This shipped first in 0.5.5.
-- **The passphrase strength check gave credit for repetition and for
-  obvious patterns.** A shared room's passphrase has to reach 50 bits by the
-  check's estimate. From 0.2.0-rc.2 through 0.5.6 it counted every word of
-  letters as 11 bits, as if each had been drawn from the 2048-word list
-  Generate uses, so one short word typed five times passed, and so did
-  "aaa aaaa aaaaa aaaaaa aaaaaaa", "qwe rty uio asd fgh" and "one two three
-  four five". A phrase with any other character was scored as if every
-  character were new and random, so a repeated pattern passed, and so did
-  "P@ssw0rd!", "Summer2024!", "1qaz2wsx3edc", "the_cat_sat_on_the_mat",
-  "Butterfly2024!" and "John_F_Kennedy_1963". Now only a word from Generate's
-  list is worth 11 bits, and a word counts once however often it appears. Any
-  other word of letters counts as a dictionary word someone chose, 8 bits at
-  three letters and 10 from four to twelve, and a longer run of letters counts
-  as words typed without spaces, at 1.5 bits a letter. The check also knows a
-  set of patterns and gives each of them little: a piece repeated end to end,
-  runs like "abc" or "321", walks along the keyboard and two of them woven
-  together ("q1w2e3r4"), a word that only extends another one in the phrase,
-  number words, years, and a short list of common password words with
-  capitals, l33t spellings and digits or symbols around them. When a phrase's
-  pieces look like words, it also scores it with the words pulled apart at
-  marks, underscores, capitals and digits, and keeps the lower score. It reads
-  full-width letters as ordinary ones for the estimate, and keeps the lower of
-  that score and the score of what was typed. It's still an estimate
-  without a full dictionary. A famous phrase of ordinary words can pass, and
-  so can a phrase with pieces that don't look like words to it, such as a name
-  in mixed case or an abbreviation beside a single word, or a l33t spelling of
-  a word that isn't on either list. A random password of small letters and
-  digits alone is refused more often than one with capitals, about one in ten
-  at 16 characters. The threat model says exactly what the check counts and
-  what it can't see. Generate draws five different words from its list, so
-  what it makes always scores 55 and passes, and the same words joined by
-  underscores or capitals score at least 50: a Generate word that is also a
-  number word or a common password word ("Twelve", "Google") is worth a list
-  word wherever it stands, and number words are cheap only three or more in
-  a row. The check runs when a room is
-  made, and in this release also when a new passphrase is chosen for a room
-  and when each member checks that new passphrase, so a passphrase a room
-  already uses keeps working.
-- **serde_json 1.0.157 and ed25519-dalek 3, clear of four advisories
-  published in December 2026.** RUSTSEC-2026-0650 lets a crafted document
-  overflow the stack when it is parsed into a `serde_json::Value`. When I
-  first wrote this entry I said the server never parsed what a client sends
-  into a `Value`. That was wrong. It read the small JSON bodies of three frame
-  types that any joined client sends (a sync request, a TTL extension and a
-  purge acknowledgement) into a `Value`, so from 0.2.0-rc.2 through 0.5.4
-  anyone could create a room, join it and stop the whole server with one
-  frame of about 176 KB, losing every room on it. 0.5.5 fixed it with this
-  bump and by reading those bodies into fixed types, with a test that sends
-  the crafted document in each; it is in the 0.5.5 notes below, and the
-  public server has run 0.5.6 since. The request bodies of the HTTP API were
-  always read into fixed types, and the published payload aimed at each of
-  them is refused without harm. RUSTSEC-2026-0649 and RUSTSEC-2026-0659 need a `RawValue` or a
-  map keyed by `bool`, and the server uses neither. RUSTSEC-2026-0620 is a
-  wrong answer from curve25519-dalek's AVX-512 code, which only a nightly
-  compiler builds; RÚNA builds on stable, so the removal votes' Ed25519 checks
-  never ran that code. ed25519-dalek 3 moves to curve25519-dalek 5.1, which
-  fixes it, and keeps the same strict verification. Five crates the lockfile
-  held had also been withdrawn by their authors, and the advisory check
-  refuses those: `ecdsa` 0.17.0, whose fix is for P-521 and leaves the P-256
-  vote checks unchanged, `pin-project-lite`, and `serde` with `serde_core`
-  and `serde_derive`. The weekly check on
-  `main` had been failing on all of this since 14 December. On the page's
-  side, only build and test tools changed: Vite 6.4.6, whose development
-  server could run code for anyone who could reach it over the network,
-  `ws`, `cross-spawn`, `semver`, and `minimatch` through typescript-eslint.
-  None of them ships in the page.
+- **The passphrase strength check gave credit for repetition and for obvious
+  patterns.** A shared room's passphrase has to reach 50 bits by the check's
+  estimate. From 0.2.0-rc.2 through 0.5.6 it counted every word of letters as 11
+  bits, as if each had been drawn from the 2048-word list Generate uses, so one
+  short word typed five times passed, and so did "aaa aaaa aaaaa aaaaaa
+  aaaaaaa", "qwe rty uio asd fgh" and "one two three four five". A phrase with
+  any other character was scored as if every character were new and random, so a
+  repeated pattern passed, and so did "P@ssw0rd!", "Summer2024!",
+  "1qaz2wsx3edc", "the_cat_sat_on_the_mat", "Butterfly2024!" and
+  "John_F_Kennedy_1963". Now only a word from Generate's list is worth 11 bits,
+  and a word counts once however often it appears. Any other word of letters
+  counts as a dictionary word someone chose, 8 bits at three letters and 10 from
+  four to twelve, and a longer run of letters counts as words typed without
+  spaces, at 1.5 bits a letter. The check also knows a set of patterns and gives
+  each of them little: a piece repeated end to end, runs like "abc" or "321",
+  walks along the keyboard and two of them woven together ("q1w2e3r4"), a word
+  that only extends another one in the phrase, number words, years, and a short
+  list of common password words with capitals, l33t spellings and digits or
+  symbols around them. A run of letters in a script without capitals, such as
+  Japanese, Chinese, Korean, Arabic, Hebrew, Thai or Hindi, is worth what a
+  lower-case word of the same length is. Each of those letters used to count as
+  a random symbol, so one everyday phrase of ten letters passed. The digits of
+  every script are read as ordinary digits. When a phrase's pieces look like
+  words, it also scores it with the words pulled apart at marks, underscores,
+  capitals and digits, and keeps the lower score. It reads full-width letters as
+  ordinary ones for the estimate, and keeps the lower of that score and the
+  score of what was typed. It's still an estimate without a full dictionary. A
+  famous phrase of ordinary words can pass, and so can a phrase with pieces that
+  don't look like words to it, such as a name in mixed case or an abbreviation
+  beside a single word, or a l33t spelling of a word that isn't on either list.
+  A random password of small letters and digits alone is refused more often than
+  one with capitals, about one in ten at 16 characters. A random passphrase in
+  Chinese or Japanese is refused below 34 characters, although it would be
+  strong enough much sooner, because the check can't tell that one of those
+  characters carries more than a letter does. The threat model says exactly what
+  the check counts and what it can't see. Generate draws five different words
+  from its list, so what it makes always scores 55 and passes, and the same
+  words joined by underscores or capitals score at least 50: a Generate word
+  that is also a number word or a common password word ("Twelve", "Google") is
+  worth a list word wherever it stands, and number words are cheap only three or
+  more in a row. The check runs when a room is made, and in this release also
+  when a new passphrase is chosen for a room and when each member checks that
+  new passphrase, so a passphrase a room already uses keeps working.
+- **serde_json 1.0.157 and ed25519-dalek 3, clear of four advisories published
+  in December 2026.** RUSTSEC-2026-0650 lets a crafted document overflow the
+  stack when it is parsed into a `serde_json::Value`. When I first wrote this
+  entry I said the server never parsed what a client sends into a `Value`. That
+  was wrong. It read the small JSON bodies of three frame types that any joined
+  client sends (a sync request, a TTL extension and a purge acknowledgement)
+  into a `Value`, so from 0.2.0-rc.2 through 0.5.4 anyone could create a room,
+  join it and stop the whole server with one frame of about 176 KB, losing every
+  room on it. 0.5.5 fixed it with this bump and by reading those bodies into
+  fixed types, with a test that sends the crafted document in each, and it is in
+  the 0.5.5 notes below. This release also ignores any of those bodies over 4
+  KiB; honest ones are under 200 bytes. The request bodies of the HTTP API were
+  always read into fixed types, and the published payload aimed at each of them
+  is refused without harm. RUSTSEC-2026-0649 and RUSTSEC-2026-0659 need a
+  `RawValue` or a map keyed by `bool`, and the server uses neither.
+  RUSTSEC-2026-0620 is a wrong answer from curve25519-dalek's AVX-512 code,
+  which only a nightly compiler builds; RÚNA builds on stable, so the removal
+  votes' Ed25519 checks never ran that code. ed25519-dalek 3 moves to
+  curve25519-dalek 5.1, which fixes it, and keeps the same strict verification.
+  Five crates the lockfile held had also been withdrawn by their authors, and
+  the advisory check refuses those: `ecdsa` 0.17.0, whose fix is for P-521 and
+  leaves the P-256 vote checks unchanged, `pin-project-lite`, and `serde` with
+  `serde_core` and `serde_derive`. The weekly check on `main` had been failing
+  on all of this since 14 December. On the page's side, only build and test
+  tools changed: Vite 6.4.6, whose development server could run code for anyone
+  who could reach it over the network, `ws`, `cross-spawn`, `semver`, and
+  `minimatch` through typescript-eslint. None of them ships in the page.
 
 ## 0.5.6
 

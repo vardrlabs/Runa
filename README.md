@@ -209,8 +209,9 @@ Verify it worked:
 rustc --version
 ```
 
-You should see something like `rustc 1.75.0` (the exact number doesn't matter,
-as long as it's 1.70 or higher).
+You should see something like `rustc 1.98.0`. The exact number doesn't matter:
+`rustup` fetches the version this project is pinned to, 1.98.0, the first time
+you build.
 
 #### Linux (Ubuntu / Debian)
 
@@ -230,8 +231,12 @@ rustc --version
 #### Linux (Fedora / RHEL)
 
 ```sh
-sudo dnf install rust cargo
+sudo dnf install rustup
+rustup-init
 ```
+
+Fedora also packages `rust` and `cargo` themselves, but those don't read the
+version this project is pinned to.
 
 #### Windows
 
@@ -369,7 +374,7 @@ Again, the first time will take a minute or two while npm downloads packages.
 When it's ready you'll see something like:
 
 ```
-VITE v6.0.6  ready in 500 ms
+VITE v6.4.6  ready in 500 ms
 ➜  Local:   http://localhost:5173/
 ```
 
@@ -549,8 +554,8 @@ write it into a history that was just wiped for exactly that reason.
 ## Running the tests
 
 The fastest check is the verification script. It runs the server tests, clippy,
-the Linux cross-compile check, the web suite, type checking, linting, the
-production build, a check that the built page loads nothing from third-party
+the Linux cross-compile check, the deploy scripts against a pretend box, the web
+suite, type checking, linting, the production build, a check that the built page loads nothing from third-party
 origins, an end-to-end smoke test against a real server, and a real-browser
 test — stopping at the first failure:
 
@@ -575,14 +580,17 @@ npm ci          # only needed once, or if package.json changed
 npx vitest run
 ```
 
-You should see all tests pass. The server has 70 unit tests and 48 integration
-tests. The web suite has 247 tests covering cryptography, transport, document
-convergence, rendering security, and shred consensus.
+You should see all tests pass. As of 0.6.0 the server has about 500 tests and
+the web suite about 1,050. The web tests cover cryptography, transport, document
+convergence, rendering security, and the shred and removal votes. One of the
+server's test files waits out a real minute, so give it time.
 
-There are also four `cargo-fuzz` targets in `server/fuzz/` (frame headers, room
-names, log compaction, and the room-creation body). They are not part of the
-normal run. In CI, start them from **Actions → fuzz → Run workflow**; about
-45 minutes. Locally, with a nightly toolchain:
+There are also eleven `cargo-fuzz` targets in `server/fuzz/`: frame headers, room
+names, log compaction, the room-creation body, epochs, removal commits and the
+checks on them, log replay, the room's sending budget, the purge cohort, and
+restart tickets. They are not part of the normal run. In CI, start them from
+**Actions → fuzz → Run workflow**; a run takes about 80 minutes. Locally, with a
+nightly toolchain:
 
 ```sh
 cd server
@@ -693,14 +701,14 @@ the shared half again.
 | `RUNA_MAX_TOTAL_LOG_MB` | `512` | **Ciphertext retained across all rooms.** The real memory ceiling |
 | `RUNA_MAX_ROOMS` | `512` | Live rooms. Creation returns `503 AT_CAPACITY` past this |
 | `RUNA_MAX_LOG` | `33554432` | Bytes of history in one room, before snapshot compaction |
-| `RUNA_MAX_PEERS` | `32` | Connections per room. Capped at what keeps the longest wait for one frame under 100 seconds at `RUNA_ROOM_BYTE_RATE`, since the page allows a waiting frame two minutes: 41 at the defaults, and never below 25 |
+| `RUNA_MAX_PEERS` | `32` | Connections per room. Capped at what keeps the longest wait for one frame under 100 seconds at `RUNA_ROOM_BYTE_RATE`, since the page allows a waiting frame two minutes: 41 at the defaults, and never below 25. A removal or a change of link carries at most 32 approvals, so a room where more people than that would have to agree can't do either |
 | `RUNA_MAX_FRAME` | `1048576` | Bytes in one WebSocket message |
 | `RUNA_FRAME_RATE` | `100` | Frames one connection may send in a second, with a burst of twice that. A connection that goes past it is closed with 4002. Never below 25, which is what the page needs for cursor movement and typing |
 | `RUNA_BYTE_RATE` | `1048576` | Bytes one connection may send in a second, with a burst of twice that. Raised to at least half of `RUNA_MAX_FRAME`, so that one full frame always fits in the burst, and never below 4096 |
 | `RUNA_ROOM_BYTE_RATE` | `1048576` | Bytes all of one room's connections may send in a second between them, so extra connections add nothing to what reaches the others. The burst is twice that, but no more than half of `RUNA_MAX_QUEUE_KB` and never less than one frame. A frame over the room's budget waits on its connection rather than closing it, and waiting frames take turns, shared evenly between client addresses. Joins pay for their join and leave notices out of it. Never below `RUNA_BYTE_RATE`. See PROTOCOL.md, "Flow limits" |
 | `RUNA_MAX_CONFIG_BLOB` | `4096` | Bytes of encrypted room config held for the room's life. At most 32768: a room's restart ticket carries its config, and a ticket past 64 KiB is refused, so a larger setting is lowered to 32768 rather than let those rooms end at every restart |
 | `RUNA_MAX_CONNECTIONS` | `1024` | Concurrent sockets, process-wide. The per-IP limit bounds one address; this bounds the sum |
-| `RUNA_MAX_CONNS_PER_IP` | `64` | Concurrent sockets one address may hold, at most a quarter of `RUNA_MAX_CONNECTIONS`. Offices and mobile carriers put many people behind one address. The clients of one IPv6 /48 or /56, and everyone coming over Tor, can hold at most half of all sockets between them |
+| `RUNA_MAX_CONNS_PER_IP` | `64` | Concurrent sockets one address may hold. By default 64, or a quarter of `RUNA_MAX_CONNECTIONS` if that is lower; a value you set is held to at most all of them. Offices and mobile carriers put many people behind one address. The clients of one IPv6 /48 or /56, and everyone coming over Tor, can hold at most half of all sockets between them, or this many if that is more |
 | `RUNA_MAX_HTTP_CONNECTIONS` | `128` | HTTP connections each listener serves at once (behind a trusted proxy, requests in flight), from accept until the connection closes or becomes a websocket. Sized for about a hundred people downloading the editor bundle at once. When it is full, a newcomer whose client holds at least two fewer than the biggest holder takes that holder's oldest connection; otherwise it is closed, or behind a proxy answered `429`. The onion listener has its own, so a flood on one listener leaves the other serving |
 | `RUNA_MAX_HTTP_CONNS_PER_IP` | `64` | HTTP connections one client may hold on a listener. By default 64, or half of `RUNA_MAX_HTTP_CONNECTIONS` if that is lower; a value you set is held to at most the whole listener. A client is an address, a Tor circuit on the onion listener, or behind a trusted proxy a forwarded address, counted by its requests in flight. Enough for an office or a classroom behind one address opening a room together. This share is per IPv6 /64; on a full listener an IPv6 client's /56 and /48 count as well |
 | `RUNA_HTTP_WRITE_STALL_SECS` | `30` | How long a write to an HTTP connection may wait with nothing going out before the connection is dropped. It counts time without progress, not the length of a download: with the 32 KiB low-water mark RÚNA sets on each socket, readers of the editor bundle at 10 KB/s and up finish. Between 5 and 600 |
@@ -958,7 +966,7 @@ are the two sentences that matter most:
 | Someone screenshots the document | RÚNA controls its own page, not other applications |
 | Malware on a participant's computer | Out of scope — use a clean machine |
 | Traffic correlation (who talks to whom, when) | Use Tor Browser if this matters to you — see [If your safety depends on it](#if-your-safety-depends-on-it) |
-| Someone with access to your browser history | The full link, key included, is recorded there; use a private window or Tor Browser |
+| Someone with access to your browser history | A link you clicked may be recorded there, key included. Paste links into **Join a room** instead, or use a private window or Tor Browser |
 | The server serving modified JS | See [the honest limit](docs/THREAT_MODEL.md#the-honest-limit-a-malicious-server-can-serve-you-bad-javascript) in THREAT_MODEL — this is inherent to browser-delivered apps |
 
 ---
@@ -1043,7 +1051,7 @@ Runa/
 │   │   ├── runar/           Room lifecycle, ciphertext log, name registry
 │   │   ├── gjallarhorn/     Shred frame relay (counts nothing)
 │   │   └── surtr/           Purge (one code path ends a room's life)
-│   ├── fuzz/                Fuzz targets for the frame parser
+│   ├── fuzz/                Fuzz targets for the parsers, votes, tickets and budgets
 │   └── tests/               Integration tests (real WebSocket clients)
 ├── web/                     Frontend (React + TypeScript)
 │   ├── src/
@@ -1065,9 +1073,10 @@ Runa/
 ├── deploy/                  systemd unit, env template, Caddy vhost
 ├── scripts/
 │   ├── verify.sh            One-command check: tests, lint, build, end to end
-│   ├── deploy-oracle.sh     Deploy to any Ubuntu VM as a hardened systemd unit
+│   ├── deploy-oracle.sh     Deploy to any Ubuntu VM as a hardened systemd unit,
+│   │                        or go back to the version before
 │   ├── deploy-docker.sh     The same, as a container
-│   └── rollback-*.sh        Undo either
+│   └── rollback-*.sh        Take either off the box
 ├── .github/workflows/       CI, signed releases, on-demand fuzzing
 ├── Dockerfile               Distroless production image
 ├── deny.toml                Bans database crates, enforces licences

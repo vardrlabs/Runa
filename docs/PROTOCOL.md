@@ -1,21 +1,25 @@
 # RÚNA Wire Protocol v1
 
-Normative reference for the frame format, handshake, and relay semantics.
-Normative reference for implementers. The amendments at the bottom record
-additions the original design required implicitly but did not enumerate in
-its frame-type table, and the features added since.
+Normative reference for the frame format, handshake, and relay semantics, for
+implementers. The amendments at the bottom record additions the original design
+required implicitly but did not enumerate in its frame-type table, and the
+features added since.
 
 ## Transport rules
 
-- WSS 1.3 only. Plain `ws://` refused unless `RUNA_ALLOW_INSECURE=1`, which
-  also forces a permanent red banner in the UI.
+- The page connects over WSS only, except on loopback, where it accepts plain
+  `ws://`. The server speaks plain HTTP and WebSocket and leaves TLS to the
+  proxy in front of it, which the shipped configurations hold to TLS 1.3.
 - Binary frames only for document traffic. Control-plane bodies (JOIN,
   JOIN_ACK, PEER_JOIN/LEAVE, PURGE_ACK, ERROR) are UTF-8 JSON. Document
   payloads are ciphertext blobs; shred payloads are canonical CBOR *inside*
   AES-256-GCM.
-- Limits: frame ≤ 1 MiB · room log ≤ 32 MiB · peers per room ≤ 32.
-  Configurable downward only. Sending limits are below, under
-  "Flow limits".
+- Limits, by default: frame ≤ 1 MiB · room log ≤ 32 MiB · peers per room ≤ 32.
+  All three can be set (`RUNA_MAX_FRAME`, from 1 KiB to 8 MiB; `RUNA_MAX_LOG`;
+  `RUNA_MAX_PEERS`, which the server lowers if a frame could then wait too long
+  for its turn). Sending limits are below, under "Flow limits".
+- The JSON body of a DOC_SYNC_REQ, a TTL_EXTEND or a PURGE_ACK may be at most 4
+  KiB. A larger one, or one that does not parse, is ignored.
 
 ## Frame layout
 
@@ -144,8 +148,8 @@ refuses these connections before any frame is read. 4007 means this address
 already holds `RUNA_MAX_CONNS_PER_IP` connections; 4008 means the process holds
 `RUNA_MAX_CONNECTIONS`, or the network this client is part of holds its half of
 them: the clients of one IPv6 /48 (or /56) between them, and all Tor circuits
-between them, may take at most half. Both are temporary, so clients say so and keep retrying
-on their backoff.
+between them, may take at most half (or `RUNA_MAX_CONNS_PER_IP`, if that is
+more). Both are temporary, so clients say so and keep retrying on their backoff.
 
 **Join failures are deliberately indistinguishable.** A bad key, an unknown
 room id, a room mid-purge, and a room that has exhausted its auth attempts all
@@ -186,9 +190,10 @@ known limits.
 
 ## Server semantics per frame
 
-- The server parses **only** the 32-byte header (plus SNAPSHOT's 8-byte index, and the clear part of an EVICT_COMMIT, amendment K).
-  It never reads past that boundary. Any function that inspects payload bytes is
-  a design violation.
+- Of a frame that carries ciphertext the server parses **only** the 32-byte
+  header (plus SNAPSHOT's 8-byte index, and the clear part of an EVICT_COMMIT,
+  amendment K). It never reads past that boundary. Any function that inspects
+  payload bytes is a design violation.
 - DOC_UPDATE: append to room log (cap enforced), fan out to other peers, and
   acknowledge to the sender if it asked (amendment E).
 - AWARENESS: relay to other peers (sender excluded). Lossy: a peer whose
@@ -1264,6 +1269,10 @@ amendment J at epoch `root`, with AES-256-GCM, a random 12-byte IV and the
 frame's 32-byte header as AAD. The header's frame type keeps a commit's wraps
 apart from a step's. `sig` is the proposer's signature over
 `"runa/v1/evict-commit" || header (32) || clear part || the tail's CBOR without "sig"`.
+
+A commit holds at most 32 votes, so a room with more members than that who have
+to approve cannot remove anyone or change its link. The default room limit is 32
+peers, and only a server configured for more can reach this.
 
 *Server rules.* The server reads the clear part and nothing after it. Before
 anything else it refuses a clear part that names a target peer but no key

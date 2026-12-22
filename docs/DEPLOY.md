@@ -229,15 +229,14 @@ connect from: in the same test 64 KB, 256 KB and 2 MB moved the same
 traffic (Linux also caps a setting at `net.core.rmem_max`, 208 KB by
 default, so 256 KB and 2 MB both became 416 KB).
 
-The fixed buffer does cap a connection's uploads at about the buffer divided
-by the round trip: in a test with added delay, 64 KB gave 4.1 MB/s at 20 ms,
-1.6 MB/s at 50 ms and 0.82 MB/s at 100 ms. That is plenty where the proxy is
-on the same host (Caddy, tor, Docker behind a local proxy) or in the same
-region, and too little where it is not, or where clients connect directly
-with `RUNA_ALLOW_INSECURE`: a connection may send 1 MiB a second, and a page
-sending a whole document after a restore can fall behind its 10 s
-acknowledgement wait. There, set `RUNA_SOCKET_RCVBUF_KB` to at least
-2 MiB/s times the round trip, about 200 at 100 ms, and raise
+The fixed buffer does cap a connection's uploads at about the buffer divided by
+the round trip: in a test with added delay, 64 KB gave 4.1 MB/s at 20 ms, 1.6
+MB/s at 50 ms and 0.82 MB/s at 100 ms. That is plenty where the proxy is on the
+same host (Caddy, tor, Docker behind a local proxy) or in the same region, and
+too little where it is not, or where clients connect directly: a connection may
+send 1 MiB a second, and a page sending a whole document after a restore can
+fall behind its 10 s acknowledgement wait. There, set `RUNA_SOCKET_RCVBUF_KB` to
+at least 2 MiB/s times the round trip, about 200 at 100 ms, and raise
 `net.core.rmem_max` to match, since Linux caps a larger request at it.
 
 The same holds on the way out. A reader that is slow to take what RÚNA
@@ -323,7 +322,8 @@ measured). RÚNA holds the unsent part of each answer to 32 KiB with
 memory.
 
 The shipped values, 400 MB of history, 168 concurrent websockets (42 from one
-address) and 128 HTTP places on each of two listeners, work out to 2046 MB.
+address, and 84 from all the clients of one IPv6 /48 or from all Tor visitors
+together) and 128 HTTP places on each of two listeners, work out to 2046 MB.
 That leaves about 150 MB under `MemoryHigh=2200M` and about 510 MB under the
 `MemoryMax=2560M` cap for what the formula does not model. Without the onion
 service it is 1978 MB. On a box that can only spare 2 GB,
@@ -364,31 +364,33 @@ is gone after the next one.
 
 ### Sending limits
 
-Each connection may send `RUNA_BYTE_RATE` bytes a second (1 MiB by default),
-and all of one room's connections together may send `RUNA_ROOM_BYTE_RATE`
-(also 1 MiB by default, never less than one connection's rate). The room's
-burst is at most half of a member's queue, because the server drops a member
-whose queue is full and keeps the other half of it for edits. The shipped
-`RUNA_MAX_QUEUE_KB=2048` is two 1 MiB frames, the least the server allows,
-so there the room's burst is one frame. Raising
-`RUNA_ROOM_BYTE_RATE` lets busy rooms move faster, but every member then has
-to keep up with that rate to stay in the room. The room's budget never
-closes a connection: a frame over it waits its turn, and so does a join, which
-pays for the join and leave notices every member receives. Waiting frames are
-shared out evenly between client addresses, so behind Caddy
-`RUNA_TRUSTED_PROXY=1` matters here too: without it every visitor is one
-address. A frame can wait for a whole frame from everyone else in the room
-and a little more (PROTOCOL.md has the arithmetic), and the page allows a
-waiting frame two minutes, so the server caps `RUNA_MAX_PEERS` at what keeps
-that wait under 100 seconds: 41 people at the defaults. For bigger rooms raise
-`RUNA_ROOM_BYTE_RATE` or lower `RUNA_MAX_FRAME`. When that lowers the `RUNA_MAX_PEERS` you set, the server logs a
-warning at startup with the value you set and the one it uses
-(`journalctl -u runa | grep 'RUNA_MAX_PEERS lowered'`). Details are in
-PROTOCOL.md, "Flow limits".
+Each connection may send `RUNA_BYTE_RATE` bytes a second (1 MiB by default), and
+all of one room's connections together may send `RUNA_ROOM_BYTE_RATE` (also 1
+MiB by default, never less than one connection's rate). The room's burst is at
+most half of a member's queue, because the server drops a member whose queue is
+full and keeps the other half of it for edits. The shipped
+`RUNA_MAX_QUEUE_KB=2048` is two 1 MiB frames, the least the server allows, so
+there the room's burst is one frame. Raising `RUNA_ROOM_BYTE_RATE` lets busy
+rooms move faster, but every member then has to keep up with that rate to stay
+in the room. The room's budget never closes a connection: a frame over it waits
+its turn, and so does a join, which pays for the join and leave notices every
+member receives. Waiting frames are shared out evenly between client addresses,
+so behind Caddy `RUNA_TRUSTED_PROXY=1` matters here too: without it every
+visitor is one address. However others behave, a frame waits a bounded time for
+its turn: 77 seconds at most with the shipped settings and 32 people
+(PROTOCOL.md has the arithmetic). The page allows a waiting frame two minutes,
+so the server caps `RUNA_MAX_PEERS` at what keeps that wait under 100 seconds:
+41 people at the defaults. For bigger rooms raise `RUNA_ROOM_BYTE_RATE` or lower
+`RUNA_MAX_FRAME`. When that lowers the `RUNA_MAX_PEERS` you set, the server logs
+a warning at startup with the value you set and the one it uses (`journalctl -u
+runa | grep 'RUNA_MAX_PEERS lowered'`). Details are in PROTOCOL.md, "Flow
+limits".
 
 Two variables must stay unset in production:
 
-- `RUNA_ALLOW_INSECURE` — permits plain `ws://`.
+- `RUNA_ALLOW_INSECURE`: it was meant to permit plain `ws://`, but all it does
+  is log a warning. The page itself refuses `ws://` on any address but loopback,
+  whatever this is set to, so put TLS in front instead.
 - `RUNA_ALLOW_CEILING_OPTOUT` — lets any anonymous caller create a room that
   never expires, which is a permanent memory reservation.
 
