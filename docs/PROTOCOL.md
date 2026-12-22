@@ -191,6 +191,17 @@ for audit S1 (December 2026) a live room dropped those first messages at once,
 answered an oversized JOIN with 4004 where a missing room answered 4001, and
 charged the limit only for live rooms, and each of those told the two apart.
 
+**Looking up a shared name** (`POST /api/names/resolve`) is held to three limits
+at once, and a lookup over any of them gets 429: 20 a minute for one client (an
+IPv6 client counts by its /64), 100 a minute for each larger network it is part
+of (its IPv6 /56, its /48, and all Tor circuits together), and 200 a minute for
+the whole server. The middle one is half the last, so that one host with a
+routed /48, or one Tor client opening circuits, cannot use up every lookup
+there is. Two such networks together still can, or ten clients with nothing in
+common, and while they do nobody new finds a shared name.
+`RUNA_NAME_LOOKUP_IP_MIN` and `RUNA_NAME_LOOKUP_GLOBAL_MIN` set the first and
+the last, and the middle one is half the last, or the first if that is more.
+
 **JOIN_ACK's expiry fields.** For an absolute expiry, `ttl.secs` is the time
 *remaining*, and `elapsed_secs` is the room's age by the server's clock. It is
 sent rather than computed by the client, so a difference between the two clocks
