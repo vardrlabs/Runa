@@ -54,7 +54,7 @@ curl() {
     return 7
   fi
 }
-journalctl() { :; }
+journalctl() { if [ -f "$T/journal" ]; then cat "$T/journal"; else echo "no journal" >&2; return 1; fi; }
 
 # A bundle of build $1 whose hashed files are named after it, plus one file
 # that never changes, and the binary that goes with it.
@@ -165,6 +165,18 @@ ss() { echo "$*" > "$T/ss"; printf 'a\nb\n'; }
 check "onion connections are counted with the others" test "$(open_connections)" = 2
 check "on both ports" has "$T/ss" "( sport = :3000 or sport = :3080 )"
 
+echo "── Caddy's log ──"
+line() { echo "{\"logger\":\"http.log.access\",\"request\":{\"remote_ip\":\"192.0.2.1\",\"host\":\"$1\"}}"; }
+: > "$T/journal"
+check "an empty log is 0, on one line" test "$(address_lines runa.example.com)" = 0
+line other.example.com > "$T/journal"
+check "another site's lines are not counted" test "$(address_lines runa.example.com)" = 0
+line runa.example.com >> "$T/journal"
+check "this site's are" test "$(address_lines runa.example.com)" = 1
+rm "$T/journal"
+if (address_lines runa.example.com) > "$T/out" 2>&1; then R=0; else R=1; fi
+check "a log that cannot be read is not 0" test "$R" = 1
+
 unset -f sudo sleep systemctl curl journalctl ss
 
 # ── The whole script, against a pretend box ──────────────────────────────
@@ -195,19 +207,32 @@ last=${!#}
 case "$last" in *"bash -euo pipefail -s"*) script=$(cat) ;; *) script="" ;; esac
 printf '%s\n' "$last" "$script" >> "$SSH_LOG"
 case "$last $script" in
+  *address_lines\ *) printf '%s' "$ADDRESS_LINES" ;;
   *"cat /opt/runa/BUILD"*) echo "$SAYS_COMMIT $SAYS_BUNDLE" ;;
 esac
 S
 touch "$T/key"
-run() { # commit and bundle the server names, unused, mode
+run() { # commit and bundle the server names, access-log lines, mode
   : > "$T/ssh.log"
-  if env PATH="$T/stub:$PATH" SSH_LOG="$T/ssh.log" SAYS_COMMIT="$1" SAYS_BUNDLE="$2" \
+  if env PATH="$T/stub:$PATH" SSH_LOG="$T/ssh.log" SAYS_COMMIT="$1" SAYS_BUNDLE="$2" ADDRESS_LINES="$3" \
     RUNA_HOST=runa.example.com RUNA_BOX_IP=203.0.113.10 RUNA_SSH_KEY="$T/key" RUNA_SKIP_WEB_BUILD=1 \
     bash "$T/repo/scripts/deploy-oracle.sh" ${4:+"$4"} > "$T/out" 2>&1; then R=0; else R=$?; fi
 }
 run "$C" "$BUNDLE" 0
 check "a good deploy says so" has "$T/out" DEPLOYED
 check "and exits 0" test "$R" = 0
+check "a clean Caddy log is ok, not a warning" has "$T/out" "no client addresses in Caddy's logs"
+check "nothing warns but the skipped build" test "$(grep -c warn "$T/out")" = 1
+run "$C" "$BUNDLE" 2
+check "client addresses in the log are a warning" has "$T/out" "2 of Caddy's access-log lines"
+run "$C" "$BUNDLE" ""
+check "an unreadable log is not called clean" has "$T/out" "could not read Caddy's log"
+run 2222 "$BUNDLE" 0
+check "another commit on /version fails the deploy" test "$R" != 0
+check "with no DEPLOYED line" not has "$T/out" DEPLOYED
+run "$C" 3333 0
+check "another bundle on /version fails it too" test "$R" != 0
+check "with no DEPLOYED line either" not has "$T/out" DEPLOYED
 run "$C" "$BUNDLE" 0 rollback
 check "rollback exits 0" test "$R" = 0
 check "and runs only the rollback on the box" test "$(grep -c 'cargo build' "$T/ssh.log")" = 0

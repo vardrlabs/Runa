@@ -548,9 +548,6 @@ $SSH "sudo ss -ltnp 2>/dev/null | grep -q '127.0.0.1:3000'" \
   && ok "listening on loopback only" \
   || die "not bound to 127.0.0.1:3000 — check: sudo ss -ltnp | grep 3000"
 
-$SSH "sudo journalctl -u runa --since '2 min ago' --no-pager | grep -o 'max_total_log_mib=[0-9]*' | tail -1" \
-  | sed 's/^/  ceiling: /' || true
-
 echo "  waiting for certificate issuance…"
 for i in $(seq 1 30); do
   CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "https://$HOST/" || true)"
@@ -561,18 +558,35 @@ done
         Check: sudo journalctl -u caddy --since '5 min ago' | tail -30"
 ok "https://$HOST/ serves 200"
 
-VERSION="$(curl -s --max-time 5 "https://$HOST/version")"
-echo "$VERSION" | grep -q "\"commit\":\"$COMMIT\"" \
-  && ok "/version reports the deployed commit" \
-  || warn "/version commit mismatch: $VERSION"
-echo "$VERSION" | grep -q "\"bundle_sha256\":\"$BUNDLE_SHA\"" \
-  && ok "/version reports the built bundle digest" \
-  || warn "/version bundle mismatch: $VERSION"
+# The server on the box already said it is this build. If the outside gets
+# another answer, visitors are not getting what was just deployed.
+SERVED="$(served_build)"
+[ "${SERVED%% *}" = "$COMMIT" ] \
+  || die "https://$HOST/version reports commit ${SERVED%% *}, not $COMMIT"
+ok "/version reports the deployed commit"
+[ "$SERVED" = "$COMMIT $BUNDLE_SHA" ] \
+  || die "https://$HOST/version reports bundle ${SERVED#* }, not $BUNDLE_SHA"
+ok "/version reports the built bundle digest"
 
-LEAKED="$($SSH "curl -s -o /dev/null http://127.0.0.1:3000/ ; sudo journalctl -u caddy --since '60 sec ago' --no-pager | grep 'http.log.access' | grep -c remote_ip" || echo 0)"
-[ "$LEAKED" = "0" ] \
-  && ok "no client addresses in Caddy's logs" \
-  || warn "$LEAKED access-log lines carried remote_ip — check the log directives"
+# What the server says about its own settings and memory, by its own
+# arithmetic: the ceiling line, and an error for each value it could not read
+# or for a ceiling over the unit's caps.
+SAYS="$($SSH "sudo journalctl _SYSTEMD_INVOCATION_ID=\$(systemctl show -p InvocationID --value runa) --no-pager -o cat \
+      | grep -E 'worst_case_mib|is set but'" || true)"
+# Without the log's colours, and without the ceiling line's explanation.
+printf '%s\n' "$SAYS" | sed -e $'s/\x1b\\[[0-9;]*m//g' -e 's/^/  server: /' -e 's/retained ciphertext will not.* fit the host //'
+case "$SAYS" in
+  *"is set but"* | *"lower than worst_case_mib"*)
+    warn "the server logged a problem with its settings, above. Fix /etc/runa/runa.env and restart runa" ;;
+esac
+
+# The requests above went through Caddy, so its log would have a fresh line.
+LEAKED="$({ cat scripts/oracle-box.sh; echo "address_lines '$HOST'"; } | $SSH "bash -euo pipefail -s" || true)"
+case "$LEAKED" in
+  0) ok "no client addresses in Caddy's logs for $HOST" ;;
+  '' | *[!0-9]*) warn "could not read Caddy's log, so it was not checked for client addresses" ;;
+  *) warn "$LEAKED of Caddy's access-log lines for $HOST carry a client address; check the log directives" ;;
+esac
 
 if [ "$ONION" = "1" ]; then
   ONION_ADDR="$($SSH "sudo cat /var/lib/tor/runa/hostname")"

@@ -251,3 +251,14 @@ let_onion_visitors_back() {
   done
   echo "  WARNING: it did not answer in time. Onion visitors may lose the rooms they have open." >&2
 }
+
+# How many of Caddy's recent access-log lines for host $1 carry a client
+# address. Fails when the journal cannot be read, which is not the same as 0.
+address_lines() {
+  local log
+  log=$(sudo journalctl -u caddy --since '5 min ago' --no-pager -o cat) || return 1
+  printf '%s\n' "$log" | awk -v host="\"host\":\"$1\"" '
+    { gsub(/": "/, "\":\"") }
+    /http\.log\.access/ && index($0, host) && /"(remote_ip|client_ip)"/ { n++ }
+    END { print n + 0 }'
+}
