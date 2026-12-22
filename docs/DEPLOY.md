@@ -63,7 +63,7 @@ Re-run it to ship an update; it is idempotent. Other knobs:
 |---|---|---|
 | `RUNA_SSH_USER` | `ubuntu` | |
 | `RUNA_SSH_KEY` | `~/.ssh/id_ed25519` | |
-| `RUNA_MEM_MAX` / `RUNA_MEM_HIGH` | `2G` / `1700M` | cgroup caps |
+| `RUNA_MEM_MAX` / `RUNA_MEM_HIGH` | `2560M` / `2200M` | cgroup caps |
 | `RUNA_LOG_MB` | `400` | retained ciphertext, all rooms |
 | `RUNA_ROOMS` / `RUNA_PEERS` | `512` / `32` | |
 | `RUNA_CONNS` / `RUNA_QUEUE_KB` | `168` / `2048` | the queue is never less than 2048 |
@@ -135,35 +135,45 @@ worst case is whatever you configure:
 
 ```
 peak ≈ 25 MB baseline
-     + 1.4 × RUNA_MAX_TOTAL_LOG_MB      (entry records + allocator slack)
-     + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB + 3 × RUNA_MAX_FRAME
+     + 40 MB rate-limiter tables, every one full
+     + 16 MB stacks of the eight threads that read files
+     + 1.05 × RUNA_MAX_TOTAL_LOG_MB      (the allocator's slack)
+     + RUNA_MAX_CONNECTIONS × (RUNA_MAX_QUEUE_KB
+                               + 4 × (RUNA_MAX_FRAME + 8 KB) + 2 × (RUNA_MAX_FRAME + 24 KB)
                                + 2 × RUNA_SOCKET_RCVBUF_KB + 2 × RUNA_SOCKET_SNDBUF_KB)
-     + ~32 MB rate-limiter tables, fully saturated
      + 160 B × max(64 × RUNA_MAX_ROOMS, 65,536)   (records of ended rooms)
      + 544 KB × RUNA_MAX_HTTP_CONNECTIONS × listeners   (HTTP connections)
 ```
 
+The history budget needs only the allocator's slack on top, because it counts
+what an entry really costs: the server charges every entry 176 bytes beside
+its frame, for its record and its allocations. The thread stacks are there
+because the server locks its memory, so a thread's whole stack is resident
+from the start.
+
 Two things in the connection term are easy to miss. The queue is never less
 than twice `RUNA_MAX_FRAME`, whatever `RUNA_MAX_QUEUE_KB` says, so at the
 default 1 MiB frame anything under 2048 is really 2048. And beside the queue
-each connection can hold three more frames' worth of memory. Two are inbound,
-for a message it has not finished sending: the websocket layer assembles
-fragments before the server sees them, and reserves the next fragment's
-buffer as soon as its header arrives. The third is outbound: the websocket
-layer copies every frame it writes into a buffer that it empties but never
-shrinks, so a connection that has once been sent a full frame keeps that much
-for as long as it is open. A joined connection that completes no message for
+the websocket layer keeps three buffers of its own for each connection: one
+it reads into, one it assembles a fragmented message in, and one it writes
+from. They grow by doubling and never shrink, so each counts twice the most it
+is asked to hold: the first two a frame and 8 KB, which is the largest message
+the server lets in, and the third a frame and 24 KB, which is where the server
+caps unsent output, its answers to a client's pings included. A test that
+fills all three holds them to that figure. With the queue and the kernel's
+buffers, one websocket counts 8.3 MB at the shipped settings.
+
+A joined connection that completes no message for
 three minutes is closed with 4015 (the page sends a presence update every 10
 seconds and pings every 15), and one that has not taken a frame the server
 is writing to it within three minutes is dropped without a close frame, so
 nobody holds those bytes
 for long without using the connection. While it is open, they count. A
-message the room's sending budget holds back takes the place of the two
-inbound frames rather than adding to them: while it waits, nothing more is
-read from that connection, so no other message is being assembled, and the
-one copy the server makes of it while handling it is the second. In a local
+message the room's sending budget holds back takes the place of the one being
+assembled rather than adding to it: while it waits, nothing more is
+read from that connection. In a local
 test, 64 connections each keeping 1 MiB messages held back peaked at
-154 MB, about 2.4 MB each, under the 5 MB each the formula gives them.
+154 MB, about 2.4 MB each, well under what the formula gives them.
 
 While a message is held, though, the peer can go on sending, and the kernel
 queues what it sends in the socket's receive buffer, which nothing in the
@@ -272,33 +282,45 @@ measured). RÚNA holds the unsent part of each answer to 32 KiB with
 `TCP_NOTSENT_LOWAT`; without it, 128 held downloads pinned 313 MiB of socket
 memory.
 
-The shipped values, 400 MB of history, 168 concurrent websockets and 128 HTTP
-places on each of two listeners, work out to about 1649 MB, which leaves
-about 51 MB under `MemoryHigh=1700M` and about 400 MB under the
-`MemoryMax=2G` cap for what the formula does not model. To fit the HTTP term
-and the kernel's socket buffers I lowered `RUNA_MAX_CONNECTIONS` from 200 to
-168 (each websocket counts about 5.3 MB, so that frees 169 MB) and
-`RUNA_MAX_CONNS_PER_IP` from 50 to 42 to keep it at a quarter. The history
-budget is unchanged. A box whose `/etc/runa/runa.env` predates this keeps 200
-websockets and gets the default 128 HTTP places, which comes to about
-1818 MB, over `MemoryHigh`: the deploy prints a warning for it, and the fix
-is to set `RUNA_MAX_CONNECTIONS=168` and `RUNA_MAX_CONNS_PER_IP=42` there by
-hand.
+The shipped values, 400 MB of history, 168 concurrent websockets (42 from one
+address) and 128 HTTP places on each of two listeners, work out to 2046 MB.
+That leaves about 150 MB under `MemoryHigh=2200M` and about 510 MB under the
+`MemoryMax=2560M` cap for what the formula does not model. Without the onion
+service it is 1978 MB. On a box that can only spare 2 GB,
+`RUNA_MAX_CONNECTIONS=126` and `RUNA_MAX_CONNS_PER_IP=31` come to 1696 MB, which
+fits `RUNA_MEM_HIGH=1700M RUNA_MEM_MAX=2G`.
+
+**A box set up before 0.6.0 needs three lines changed by hand.** Every release
+from 0.5.0 to 0.5.6 shipped 700 MB of history, 512 websockets and 64 from one
+address. That really comes to 5226 MB with the onion service on, or 5158
+without, and a redeploy keeps an existing `/etc/runa/runa.env`. Set these there
+before you deploy 0.6.0:
+
+```
+RUNA_MAX_TOTAL_LOG_MB=400
+RUNA_MAX_CONNECTIONS=168
+RUNA_MAX_CONNS_PER_IP=42
+```
+
+The connections alone are not enough: with 700 MB of history left in, it is
+still 2361 MB. The deploy works out what the kept file allows and prints a
+warning if it is over `MemoryHigh`, or if it holds a value the server can't read.
+
 The server prints its own figure for whatever it was given at boot, as
-`worst_case_mib` in its resource ceiling line; check it against `MemoryHigh`
-after any change. `MemoryHigh` makes the kernel reclaim and throttle before
-the cap kills anything, which matters: a throttled RÚNA recovers, a killed
-one has destroyed every live document.
+`worst_case_mib` in its resource ceiling line, and logs an error if that is
+over the memory limit it runs under. `MemoryHigh` makes the kernel reclaim and
+throttle before the cap kills anything, which matters: a throttled RÚNA
+recovers, a killed one has destroyed every live document.
 
-Before this change the shipped values were 700 MB and 512 connections with a
-1024 KB queue setting. With the floor and the per-connection buffers counted,
-that is about 3.6 GB, well past `MemoryMax=2G`. A redeploy keeps an existing
-`/etc/runa/runa.env`, so a box set up before then keeps those values until
-they are changed by hand.
+Write comments in `runa.env` on lines of their own. systemd passes a comment
+after a value on as part of the value, and the server then logs an error that
+names the variable and uses its default, which for `RUNA_MAX_CONNECTIONS` is
+1024.
 
-To resize, edit `/etc/runa/runa.env` and `MemoryMax` in the unit, then
-`sudo systemctl restart runa`. A redeploy will not overwrite `runa.env` once
-it exists.
+To resize, edit `/etc/runa/runa.env`, then deploy again with `RUNA_MEM_HIGH`
+and `RUNA_MEM_MAX` set to match. A redeploy never overwrites `runa.env` once it
+exists, but it always rewrites the unit, so a cap edited into the unit by hand
+is gone after the next one.
 
 ### Sending limits
 

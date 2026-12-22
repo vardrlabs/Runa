@@ -150,3 +150,42 @@ fn the_deploys_sizing_check_reads_memory_high_as_systemd_does() {
         assert!(deploy_check(file, over).contains("WARNING"), "{over} passed without a word");
     }
 }
+
+/// The value a file gives `key`, as `KEY=value` or, in a script, as the
+/// default in `KEY=${RUNA_...:-value}`.
+fn given<'a>(file: &'a str, key: &str) -> &'a str {
+    let v = file.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).unwrap_or_else(|| panic!("no {key}"));
+    v.rsplit_once(":-").map_or(v, |(_, v)| v.trim_end_matches('}'))
+}
+
+/// The sizing is written down in the unit, the settings file, the deploy
+/// script and the documents. They once gave four different figures.
+#[test]
+fn every_file_that_states_the_shipped_sizing_states_the_same() {
+    let env = include_str!("../../deploy/runa.env");
+    let unit = include_str!("../../deploy/runa.service");
+    let script = include_str!("../../scripts/deploy-oracle.sh");
+    let guide = include_str!("../../docs/DEPLOY.md");
+    for (ours, theirs) in [("MEM_HIGH", "MemoryHigh"), ("MEM_MAX", "MemoryMax")] {
+        let cap = given(unit, theirs);
+        assert_eq!(given(script, ours), cap, "the script's {ours}");
+        for (name, text) in [("runa.env", env), ("DEPLOY.md", guide)] {
+            assert!(text.contains(&format!("{theirs}={cap}")), "{name} does not say {theirs}={cap}");
+        }
+    }
+    for (ours, theirs) in [
+        ("LOG_MB", "RUNA_MAX_TOTAL_LOG_MB"),
+        ("MAX_ROOMS", "RUNA_MAX_ROOMS"),
+        ("MAX_PEERS", "RUNA_MAX_PEERS"),
+        ("MAX_CONNS", "RUNA_MAX_CONNECTIONS"),
+        ("QUEUE_KB", "RUNA_MAX_QUEUE_KB"),
+    ] {
+        assert_eq!(given(script, ours), given(env, theirs), "the script's {ours}");
+    }
+    let mut settings: Vec<_> = as_systemd_reads(env).into_iter().filter(|(k, _)| k.starts_with("RUNA_MAX_")).collect();
+    settings.push(("RUNA_ONION_BIND", "127.0.0.1:0"));
+    let worst = field(&boot(&settings), "worst_case_mib");
+    for (name, text) in [("runa.env", env), ("deploy-oracle.sh", script), ("DEPLOY.md", guide)] {
+        assert!(text.contains(&format!("{worst} MB")), "{name} does not give the shipped worst case, {worst} MB");
+    }
+}

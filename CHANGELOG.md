@@ -542,14 +542,11 @@ under the fixed handover.
   than 64 streams at once. Behind Caddy, where every connection comes from
   Caddy, a client is its forwarded address and what counts is its requests in
   flight. The memory ceiling in `deploy/runa.env`, `docs/DEPLOY.md` and the
-  server's `worst_case_mib` now counts these connections, measured on Linux
-  with the kernel's buffers included, at 416 KB a place. To make room for
-  them under `MemoryHigh=1700M`, the shipped values allow 168 websockets
-  (`RUNA_MAX_CONNECTIONS`) and 42 from one address, where they would
-  otherwise have allowed 200 and 50; the memory ceiling entry below has the
-  whole sum. A box that kept an older `runa.env` needs those two lines
-  changed by hand, and the deploy warns about it. The write limit and the
-  caps shipped first in 0.5.6, with the old sizing.
+  server's `worst_case_mib` now counts these connections at 544 KB a place,
+  from a measurement on Linux with the kernel's buffers included. The memory
+  ceiling entry below has the whole sum, and says what to change on a box that
+  kept an older `runa.env`. The write limit and the caps shipped first in
+  0.5.6, with the old sizing.
 - **One client could be counted as holding fewer connections than it did.**
   Releasing a connection's place and taking a new one for the same address at
   the same moment could lose the new one from the count, so a busy client
@@ -586,25 +583,30 @@ under the fixed handover.
   room had already dropped for a full queue: the replay kept them open and
   kept sending to them until it ran out. A replay now stops as soon as its
   member has left the room, whether or not it is waiting for queue space.
-  The formula now counts the queue after its floor and three frames beside
-  it for each connection: two of unfinished inbound message, and the
-  websocket layer's write buffer, which it empties but never shrinks, so it
-  stays as large as the largest frame the connection has been sent (on the
-  harness, 60 readers each kept 1.03 MiB after one relayed 1 MiB frame).
-  The server prints its own worst case at boot as `worst_case_mib`. The old
-  deploy values come to about 3.6 GB by it, so the shipped ones are now 400
-  MB of history and 168 connections (42 from one address) with a 2048 KB
-  queue. With the records of ended rooms and the HTTP connections, both in
-  entries below, and the kernel's socket buffers in the entry after this one,
-  that is about 1649 MB with the onion service on, under
-  `MemoryHigh=1700M`; a test fails if `runa.env` and the unit's `MemoryHigh`
-  drift apart. The Dockerfile's defaults said they suited a 256 MB container
-  and allowed about 2 GB; they now come to about 504 MB with 44 connections
-  and 48 HTTP places, and a test holds them to the 512 MB container they say
-  they suit. A server set up before
-  this keeps its own `/etc/runa/runa.env` through a redeploy, so its values
-  have to be changed by hand. All three have been in every release since
-  0.2.0-rc.2.
+  The sum itself was also too low in four places, and each now has a test that
+  measures it. The history budget counted only the bytes of each frame, and it
+  now charges 176 bytes more for every entry, for its record and its
+  allocations. The websocket layer's three buffers grow by doubling and never
+  shrink, so one connection's can reach 6 MiB, and each is counted at twice
+  what it may hold. The rate limiters' tables count 40 MB. The threads that
+  read files are now eight at most and count 16 MB, because the server locks
+  its memory and each thread's whole stack is then resident.
+  The server prints its own worst case at boot as `worst_case_mib`, and on
+  Linux it now logs an error if that is over the memory limit it runs under.
+  The values shipped through 0.5.6 come to 5226 MB with the onion service on,
+  so the shipped ones are now 400 MB of history and 168 connections (42 from
+  one address) with a 2048 KB queue. With the records of ended rooms and the
+  HTTP connections, both in their own entries, and the kernel's socket
+  buffers in the entry after this one, that is 2046 MB, under the unit's new
+  `MemoryHigh=2200M` and `MemoryMax=2560M`. Tests fail if the files that state
+  these figures drift apart. The Dockerfile's defaults said they suited a
+  256 MB container and allowed about 2 GB; they now come to 508 MB with 36
+  connections, 96 MB of history and 32 HTTP places, and a test holds them to
+  the 512 MB container they say they suit. **A server set up before this keeps
+  its own `/etc/runa/runa.env` through a redeploy, so three lines there have to
+  be changed by hand:** `RUNA_MAX_TOTAL_LOG_MB=400`, `RUNA_MAX_CONNECTIONS=168`
+  and `RUNA_MAX_CONNS_PER_IP=42`. The deploy warns if they don't fit. All of
+  this has been in every release since 0.2.0-rc.2.
 - **A held connection could fill the box's TCP memory.** While the room's
   sending budget holds a member's message, the server stops reading that
   connection, and Linux let the sender keep filling the connection's receive
@@ -623,9 +625,7 @@ under the fixed handover.
   proxy's own sockets grew the same way, so the deploy now caps the kernel's
   buffer autotuning for every socket on the box at 1 MB, which still moves
   7 MB/s over a 100 ms round trip. The memory ceiling counts both of the
-  kernel's queues for each websocket, so the shipped values are now 168
-  websockets and 42 from one address (about 1649 MB with the onion service),
-  and the Dockerfile's 44 websockets (about 504 MB). The fixed buffers cap a
+  kernel's queues for each websocket. The fixed buffers cap a
   connection at about the buffer divided by the round trip, which is ample
   with the proxy on the same host or in the same region; `docs/DEPLOY.md`
   gives the rule for a proxy farther away.
@@ -756,7 +756,7 @@ under the fixed handover.
   running process, and tickets last ten minutes. So if the server restarted
   twice inside ten minutes, a ticket from the first restart still worked on
   the third process: a room destroyed in between came back, empty, under its
-  old link. With removals, which aren't released yet, someone removed in
+  old link. With removals, which are new in this release, someone removed in
   between could have used their older ticket to bring the room back under the
   passphrase they were removed from, and everyone holding the new one would
   have been refused. Now a ticket from a later restart replaces a room brought

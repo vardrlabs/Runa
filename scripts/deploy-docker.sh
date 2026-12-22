@@ -21,12 +21,18 @@ SSH_USER=${RUNA_SSH_USER:-ubuntu}
 SSH_KEY=${RUNA_SSH_KEY:-$HOME/.ssh/id_ed25519}
 
 # Sizing. Container memory and the RUNA_* ceilings must move together:
-#   peak ~= 25 MB + 1.4 x LOG_MB + CONNECTIONS x (QUEUE_KB + 3 x 1 MiB frame
-#           + 2 x 64 KB kernel receive queue + 2 x 64 KB send queue) + ~32 MB
+#   peak ~= 25 MB + 40 MB rate-limiter tables + 16 MB file threads' stacks
+#           + 1.05 x LOG_MB
+#           + CONNECTIONS x (QUEUE_KB + 4 x (1 MiB frame + 8 KB)
+#                            + 2 x (1 MiB frame + 24 KB)
+#                            + 2 x 64 KB receive buffer + 2 x 64 KB send buffer)
 #           + 160 B x max(64 x ROOMS, 65536) records of ended rooms (~10 MB)
-#           + 544 KB x RUNA_MAX_HTTP_CONNECTIONS HTTP places (48 in the container,
+#           + 544 KB x RUNA_MAX_HTTP_CONNECTIONS HTTP places (32 in the container,
 #             set by the Dockerfile; this script passes no value of its own)
 # The queue is never less than two frames (2048 KB), whatever QUEUE_KB says.
+# These defaults come to 1927 MB. The server prints its own figure at boot as
+# worst_case_mib, and an error if it is over MEM. docs/DEPLOY.md, Sizing,
+# explains the terms.
 MEM=${RUNA_MEM:-2g}
 LOG_MB=${RUNA_LOG_MB:-400}
 MAX_ROOMS=${RUNA_ROOMS:-512}
