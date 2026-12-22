@@ -786,6 +786,10 @@ What it still cannot see:
   characters, and so are letters from another script that only look like
   Latin ones (a Cyrillic a in Pаssw0rd), which NFKC does not fold.
 - Digits that are well known (3141592653) are scored as random digits.
+- Numbers written with punctuation are scored as random characters, although
+  dates and phone numbers are easy to guess. Two dates (12/25/1990 01/02/2003)
+  score 64 bits and one phone number (+1 (212) 555-0147) scores 51, so both
+  pass.
 - For scripts without capitals it knows no words, no names and no keyboard
   rows, only how long a run of letters is. Several everyday words in such a
   script, with spaces between them, pass from about five words of four letters
