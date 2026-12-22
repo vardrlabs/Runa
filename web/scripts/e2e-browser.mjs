@@ -998,8 +998,17 @@ async function main() {
     await typeAtEnd(c, "after-relink ");
     await waitForPreview(a, "after-relink", "evict-a");
     await waitForPreview(b, "after-relink", "evict-b");
+    // Someone sent the newest link sees everything, what was written before
+    // either change included.
+    const sentLink = await makeCopyingPage("evict-later");
+    await gotoPage(sentLink, "evict-later", link2);
+    await waitForPreview(sentLink, "before-evict", "evict-later");
+    await waitForPreview(sentLink, "after-relink", "evict-later");
+    await sentLink.close();
     await restoreNetwork(d);
-    await d.waitForSelector(`text=${goneText}`, { timeout: 30_000 }).catch(async () => {
+    // It keeps its text and goes on asking for about a minute first, in case
+    // the room is only on its way back from a restart.
+    await d.waitForSelector(`text=${goneText}`, { timeout: 100_000 }).catch(async () => {
       const shown = await d.evaluate(() => document.body.innerText.replace(/\s+/g, " ").slice(0, 300));
       throw new Error(`[evict-away] a tab away during the change did not find the room gone: ${shown}`);
     });
