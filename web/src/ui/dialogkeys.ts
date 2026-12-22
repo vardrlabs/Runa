@@ -1,6 +1,14 @@
 import { useEffect, useRef, type RefObject } from "react";
 
-const CAN_FOCUS = "button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href]";
+// Of a group of radio buttons only the chosen one: the arrow keys move in it.
+const CAN_FOCUS =
+  "button:not(:disabled), input:not([type=radio]):not(:disabled), input[type=radio]:checked:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href]";
+
+/// The dialog on top, if any is open. They share one layer, so it is the last
+/// in the document.
+export function topDialog(): HTMLElement | null {
+  return [...document.querySelectorAll<HTMLElement>('[aria-modal="true"]')].pop() ?? null;
+}
 
 /// The keyboard stays in a dialog while it is the one on top: Tab goes round
 /// its controls, and `onEscape`, if there is one, answers Escape.
@@ -15,9 +23,7 @@ export function useDialogKeys(dialog: RefObject<HTMLElement | null>, onEscape?: 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       const el = dialog.current;
-      // Dialogs share one layer, so the last in the document is on top.
-      const open = document.querySelectorAll('[aria-modal="true"]');
-      if (!el || open[open.length - 1] !== el) return;
+      if (!el || topDialog() !== el) return;
       if (e.key === "Escape") {
         escapeRef.current?.();
         return;

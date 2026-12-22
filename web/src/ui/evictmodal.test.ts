@@ -84,6 +84,23 @@ describe("the remove-someone dialog's focus", () => {
   });
 });
 
+describe("Tab in the remove-someone dialog", () => {
+  it("goes round its controls, and stops once at the choice, where the arrow keys take over", () => {
+    render("IDLE");
+    const others = document.createElement("input");
+    others.type = "radio";
+    others.name = "evict-target";
+    document.querySelector('[role="radiogroup"]')!.appendChild(others);
+    const seen: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      act(() => void document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true })));
+      const el = document.activeElement!;
+      seen.push(el instanceof HTMLInputElement ? `choice ${el.checked}` : el.id || el.textContent!);
+    }
+    expect(seen).toEqual(["evict-propose", "choice true", "Cancel", "evict-propose"]);
+  });
+});
+
 describe("the ask dialog while this tab's own request is open (fourth final wave, I2)", () => {
   it("closes without withdrawing, from Close and from Escape, and withdraws only from Withdraw request", () => {
     render("VOTING");

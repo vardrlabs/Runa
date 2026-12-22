@@ -1389,6 +1389,7 @@ function JoinableRoom(props: RoomProps) {
         }
         state={shredLabel}
         failure={shredFailure}
+        returnFocus={focusFallback}
         onCancel={() => {
           shredOpenRef.current = false;
           setShredOpen(false);
@@ -1596,9 +1597,9 @@ function ShredVotePrompt({
   useDialogKeys(ref);
   return (
     <div className="modal-backdrop">
-      <div className="modal" role="alertdialog" aria-modal="true" aria-labelledby="vote-title" ref={ref} tabIndex={-1}>
+      <div className="modal" role="alertdialog" aria-modal="true" aria-labelledby="vote-title" aria-describedby="vote-desc" ref={ref} tabIndex={-1}>
         <h2 id="vote-title" className="micro-label">SHRED REQUESTED BY A PEER</h2>
-        <p>{LIMIT_COPY}</p>
+        <p id="vote-desc">{LIMIT_COPY}</p>
         <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>
           <button onClick={() => onDecide("REJECT")}>Reject</button>
           <button className="danger" onClick={() => onDecide("APPROVE")}>Approve</button>

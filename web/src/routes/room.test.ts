@@ -35,6 +35,7 @@ vi.mock("../session", async (importOriginal) => {
     destroySession: () => {},
     requestShred: async () => void fake.calls.push("requestShred"),
     cancelShred: say("cancelShred"),
+    respondToEviction: async (_id: string, choice: string) => void fake.calls.push(`respondToEviction ${choice}`),
     respondToShred: async (_req: unknown, choice: string) => void fake.calls.push(`respondToShred ${choice}`),
     evictCandidates: async () => [],
     extendExpiry: () => {
@@ -295,6 +296,79 @@ describe("the keyboard in the page's dialogs", () => {
     await click("Reject");
     expect(dialogs()).toEqual(["EXPORT"]);
     expect(focused().getAttribute("aria-labelledby")).toBe("export-title");
+  });
+
+  const linkChange = { id: "v", by: "TIN-HARBOUR", who: null, absent: false };
+  const onPage = () => {
+    const el = document.createElement("textarea");
+    document.body.appendChild(el);
+    el.focus();
+    return el;
+  };
+  const role = () => focused().getAttribute("role");
+
+  it("a request to remove someone or change the link is not answered by whoever is typing when it comes", async () => {
+    await live();
+    const typing = onPage();
+    await act(async () => events().onEvictPrompt!(linkChange));
+    // On Refuse, the next space ended the vote for the whole room.
+    expect(role()).toBe("alertdialog");
+    await press("Escape");
+    expect(dialogs()).toHaveLength(1);
+    const seen: (string | null)[] = [];
+    for (let i = 0; i < 5; i++) {
+      expect(await press("Tab")).toBe(false);
+      seen.push(focused().textContent);
+    }
+    expect(seen).toEqual(["Refuse", "Agree", "Remove someone", "Change link", "Refuse"]);
+    await act(async () => document.getElementById("evict-reject")!.click());
+    expect(fake.calls).toEqual(["respondToEviction REJECT"]);
+    expect(focused()).toBe(typing);
+  });
+
+  it("Escape in a request on top does not withdraw this tab's own shred under it", async () => {
+    await live();
+    button("Shred")!.focus();
+    const opener = focused();
+    await click("Shred");
+    expect(dialogs()).toEqual(["SHRED"]);
+    expect(role()).toBe("alertdialog");
+    await act(async () => events().onShredState("VOTING"));
+    await act(async () => events().onEvictPrompt!(linkChange));
+    expect(dialogs()).toHaveLength(2);
+    await press("Escape");
+    expect(dialogs()).toHaveLength(2);
+    expect(fake.calls).toEqual([]);
+    // Answered, the dialog under it has the keys again, and gives them back.
+    await act(async () => document.getElementById("evict-approve")!.click());
+    expect(dialogs()).toEqual(["SHRED"]);
+    expect(focused().getAttribute("aria-labelledby")).toBe("shred-title");
+    await press("Escape");
+    expect(fake.calls).toEqual(["respondToEviction APPROVE", "cancelShred"]);
+    expect(focused()).toBe(opener);
+  });
+
+  it("a dialog that opens under another does not take the keys from it, and gets them when that closes", async () => {
+    await live();
+    const typing = onPage();
+    await act(async () => events().onShredPrompt(request));
+    await act(async () => events().onEvictPrompt!(linkChange));
+    expect(focused().getAttribute("aria-labelledby")).toBe("vote-title");
+    await click("Reject");
+    expect(focused().getAttribute("aria-labelledby")).toBe("evict-vote-title");
+    await act(async () => document.getElementById("evict-reject")!.click());
+    expect(focused()).toBe(typing);
+  });
+
+  it("says in every request and in the shred dialog what it is about, for a screen reader too", async () => {
+    const described = () =>
+      (focused().getAttribute("aria-describedby") ?? "").split(" ").map((id) => document.getElementById(id)?.textContent ?? "").join(" ");
+    await live();
+    await click("Shred");
+    expect(described()).toMatch(/You are the only one here.*it can take up to a minute/);
+    await press("Escape");
+    await act(async () => events().onShredPrompt(request));
+    expect(described()).toMatch(/destroys the shared copy/);
   });
 
   it("says why a shred failed in the dialog again, once the request is off the screen", async () => {
