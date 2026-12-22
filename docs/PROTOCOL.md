@@ -659,8 +659,12 @@ members had shredded.
   id, name, creation time, TTL and extension, KDF parameters and salt,
   verifier and config blob, with an expiry ten minutes on.
 - Issued at the very end, not with the warning, so a room shredded during the
-  countdown leaves nobody holding a way back. Nothing is written to disk: the
-  key is configuration, and the tickets live in members' tabs.
+  countdown leaves nobody holding a way back. That includes one shredded while
+  the tickets are going out: its members are handed none, and one whose PURGE
+  is still queued behind a backlog is sent that in place of the ticket. The
+  one gap is a member who was written their ticket a moment before the last
+  ack landed. Nothing is written to disk: the key is configuration, and the
+  tickets live in members' tabs.
 - From the moment the tickets start going out, the stopping process takes
   nobody in. A new socket is closed with 1012 before anything on it is read,
   the same for every room id, and a JOIN for a room whose ticket has been

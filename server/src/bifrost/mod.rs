@@ -390,7 +390,8 @@ enum Wrote {
 /// member's only copy of the room's new link, which nobody sends again, and
 /// it goes ahead of the ticket anyway (`run_connection`). Given up here it
 /// was lost whenever the ticket was already in: the socket had then never
-/// been offered the frame (Mythos audit, MR-2).
+/// been offered the frame (Mythos audit, MR-2). Nor is a PURGE, which goes
+/// instead of the ticket.
 async fn write_frame<S>(
     sink: &mut S,
     frame: Bytes,
@@ -402,7 +403,7 @@ async fn write_frame<S>(
 where
     S: futures_util::Sink<Message> + Unpin,
 {
-    let keep = frame.get(3) == Some(&FT_EVICT_COMMIT);
+    let keep = matches!(frame.get(3), Some(&(FT_EVICT_COMMIT | FT_PURGE)));
     let send = timeout(limit, sink.send(Message::Binary(frame)));
     let result = if closing {
         send.await
@@ -852,16 +853,24 @@ async fn run_connection(
             // since the request came after it and holds further steps, and
             // one after it can be handed over again in the next process. All
             // of it shares the one write limit the ticket had.
+            //
+            // And a PURGE still queued goes instead of the ticket: the room
+            // was shredded after its ticket was issued, and the ticket would
+            // bring it back on a process that never heard of the shred.
             () = ticket_slot.handed() => {
                 let mut last_frames = Vec::new();
+                let mut purge = None;
                 while let Ok(queued) = rx.try_recv() {
                     queue_meter.release(queued.len());
-                    if queued.get(3) == Some(&FT_EVICT_COMMIT) {
-                        last_frames.push(queued);
+                    match queued.get(3) {
+                        Some(&FT_EVICT_COMMIT) => last_frames.push(queued),
+                        Some(&FT_PURGE) => purge = Some(queued),
+                        _ => {}
                     }
                 }
-                if let Some(ticket) = ticket_slot.take() {
-                    last_frames.push(ticket);
+                let purged = purge.is_some();
+                if let Some(last) = purge.or_else(|| ticket_slot.take()) {
+                    last_frames.push(last);
                     let send_all = async {
                         for frame in last_frames {
                             sink.send(Message::Binary(frame)).await?;
@@ -869,6 +878,7 @@ async fn run_connection(
                         Ok::<_, axum::Error>(())
                     };
                     match timeout(write_limit, send_all).await {
+                        Ok(Ok(())) if purged => conn_ok = Err(WireCode::Purged),
                         Ok(Ok(())) => {
                             ticket_slot.mark_written();
                             conn_ok = Err(WireCode::ServiceRestart);
@@ -2028,13 +2038,14 @@ mod preempted_write_tests {
     /// The ticket was already in when the writer took the frame off the
     /// queue: the write was given up before the socket had been offered the
     /// frame, so the frame was gone. An edit may go that way, since the
-    /// member sends its whole copy again. A commit may not.
+    /// member sends its whole copy again. A commit may not, and nor may a
+    /// PURGE, or the ticket would go out for a shredded room.
     #[tokio::test]
     async fn a_commit_taken_off_the_queue_as_the_ticket_arrives_is_still_written() {
         let (tx, _rx) = mpsc::channel(4);
         let peer = PeerTx::new(tx, 1 << 20);
         assert!(!peer.hand_ticket(Bytes::from_static(b"ticket"), Duration::ZERO).await);
-        for (ft, kept) in [(FT_DOC_UPDATE, false), (FT_EVICT_COMMIT, true)] {
+        for (ft, kept) in [(FT_DOC_UPDATE, false), (FT_EVICT_COMMIT, true), (FT_PURGE, true)] {
             let mut written = Vec::new();
             let mut sink = std::pin::pin!(futures_util::sink::unfold(&mut written, |w, m: Message| async move {
                 w.push(m);

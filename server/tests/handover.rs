@@ -971,6 +971,45 @@ async fn a_member_behind_a_backlog_gets_its_ticket_ahead_of_it() {
     let _ = next_of(&mut insider, 0x16).await;
 }
 
+/// A room shredded in the last moments of a countdown, with a member too far
+/// behind to have been told: its writer finds the PURGE in the queue and the
+/// ticket in its hand. The PURGE goes and the ticket does not, or that member
+/// could bring the shredded room back on the next process.
+#[tokio::test]
+async fn a_member_behind_a_backlog_is_told_of_a_shred_and_not_handed_its_ticket() {
+    let (server, state) = spawn(config(Some(KEY))).await;
+    let k = create_room(&server, json!({ "kind": "idle-peers", "secs": 3600 })).await;
+    let (mut insider, _) = joined(&server, &k, 1, json!({})).await;
+    let (mut slow, ack) = joined(&server, &k, 2, json!({})).await;
+    let chunk = vec![7u8; 200 * 1024];
+    for _ in 0..15 {
+        insider.send(update(&k.room, &chunk)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let id: [u8; 16] = hex::decode(&k.room).unwrap().try_into().unwrap();
+    let room = state.rooms.get(&id).unwrap();
+    let slow_id = B64.decode(ack["peer_id"].as_str().unwrap()).unwrap();
+    let tx = room.peers.lock().unwrap().iter().find(|p| p.peer_id[..] == slow_id[..]).unwrap().tx.clone();
+    assert!(runa_server::surtr::purge(&state.rooms, &id, "shred-consensus").await);
+    let ticket = runa_server::bifrost::restart_ticket(id, "a ticket");
+    let handing = tokio::spawn(async move { tx.hand_ticket(ticket, Duration::from_secs(2)).await });
+
+    let mut seen = Vec::new();
+    let closed = loop {
+        match tokio::time::timeout(Duration::from_secs(10), slow.next()).await.expect("not closed") {
+            Some(Ok(Message::Binary(f))) => seen.push(f[3]),
+            Some(Ok(Message::Close(c))) => break c.map(|c| u16::from(c.code)),
+            Some(Ok(_)) => {}
+            _ => break None,
+        }
+    };
+    assert!(seen.iter().filter(|f| **f == 0x03).count() < 15, "there was no backlog, so nothing was tested");
+    assert!(!seen.contains(&0x16), "a ticket for a shredded room was handed out");
+    assert_eq!(seen.last(), Some(&0x13), "the member was not told of the shred");
+    assert_eq!(closed, Some(4010));
+    assert!(!handing.await.unwrap(), "the ticket counted as written");
+}
+
 // ── Squatting a name at a restart ───────────────────────────────────────────
 
 async fn create_named_status(server: &str, name: &str) -> (u16, Value) {
