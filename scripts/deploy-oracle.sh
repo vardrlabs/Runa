@@ -282,57 +282,10 @@ $SSH "MEM_MAX=$MEM_MAX MEM_HIGH=$MEM_HIGH LOG_MB=$LOG_MB MAX_ROOMS=$MAX_ROOMS \
     echo "installed /etc/runa/runa.env (log=${LOG_MB}MB conns=$MAX_CONNS)"
   else
     echo "kept existing /etc/runa/runa.env — edit it by hand to resize"
-    # The worst case the kept values allow, by the closed form in DEPLOY.md
-    # (Config::worst_case_bytes), against the MemoryHigh this deploy installs.
-    # A file from an older deploy can allow far more than the unit's cap.
-    awk -F= -v high="$MEM_HIGH" -v onion="$ONION" '
-      # A quoted value is a string after gsub, and awk compares strings as
-      # text ("128" < "8"), so +0 makes each one a number again.
-      { v = $2; gsub(/["\047]/, "", v); v = v + 0 }
-      /^RUNA_MAX_TOTAL_LOG_MB=/ { log_mb = v }
-      /^RUNA_MAX_CONNECTIONS=/  { conns = v }
-      /^RUNA_MAX_ROOMS=/        { rooms = v }
-      /^RUNA_MAX_QUEUE_KB=/     { queue = v }
-      /^RUNA_MAX_FRAME=/        { frame = v }
-      /^RUNA_MAX_HTTP_CONNECTIONS=/ { http = v }
-      /^RUNA_SOCKET_RCVBUF_KB=/ { rcv = v }
-      /^RUNA_SOCKET_SNDBUF_KB=/ { snd = v }
-      /^RUNA_ONION_BIND=/       { if (v != "") listeners = 2 }
-      END {
-        if (log_mb == "") log_mb = 512
-        if (conns == "")  conns = 1024
-        if (rooms == "")  rooms = 512
-        if (queue == "")  queue = 4096
-        if (frame == "")  frame = 1048576
-        if (http == "")   http = 128
-        if (http < 8)     http = 8
-        if (rcv == "")    rcv = 64
-        if (rcv < 16)     rcv = 16
-        if (rcv > 4096)   rcv = 4096
-        if (snd == "")    snd = 64
-        if (snd < 16)     snd = 16
-        if (snd > 4096)   snd = 4096
-        if (listeners == "") listeners = (onion == "1") ? 2 : 1
-        fk = frame / 1024
-        if (queue < 2 * fk) queue = 2 * fk
-        tombs = 64 * rooms
-        if (tombs < 65536) tombs = 65536
-        kq = 2 * rcv + 2 * snd
-        http_kb = 544 + (kq > 256 ? kq - 256 : 0)
-        http_mb = listeners * http * http_kb / 1024
-        worst = 57 + 1.4 * log_mb + conns * (queue + 3 * (fk + 8) + kq) / 1024 + tombs * 160 / 1048576 + http_mb
-        n = substr(high, 1, length(high) - 1) + 0
-        if (substr(high, length(high)) == "G") n *= 1024
-        printf "  kept values allow about %d MiB at worst; MemoryHigh is %s\n", worst, high
-        if (worst > n) {
-          print  "  ************************************************************"
-          print  "  WARNING: /etc/runa/runa.env allows more memory than MemoryHigh."
-          print  "  Lower RUNA_MAX_CONNECTIONS or RUNA_MAX_TOTAL_LOG_MB there (see"
-          print  "  deploy/runa.env), restart, and check worst_case_mib in the"
-          print  "  server log: sudo journalctl -u runa | grep worst_case_mib"
-          print  "  ************************************************************"
-        }
-      }' /etc/runa/runa.env
+    # A file from an older deploy can allow far more memory than the unit
+    # this deploy installs lets the server have. The same sum as the server's
+    # own worst_case_mib (server/tests/settings.rs holds the two together).
+    awk -v high="$MEM_HIGH" -v onion="$ONION" -f ~/runa/scripts/sizing.awk /etc/runa/runa.env
   fi
   # The cgroup caps live in the unit, which is always rewritten, so they
   # follow the sizing the deploy was invoked with.
