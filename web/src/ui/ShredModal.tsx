@@ -22,6 +22,16 @@ export interface ShredModalProps {
 const LIMIT_COPY =
   "This destroys the shared copy and the keys. It cannot reach copies other people already made.";
 
+/// When the server's own copy goes. It waits for someone who left a moment
+/// before the vote ended, and treats everyone as having just left when it has
+/// restarted, so that nobody can shred a room behind the back of a member
+/// whose connection dropped (PROTOCOL.md, amendment A). A reload counts as
+/// leaving. Whoever opens the link during the wait never saw the vote, and the
+/// room then stays: someone checking that it is really gone would bring about
+/// the opposite, so it is said before they confirm.
+const SERVER_COPY =
+  "The server normally destroys its encrypted copy at once. If anyone left or reconnected in the last 30 seconds, this tab included, or the server has just restarted, it can take up to a minute, and opening the link again in that time can keep the room.";
+
 export function ShredModal(props: ShredModalProps) {
   const { open } = props;
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -82,7 +92,10 @@ export function ShredModal(props: ShredModalProps) {
         {props.failure ? (
           <p className="error-text" role="alert">{props.failure}</p>
         ) : props.state === "IDLE" ? (
-          <p className="hint">{whoDecides(props.peerCount)}</p>
+          <>
+            <p className="hint">{whoDecides(props.peerCount)}</p>
+            <p className="hint">{SERVER_COPY}</p>
+          </>
         ) : (
           <p className="hint">
             Any one person can block this.
@@ -109,7 +122,7 @@ export function ShredModal(props: ShredModalProps) {
 /// the sentence says that a second tab is a second person.
 function whoDecides(peerCount: number): string {
   if (peerCount <= 1) {
-    return "You are the only one here, so the room is destroyed as soon as you confirm.";
+    return "You are the only one here, so nobody else has to agree.";
   }
   return `Every one of the ${peerCount} people connected right now has to agree, and any one of them can say no. Each open tab counts as one person.`;
 }

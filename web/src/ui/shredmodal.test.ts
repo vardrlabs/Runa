@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
@@ -49,7 +50,29 @@ describe("the shred dialog", () => {
 
   it("says plainly when the person asking is alone", () => {
     render(1);
-    expect(dialog().textContent).toContain("You are the only one here");
+    expect(dialog().textContent).toContain("You are the only one here, so nobody else has to agree.");
+  });
+
+  it("does not promise that the server's copy is gone at once, and says what can keep it", () => {
+    // The server waits when someone has just left or it has just restarted.
+    // Someone alone who reloaded, shredded and opened the link again to check
+    // was let in, and their looking is what kept the room.
+    for (const people of [1, 3]) {
+      render(people);
+      const said = dialog().textContent!;
+      expect(said).not.toMatch(/as soon as you confirm/);
+      expect(said).toContain("If anyone left or reconnected in the last 30 seconds, this tab included, or the server has just restarted, it can take up to a minute");
+      expect(said).toContain("opening the link again in that time can keep the room");
+      act(() => root!.unmount());
+      root = null;
+      document.body.innerHTML = "";
+    }
+  });
+
+  it("is not contradicted by the page that comes after", () => {
+    const gone = readFileSync("gone.html", "utf8").replace(/<!--[\s\S]*?-->/g, "").replace(/\s+/g, " ");
+    expect(gone).toContain("the server can take up to a minute to destroy its encrypted copy, and opening the link again in that time can keep the room");
+    expect(gone).not.toContain("\u2014");
   });
 
   it("confirms without a policy", () => {
@@ -59,10 +82,10 @@ describe("the shred dialog", () => {
     expect(calls).toEqual(["confirm with 0"]);
   });
 
-  it("says why the last try shredded nothing, and no longer promises that confirming destroys the room", () => {
+  it("says why the last try shredded nothing, and leaves out what confirming would do", () => {
     render(1, "IDLE", "This tab isn't connected.");
     expect(dialog().querySelector('[role="alert"]')?.textContent).toBe("This tab isn't connected.");
-    expect(dialog().textContent).not.toContain("destroyed as soon as you confirm");
+    expect(dialog().textContent).not.toContain("The server normally destroys");
   });
 
   it("does not say that nobody answered when a vote runs out, since some may have", () => {

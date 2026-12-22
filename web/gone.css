@@ -46,3 +46,4 @@ body.void {
   font-family: ui-monospace, Menlo, monospace;
   font-size: 13px;
 }
+.tombstone .meta + .meta { margin-top: 14px; }

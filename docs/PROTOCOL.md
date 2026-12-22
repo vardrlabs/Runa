@@ -432,7 +432,9 @@ and gone to wipe by then and send nothing more, so the server settles the set
 itself when the wait is over. A member who left and does not come back delays
 an honest purge by up to 30 seconds; one who comes back has to ack, which an
 honest client that never saw the vote does not, so the purge then does not
-happen. A JOIN that presented the room's key and was refused because the room
+happen. The same goes for someone who voted, wiped, and opens the link again
+during the wait to see whether the room is gone: their new tab never saw the
+vote, and the room stays. The shred dialog and the tombstone page say so. A JOIN that presented the room's key and was refused because the room
 is full (4003) while such a departure's 30 seconds are running starts them
 again, so filling the room's own slots does not keep a member out past the
 wait: pushing a member out is itself a departure, the server closes the
