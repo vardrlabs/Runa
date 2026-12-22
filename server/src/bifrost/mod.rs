@@ -1412,7 +1412,10 @@ async fn process_frame(
             // Signatures are checked outside the room's locks, against the
             // keys the voters joined with. `commit_eviction` then checks
             // everything again under the locks, the root among it, and that
-            // every voter is still connected with that key.
+            // every voter is still connected with that key, so the room may
+            // move while the checks give way to other tasks: 32 of them in
+            // one go held a worker for a few milliseconds, and a small
+            // server has only one or two.
             for (v, (_, key)) in clear.votes.iter().zip(&voters) {
                 // The statement names the target's peer id and key digest
                 // exactly as the clear part gives them; the room then treats
@@ -1429,6 +1432,7 @@ async fn process_frame(
                 if !evict::verify_vote(key, &msg, &v.sig) {
                     return Ok(());
                 }
+                tokio::task::yield_now().await;
             }
             let reroot = ReRoot {
                 at_epoch: header.epoch,
@@ -1441,7 +1445,7 @@ async fn process_frame(
             };
             match room.commit_eviction(
                 &reroot,
-                now,
+                std::time::Instant::now(),
                 &frame_bytes,
                 sender,
                 &error_frame(room.id, WireCode::Evicted),
@@ -2007,6 +2011,59 @@ mod closing_sender_tests {
         assert!(checked >= 64, "the burst pays for 64 frames, {checked} were checked");
         assert!(checked < 100, "{checked} signatures were checked for 200 frames");
         assert_eq!(r.epoch(), 0);
+    }
+
+    /// A full commit asks for 32 signature checks, a few milliseconds of
+    /// work. Done in one go it held the worker for all of it, and the
+    /// machines this runs on have one or two. Between checks everything else
+    /// that is ready gets its turn.
+    #[tokio::test]
+    async fn a_commits_signature_checks_let_other_tasks_run_between_them() {
+        use ed25519_dalek::Signer as _;
+        let s = state();
+        let r = room();
+        let keys: Vec<_> = (1..=evict::MAX_VOTES as u8).map(|n| ed25519_dalek::SigningKey::from_bytes(&[n; 32])).collect();
+        let mut rxs = Vec::new();
+        let voters: Vec<[u8; 16]> = keys
+            .iter()
+            .map(|k| {
+                let (tx, rx) = mpsc::channel(64);
+                rxs.push(rx);
+                let kx = Some(PeerKx { pubkey: vec![4u8; 65], sig: vec![1u8; 64] });
+                r.add_peer(Some(k.verifying_key().to_bytes().to_vec()), kx, PeerTx::new(tx, 1 << 20)).unwrap().peer_id
+            })
+            .collect();
+        r.note_evict_request(voters[0]);
+        for v in &voters {
+            r.note_evict_vote(*v);
+        }
+        let new_verifier = hash_auth_key(&[0x22; 32]);
+        let votes = keys
+            .iter()
+            .zip(&voters)
+            .map(|(k, v)| evict::Vote { voter: *v, sig: k.sign(&evict::statement(&ROOM, &[9; 16], 0, None, v, &new_verifier)).to_bytes() })
+            .collect();
+        let clear =
+            evict::CommitClear { request_id: [9; 16], target: None, new_verifier, new_salt: [3; 16], config_blob: b"", votes, tail: &[] };
+        let mut body = evict::encode_clear(&clear);
+        body.extend_from_slice(b"tail");
+
+        // What another task on the same worker sees of the checks' progress.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let other = tokio::spawn({
+            let (r, seen) = (r.clone(), seen.clone());
+            async move {
+                loop {
+                    seen.lock().unwrap().insert(r.vote_checks());
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        process(&s, &r, voters[0], &frame(FT_EVICT_COMMIT, 0, &body)).await;
+        other.abort();
+        assert_eq!((r.vote_checks(), r.epoch()), (32, 1), "the commit was checked and applied");
+        let turns = seen.lock().unwrap().iter().filter(|n| (1..32).contains(*n)).count();
+        assert!(turns >= 30, "another task ran {turns} times between the 32 checks");
     }
 
     #[tokio::test]
