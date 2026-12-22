@@ -751,6 +751,18 @@ members had shredded.
   wall clock that steps back while a tombstone is alive therefore cannot let
   a ticket outlive it. Before the second restart audit (December 2026) a step
   back of more than about four minutes could.
+- For its first 60 seconds a room brought back by a ticket takes no removal
+  and no link change (amendment K). An EVICT_REQUEST in that time is neither
+  recorded nor relayed, so it opens no vote and holds no key change, and every
+  EVICT_COMMIT is dropped. Members' pages come back within about 20 seconds of
+  the process being up, so by the end of the minute whoever holds a newer
+  ticket has had time to present it. Before the audit of December 2026 (MR-1)
+  someone removed from the room could present the ticket they had kept, join
+  alone, and change the link on their own vote. The server then issued a
+  ticket for their copy of the room (below) that ranked above the one the
+  members who stayed held, so theirs got 200 instead of replacing the room,
+  and their key was refused. The minute is the one that shared names are held
+  for, and it starts again when a newer ticket replaces the room.
 - A process keeps a tombstone for 15 minutes, longer than any ticket it could
   refuse can still be presented (ten minutes from `issued`, which may be up to
   a minute ahead), and then drops it. Live rooms and tombstones together are
@@ -1038,7 +1050,10 @@ never stored. When an EVICT_REQUEST passes through, the server records, for
 its sender, the time and the join sequence number the next peer would get. It
 cannot read the request, so
 the record is that sender's most recent request; one sender's request never
-replaces another's. A record counts for 150 seconds. A step leaves these
+replaces another's. In the first 60 seconds after a restart ticket brings a
+room back it records and relays no request (amendment I). The proposer's page
+is not told: its vote runs out as unanswered, or, when nobody else had to
+approve, its commit is not echoed. A record counts for 150 seconds. A step leaves these
 records as they are, and a re-root clears them all.
 
 *The hold.* An EVICT_REQUEST from a connected sender also holds key changes in
@@ -1185,7 +1200,8 @@ anything else it refuses a clear part that names a target peer but no key
 digest, or a digest but no peer, a verifier whose bytes are all the same, as at
 room creation, and a config larger than a new room's. In one step with the
 room's epoch and peer list locked, the same lock as an EPOCH_KEY step, it then
-makes every check that needs no signature: the header epoch equals the room's
+makes every check that needs no signature: the room was not brought back by a
+restart ticket less than 60 seconds ago; the header epoch equals the room's
 current epoch; the new verifier differs from the room's current one, since a
 commit always makes a new way in and one that kept the old link would let
 whoever it shut out come back under that link; the sender is one of the voters; a request from the sender was

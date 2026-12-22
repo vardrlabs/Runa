@@ -1324,9 +1324,16 @@ async fn process_frame(
             // Before relaying, as for SHRED_REQUEST: who could see this
             // request is the cohort its sender's commit is counted against,
             // and the request holds key changes in the room. A cancel from
-            // the same sender ends that hold.
+            // the same sender ends that hold. A request the room takes no
+            // note of (a restart brought it back less than a minute ago) is
+            // not relayed either: its commit would be refused, so nobody is
+            // asked to vote on it.
             match header.frame_type {
-                FT_EVICT_REQUEST => room.note_evict_request(sender),
+                FT_EVICT_REQUEST => {
+                    if !room.note_evict_request(sender) {
+                        return Ok(());
+                    }
+                }
                 FT_EVICT_CANCEL => room.note_evict_cancel(sender),
                 _ => {}
             }

@@ -1149,6 +1149,9 @@ fn ticket_body(ticket: &str) -> Value {
 /// handed a ticket for the room's new state as the commit lands, so the
 /// newest ticket is theirs, and a ticket the room itself handed out does not
 /// replace it while it is live.
+///
+/// The removal comes after the room's first minute, in which it takes none
+/// (MR-1, below), so this test waits that minute out for real.
 #[tokio::test]
 async fn after_a_removal_in_a_carried_over_room_the_members_who_stayed_hold_the_newest_ticket() {
     let room_id = rand16();
@@ -1157,6 +1160,7 @@ async fn after_a_removal_in_a_carried_over_room_the_members_who_stayed_hold_the_
     let t0 = earlier_ticket(room_id, &old_auth, 30);
     let (p2, p2_state) = spawn_with_state(keyed()).await;
     assert_eq!(restore(&p2, &t0).await, 201);
+    let back_at = tokio::time::Instant::now();
     let k = Keys::new(&room_hex, old_auth);
     let mut a = join(&p2, &k, Signer::ed()).await;
     let mut b = join(&p2, &k, Signer::ed()).await;
@@ -1164,6 +1168,14 @@ async fn after_a_removal_in_a_carried_over_room_the_members_who_stayed_hold_the_
 
     let c = Commit::new(0, named(&gone));
     let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
+    propose_and_commit(&k, &mut a, 0, &body).await;
+    assert!(frames_of(&mut b.ws, 0x24, 400).await.is_empty(), "a request was relayed in the room's first minute");
+    assert!(frames_of(&mut a.ws, 0x23, 50).await.is_empty(), "a commit was applied in the room's first minute");
+    tokio::time::sleep_until(back_at + Duration::from_millis(60_500)).await;
+    // The commit alone does not do: the request made in that minute opened
+    // nothing.
+    a.ws.send(frame(&k.hex, 0x23, 0, &body)).await.unwrap();
+    assert!(frames_of(&mut a.ws, 0x23, 400).await.is_empty(), "a request made in the first minute counted after it");
     propose_and_commit(&k, &mut a, 0, &body).await;
     next_ft(&mut a.ws, 0x23).await;
     let to_a = next_ft(&mut a.ws, 0x16).await;
@@ -1223,6 +1235,37 @@ async fn after_a_removal_in_a_carried_over_room_the_members_who_stayed_hold_the_
     for t in [&t0, &m, &m2] {
         assert_eq!(restore(&p2, t).await, 410);
     }
+}
+
+/// Mythos audit MR-1. Someone removed from a room keeps the ticket from the
+/// restart before. On the next process they presented it first, joined the
+/// room it brought back, and changed its link on their own vote, being the
+/// only one there. That commit made the server issue a ticket for their fork
+/// at its own clock, above every ticket the members who stayed held, so
+/// theirs no longer replaced it: their key was refused and their pages said
+/// the room was gone. A room a ticket brought back takes no removal and no
+/// link change in its first minute, so the members' newer ticket still wins.
+#[tokio::test]
+async fn a_removed_person_cannot_make_the_room_their_old_ticket_brings_back_outrank_the_members_ticket() {
+    let room_id = rand16();
+    let room_hex = hex::encode(room_id);
+    let (old_auth, new_auth) = (rand32(), rand32());
+    let removed = earlier_ticket(room_id, &old_auth, 120);
+    let stayed = earlier_ticket(room_id, &new_auth, 30);
+    let (s, state) = spawn_with_state(keyed()).await;
+    assert_eq!(restore(&s, &removed).await, 201);
+    let k = Keys::new(&room_hex, old_auth);
+    let mut m = join(&s, &k, Signer::ed()).await;
+    let c = Commit::new(0, None);
+    let body = c.body(&k.id, &[(&m.key, m.id)], false);
+    propose_and_commit(&k, &mut m, 0, &body).await;
+    assert!(frames_of(&mut m.ws, 0x16, 400).await.is_empty(), "the removed person was handed a ticket for their fork");
+    assert_eq!(state.rooms.get(&room_id).unwrap().epoch(), 0, "the removed person changed the link alone");
+
+    assert_eq!(restore(&s, &stayed).await, 201, "the members' newer ticket no longer replaces the room");
+    assert_eq!(close_code(&mut m.ws).await, 1012);
+    assert_eq!(try_join(&s, &room_hex, old_auth).await.unwrap_err(), 4001);
+    assert!(try_join(&s, &room_hex, new_auth).await.is_ok(), "a member who stayed is let back in");
 }
 
 /// A room made in this process has no earlier ticket anyone could hold, so a

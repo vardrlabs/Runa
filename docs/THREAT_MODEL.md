@@ -484,6 +484,10 @@ What that buys, exactly:
   can be the one it receives.
 - **In a room of two, either person can remove the other.** Whichever change
   reaches the server first wins.
+- **Nobody can be removed in the first minute after a restart**, and the link
+  cannot change then either, so that whoever happens to be back first cannot
+  decide for the members still on their way. Ask again once the minute is
+  over.
 - **The room's fingerprint changes.** Anyone who compared it before should
   compare the new one.
 
@@ -810,7 +814,16 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   brought the room back under their old passphrase for the room's whole life,
   and members who missed the removal, who still hold only the old link, were
   let in and their pages sent the room their whole copy, which the removed
-  person could read. What remains is the time between the removed person
+  person could read. The removed person could also present their old ticket
+  first, join alone and change the link on their own vote, which made the
+  server hand them a ticket newer than everyone else's (audit MR-1, December
+  2026). A room brought back by a ticket now takes no removal and no link
+  change for its first minute, so a member who stayed and is back within it
+  still replaces the room. The cost is that nobody can remove anyone or change
+  the link in the first minute after a restart. A request made then reaches
+  nobody, and the page of the person who asked says only that not everyone
+  answered or that the server did not take the change. What remains is the
+  time between the removed person
   presenting their old ticket on the next process and the first member who
   stayed presenting theirs. A page presents its ticket on its next reconnect,
   and pages back off up to 15 seconds (plus jitter) while the server is down,
@@ -820,8 +833,11 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   reconnects in that time joins the removed person's room, and their page
   sends it everything it has, which the removed person can read until the
   newer ticket replaces the room (in that run, 6 of 12 times). If no member
-  who stayed reconnects within ten minutes of the change, the removed
-  person's room stands under the old way in, and the others need a new room.
+  who stayed is back within a minute of the removed person bringing the room
+  back, the removed person, alone in it, can change its link, and from then on
+  their room outranks everyone else's ticket. The others need a new room, as
+  they do if nobody who stayed reconnects within ten minutes of the change and
+  the removed person's room stands under the old way in.
   If that room is still standing when the server stops a third time,
   the removed person is handed a ticket from that stop, newer than everyone
   else's, and theirs wins from then on; that takes three restarts inside ten

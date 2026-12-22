@@ -571,6 +571,17 @@ struct Epochs {
     /// neither a step nor a commit may move them: the room the ticket brings
     /// back must still open with the key its members hold.
     handed_over: bool,
+    /// Until when a room a restart ticket brought back takes no removal and
+    /// no link change (`CARRY_OVER_WINDOW`). None for a room made here.
+    carried_over_until: Option<Instant>,
+}
+
+impl Epochs {
+    /// Whether the room is still in the first minute after a ticket brought
+    /// it back.
+    fn carrying_over(&self, now: Instant) -> bool {
+        self.carried_over_until.is_some_and(|until| now < until)
+    }
 }
 
 /// How long a recorded EVICT_REQUEST decides a commit's cohort: the longest
@@ -949,7 +960,12 @@ const SHRED_DEPARTURE_GRACE: Duration = Duration::from_secs(30);
 ///
 /// Until it is over the first member back is not taken for the whole room:
 /// it counts as a departure that is still happening, so a shred waits for the
-/// end of it and then needs everyone connected (Mythos audit, MP-2). A shared
+/// end of it and then needs everyone connected (Mythos audit, MP-2), and the
+/// room takes no removal and no link change (MR-1). Someone removed before
+/// the restart can bring the room back first, from an older ticket. Alone in
+/// it they were everyone their own link change had to ask, and the ticket
+/// that change issues ranked above the one the members who stayed hold, so
+/// the members' ticket no longer replaced the room. A shared
 /// room's name is held for the same minute, for the same members and the same
 /// reason (`NAME_HOLD_AFTER_BOOT`).
 pub const CARRY_OVER_WINDOW: Duration = Duration::from_secs(60);
@@ -987,6 +1003,9 @@ fn check_commit(
 ) -> Result<(), Refusal> {
     if epochs.handed_over {
         return Err(Refusal::HandedOver);
+    }
+    if epochs.carrying_over(now) {
+        return Err(Refusal::CarriedOver);
     }
     if epochs.state.epoch() != header_epoch {
         return Err(Refusal::WrongEpoch);
@@ -1144,6 +1163,7 @@ impl Room {
                 evict_opened: std::collections::HashMap::new(),
                 step_holds: std::collections::HashMap::new(),
                 handed_over: false,
+                carried_over_until: None,
             }),
             ttl_extension_secs: AtomicU64::new(0),
             log_id: {
@@ -1279,15 +1299,22 @@ impl Room {
     }
 
     /// An EVICT_REQUEST from `sender` is being relayed (amendment K). Remember
-    /// who could have seen it: everyone who joined before now.
-    pub fn note_evict_request(&self, sender: [u8; 16]) {
-        self.note_evict_request_at(sender, clock());
+    /// who could have seen it: everyone who joined before now. False if the
+    /// request opens nothing and is not to be relayed: its sender is gone, or
+    /// a restart ticket brought the room back less than `CARRY_OVER_WINDOW`
+    /// ago. In that time the server would refuse its commit, so nobody is
+    /// asked to vote on it.
+    pub fn note_evict_request(&self, sender: [u8; 16]) -> bool {
+        self.note_evict_request_at(sender, clock())
     }
 
-    fn note_evict_request_at(&self, sender: [u8; 16], now: Instant) {
+    fn note_evict_request_at(&self, sender: [u8; 16], now: Instant) -> bool {
         // `next_seq` moves only inside `admit`, under this same lock, so every
         // peer is either counted here or joined after.
         let mut epochs = self.epochs.lock().unwrap();
+        if epochs.carrying_over(now) {
+            return false;
+        }
         let seq = self.next_seq.load(Ordering::SeqCst);
         // A commit counts only a request from its sender's own connection,
         // and that connection is in the list until it closes, so a record of
@@ -1306,7 +1333,7 @@ impl Room {
             .map(|p| p.peer_id)
             .collect();
         if !connected.contains(&sender) {
-            return;
+            return false;
         }
         let cap = MAX_EVICT_REQUESTS.max(self.max_peers);
         let opened = &mut epochs.evict_opened;
@@ -1329,6 +1356,7 @@ impl Room {
         if holds.contains_key(&sender) || holds.len() < cap {
             holds.entry(sender).or_default().start(now);
         }
+        true
     }
 
     /// An EVICT_CANCEL from `sender` is being relayed (amendment K). The
@@ -1692,7 +1720,8 @@ impl Room {
 
     /// The checks an EVICT_COMMIT can fail before any of its signatures is
     /// verified (review I1), made under the room's locks: the room has not
-    /// been handed over; the header names the room's epoch; the sender is a
+    /// been handed over and is past its first minute after a restore; the
+    /// header names the room's epoch; the sender is a
     /// voter; the sender has a request on record; and the voters are distinct
     /// and exactly that request's cohort. Returns the room's root epoch,
     /// which every vote must name, and each voter with the signing key it
@@ -2675,7 +2704,9 @@ impl RoomRegistry {
         room.restore_epochs(epoch, root_epoch);
         room.restored_from.store(issued, Ordering::SeqCst);
         room.newest_ticket.store(rank, Ordering::SeqCst);
-        *room.shred.lock().unwrap() = Shred::carried_over(clock());
+        let back_at = clock();
+        *room.shred.lock().unwrap() = Shred::carried_over(back_at);
+        room.epochs.lock().unwrap().carried_over_until = Some(back_at + CARRY_OVER_WINDOW);
         match self.rooms.entry(id) {
             dashmap::mapref::entry::Entry::Vacant(slot) => {
                 // Checked again under the entry. The check above ran with no
@@ -5002,10 +5033,12 @@ mod evict_tests {
         let mut b = member(&r, 2, true);
         let mut ranks = Vec::new();
         let none = Bytes::new();
+        // Past the room's first minute, in which it takes no commit.
+        let now = Instant::now() + CARRY_OVER_WINDOW;
         for at in 0..80u32 {
-            r.note_evict_request(a.id);
+            r.note_evict_request_at(a.id, now);
             let rr = reroot(at, None, &[(&a, 1), (&b, 2)]);
-            r.commit_eviction(&rr, Instant::now(), &Bytes::from(vec![0u8; 40]), a.id, &none, &none, Some(&KEY))
+            r.commit_eviction(&rr, now, &Bytes::from(vec![0u8; 40]), a.id, &none, &none, Some(&KEY))
                 .expect("the commit lands");
             let mut ticket = None;
             while let Ok(f) = a.rx.try_recv() {
@@ -5551,5 +5584,33 @@ mod carry_over_tests {
         assert_eq!(knock(&r, t + secs(2)), Some(JoinError::Full));
         r.connection_ended(&dropped);
         holds(&r, t, "a dropped member");
+    }
+
+    /// MR-1: in its first minute the room takes no removal and no link
+    /// change. A request then opens no cohort and no hold, is not to be
+    /// relayed, and a commit is refused before any signature is checked. A
+    /// request made in that minute does not count after it, and one made
+    /// after it does.
+    #[test]
+    fn a_room_brought_back_takes_no_removal_or_link_change_in_its_first_minute() {
+        let reg = RoomRegistry::new();
+        let r = restored(&reg, 1_000);
+        let t = Instant::now();
+        let m = connect(&r);
+        let other = connect(&r);
+        let none = Bytes::new();
+        let frame = Bytes::from(vec![0u8; 40]);
+        let verifier = crate::heimdall::verifier::hash_auth_key(&[0xB2; 32]);
+        let target = Some(Target { peer_id: [9; 16], key_digest: [9; 32] });
+        let voters = vec![(m, vec![1u8; 32]), (other, vec![1u8; 32])];
+        let rr = ReRoot { at_epoch: 1, root: 0, target, voters, verifier, salt: test_salt(), config_blob: None };
+
+        assert!(!r.note_evict_request_at(m, t + secs(59)), "a request in the first minute is not relayed");
+        assert_eq!(r.step_epoch(1, t + secs(59), Duration::ZERO, &frame, other, &none), Offer::Advanced, "it held the room's key");
+        assert_eq!(r.admit_commit(1, target, &[m, other], &verifier, m, t + secs(59)), Err(Refusal::CarriedOver));
+        assert_eq!(r.commit_eviction(&rr, t + secs(59), &frame, m, &none, &none, None), Err(Refusal::CarriedOver));
+        assert_eq!(r.commit_eviction(&rr, t + secs(61), &frame, m, &none, &none, None), Err(Refusal::NoOpenRequest));
+        assert!(r.note_evict_request_at(m, t + secs(61)));
+        assert_eq!(r.commit_eviction(&rr, t + secs(62), &frame, m, &none, &none, None), Ok(2));
     }
 }

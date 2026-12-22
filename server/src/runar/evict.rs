@@ -87,6 +87,10 @@ pub enum Refusal {
     /// The room's restart tickets are being handed out, and a ticket already
     /// issued holds the way in it has now. The room no longer moves.
     HandedOver,
+    /// A restart ticket brought the room back less than a minute ago
+    /// (`room::CARRY_OVER_WINDOW`), so its members may not be back yet, and
+    /// one of them may hold a newer ticket for it. Checked by the room.
+    CarriedOver,
     /// The room is at `u32::MAX` and cannot move.
     LastEpoch,
     /// The commit's sender is not one of its voters. Checked by the room,
@@ -94,8 +98,9 @@ pub enum Refusal {
     /// and could otherwise send a commit with no wraps, moving the room to a
     /// way in nobody was given.
     SenderNotVoter,
-    /// The sender has no EVICT_REQUEST on record within the last hour (and a
-    /// minute for the commit), so there is no cohort to count against.
+    /// The sender has no EVICT_REQUEST on record within the last 150 seconds
+    /// (the longest vote and half a minute for the commit), so there is no
+    /// cohort to count against.
     /// Checked by the room.
     NoOpenRequest,
     NoVotes,
