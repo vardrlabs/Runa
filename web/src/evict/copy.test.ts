@@ -34,6 +34,7 @@ const PROPOSE_CODES = [
   "target-gone",
   "bad-target",
   "roster-changed",
+  "just-restarted",
   "busy",
   "not-joined",
   "not-sent",
@@ -103,6 +104,8 @@ describe("the eviction flow's words", () => {
   it("say that nothing changed when a request could not be sent", () => {
     expect(evictStateText("FAILED", "not-sent")).toMatch(/Nothing changed/);
     expect(proposeErrorText("roster-changed")).toMatch(/Try again/);
+    expect(proposeErrorText("just-restarted")).toMatch(/nobody can be removed and the link can't change.*Try again in a minute/);
+    expect(proposeErrorText("just-restarted", "pass")).toMatch(/the passphrase can't change/);
   });
 });
 

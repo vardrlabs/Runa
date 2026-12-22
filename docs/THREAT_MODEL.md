@@ -851,6 +851,20 @@ None of this gains the server anything, since it can delete a room whenever it
 likes. What the checks do is stop a server from shortening a room by changing
 one number, and make a bug that does so visible.
 
+The page clears itself when an expiry runs out. For an absolute deadline it does
+so by its own clock wherever it is, offline, removed from the room or left out
+of a link change included. An idle room is different: only a tab that is in the
+room can see whether anyone is active in it. So a tab that is offline keeps its
+text, however long the room has been quiet, until it is back in the room or is
+closed, and a tab that was removed or left out keeps it until it is closed. A
+connected tab asks the server for an answer before it clears itself, so a server
+that never answers can keep an idle room's text on that screen, as it can
+already keep a shred from finishing. Activity is what the room has taken: while
+a full room refuses someone's edits only they know that they are writing, so
+another member's quiet tab can run out and clear itself meanwhile. Through 0.5.6
+the idle clock ran everywhere without asking, and a laptop that had been asleep
+or offline wiped text its owner had just written while the room was still open.
+
 The restart warning is server-authored and unauthenticated, like every other
 server event. A hostile server can announce a restart that never comes, or stop
 without announcing one. It could end a room at any moment regardless. The
@@ -917,9 +931,10 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   (audit MR-1, December 2026). A room brought back by a ticket now takes no
   removal and no link change for its first minute, so a member who stayed and is
   back within it still replaces the room. The cost is that nobody can remove
-  anyone or change the link in the first minute after a restart. A request made
-  then reaches nobody, and the page of the person who asked says only that not
-  everyone answered, or that the server did not confirm the change. What remains
+  anyone or change the link in the first minute after a restart. The page of
+  anyone who tries says so, and asks nobody. It has the wait from the server and
+  believes at most a minute of it, so a server that lies here delays a removal by
+  no more than it can by dropping the request. What remains
   is the time between the removed person presenting their old ticket on the next
   process and the first member who stayed presenting theirs. A page presents its
   ticket on its next reconnect, and pages back off up to 15 seconds (plus

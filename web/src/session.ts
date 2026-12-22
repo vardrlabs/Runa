@@ -1,6 +1,6 @@
 import * as cbor2 from "cbor2";
 import * as Y from "yjs";
-import { LEFT_OUT, RELOAD_REQUIRED, RunaSocket, fromB64, type JoinAck, type WireRoster } from "./transport/socket";
+import { LEFT_OUT, RELOAD_REQUIRED, RunaSocket, fromB64, type JoinAck, type UnsentState, type WireRoster } from "./transport/socket";
 
 export { RELOAD_REQUIRED };
 import { FT } from "./transport/frame";
@@ -43,7 +43,8 @@ export type DivergenceAction = "none" | "repair" | "warn" | "clear";
 /// replaces the room with the "this room is gone" screen; "reload" keeps the
 /// editor and its text where they are, read-only, and asks for a reload.
 /// The same mapping as 0.5.6, so both versions answer 4016 alike.
-export function socketErrorAction(code: number): "unavailable" | "reload" | "history-full" | "watch" {
+export function socketErrorAction(code: number): "unavailable" | "reload" | "history-full" | "room-full" | "watch" {
+  if (code === 4003) return "room-full";
   if (code === RELOAD_REQUIRED) return "reload";
   if (code === 4001 || code === 4010 || code === 4011) return "unavailable";
   if (code === 4004) return "history-full";
@@ -82,6 +83,22 @@ export function reloadNoticeIsHighest(level: SecurityLevel | null, shared: boole
 export function stopsOnReloadNotice(kind: "none" | "absolute" | "idle"): boolean {
   return kind === "idle";
 }
+
+/// What the page says while the room's log does not have something this tab
+/// wrote, and when that takes more space than the room had left.
+export const UNSENT_TEXT: Record<UnsentState, string> = {
+  trying:
+    "This room is full and your latest edits did not reach anyone. This tab goes on trying to send them, " +
+    "and this notice goes away once it has. Copy your work out in case it can't.",
+  "too-large":
+    "Something you added is too large for the space this room had left, so nobody else has it, or anything you wrote after it. " +
+    "If you take it out, this tab sends the rest within seconds. Otherwise it tries again now and then, at most about an hour apart, " +
+    "and this notice goes away once everything has arrived. Copy your work out in case it doesn't.",
+};
+
+/// How often someone who dismissed the second of those and goes on writing is
+/// told again.
+const TOO_LARGE_AGAIN_MS = 120_000;
 
 /// What to do about a disagreement, given what has already been tried.
 ///
@@ -362,8 +379,9 @@ export interface SessionEvents {
   /// A shred this person asked for or agreed to did not happen here, and why.
   /// Nothing was wiped.
   onShredFailed?(why: ShredFailure): void;
-  /// Edits are no longer reaching other people, or soon will not be.
-  onHistoryPressure(message: string): void;
+  /// Edits are no longer reaching other people, or soon will not be. Null
+  /// once the room has everything this tab wrote again.
+  onHistoryPressure(message: string | null): void;
   /// Raised with true when this copy is genuinely behind or ahead of an
   /// agreed-upon document, and with false when that resolves. It must be able
   /// to clear: a warning that latches on the first transient mismatch is
@@ -478,6 +496,15 @@ const ROOM_GRACE_MS = 60_000;
 /// How often it asks meanwhile. The server takes five tries a minute at one
 /// room and thirty from one address, and a try that finds no room counts.
 const ROOM_RETRY_MS = 15_000;
+
+/// How long an idle room's end waits, after the server's answer, for edits
+/// that arrived ahead of that answer to be decrypted.
+const IDLE_OPENING_MS = 500;
+
+/// The longest a server's word keeps this tab from asking for a removal or a
+/// link change after a restart. That wait is a minute, so a server that says
+/// more is not believed past it.
+const REMOVAL_WAIT_MAX_SECS = 60;
 
 /// How long a departed peer is still shown as "away" rather than gone. A
 /// phone that locks its screen drops the websocket within seconds, so without
@@ -618,6 +645,11 @@ export class Session {
       // before this line existed.
       void sessionRef?.announcePresence();
       events.onPeersChanged(roster.size);
+      // Someone arriving is activity for everyone here. Without this a quiet
+      // tab's idle clock ran from the last edit it saw and the newcomer's
+      // from its own join, so the first tab said the room was destroyed while
+      // the second was still in it.
+      sessionRef?.refreshActivity();
     };
 
     const peerLeft = (peerId: Uint8Array, reason?: number): void => {
@@ -655,6 +687,11 @@ export class Session {
       kx: { publicKeyRaw: kx.publicKeyRaw, sig: kxSig },
       insecureAllowed: cfg.insecureAllowed,
       compactUpdates: mergeWrapped,
+      refusedUpdates: {
+        note: (wrapped) => doc.noteRefused(wrapped),
+        asOne: (minBytes): Uint8Array => doc.refusedAsOne(minBytes),
+        clear: () => doc.clearRefused(),
+      },
       // A ticket from a restart close goes to the server before the next
       // JOIN, so the newest stop's ticket wins even when an older one's way
       // in still opens the room (audit S6). `carryOver` still handles a 4001.
@@ -687,12 +724,8 @@ export class Session {
             });
           }
         },
-        onRefused: (code) =>
-          events.onConnectionRefused(
-            code === 4007
-              ? "Your network already has as many connections to this server as one address may. Retrying…"
-              : "This server is at its connection limit. Retrying…",
-          ),
+        onRefused: (code) => sessionRef?.connectionRefused(code),
+        onUnsent: (state) => sessionRef?.unsentChanged(state),
         onDocUpdate: (sender, envelope) =>
           sessionRef?.handleRemoteUpdate(envelope) ?? void sender,
         onSnapshot: (sender, covers, blob, epoch) => sessionRef?.handleSnapshot(sender, covers, blob, epoch),
@@ -714,6 +747,8 @@ export class Session {
         onTtlExtended: (remaining, added, addedBy, kind) =>
           sessionRef?.handleTtlExtended(remaining, added, addedBy, kind),
         onError: (code) => {
+          // Any other answer means that the room is not merely full.
+          if (code !== 4003) events.onConnectionRefused(null);
           // Removed from the room (amendment K): its old key opens nothing,
           // so trying again would only ever be refused.
           if (code === 4014) {
@@ -751,33 +786,45 @@ export class Session {
             events.onRoomUnavailable(code);
             return;
           }
+          if (action === "room-full") {
+            // Through 0.5.6 the page stayed on "connecting", or in the room
+            // with a cold dot, and gave no reason.
+            sessionRef?.connectionRefused(code);
+            return;
+          }
           if (action === "history-full") {
             // The room's history is full, so this edit was neither stored nor
-            // relayed. Nobody else saw it. A colour change is not enough
-            // warning for silent data loss.
-            events.onHistoryPressure(
-              "This room is full and your latest edits did not reach anyone. " +
-                "Copy your work out and start a new room.",
-            );
+            // relayed. The socket says so from the answer to the edit itself
+            // (`unsentChanged`). A server that gives none has only this.
+            if (socket.acknowledges) return;
+            sessionRef?.unsentChanged("trying");
           }
           events.onTemper("WATCH");
         },
         onEpochStale: () => events.onTemper("WATCH"),
         onSnapshotTooLarge: () => {
           if (sessionRef?.rootTooLarge()) return;
+          // Its "editing still works" is not true while the room lacks edits.
+          if (sessionRef?.unsent) return;
           events.onHistoryPressure(
             "This document has grown too large to compact its edit history. " +
               "Editing still works, but consider splitting it across rooms.",
           );
         },
-        onDisconnected: () => events.onTemper("COLD"),
+        onDisconnected: () => {
+          sessionRef?.connectionEnded();
+          events.onTemper("COLD");
+        },
       },
     });
 
     const doc = new RunaDoc({
       transport: {
         sendUpdate: async (wrapped) => {
-          sessionRef?.refreshActivity();
+          if (sessionRef) {
+            sessionRef.refreshActivity();
+            sessionRef.wroteSinceUnsent = true;
+          }
           await socket.sendUpdate(wrapped);
         },
         sendSnapshot: async (state, covers, offered) => socket.sendSnapshot(state, covers, offered),
@@ -872,6 +919,64 @@ export class Session {
   /// merged update, and one large edit as several parts.
   noteUpdatesStored(count: number): void {
     this.doc.noteStored(count);
+    // The others' idle clocks start again when the room takes an edit, which
+    // may be long after it was written here.
+    this.refreshActivity();
+  }
+
+  /// What this tab wrote that the room does not have, as the socket last said,
+  /// and when the page was told.
+  private unsent: UnsentState | null = null;
+  private unsentSaidAt = 0;
+  /// Something was written since that was last said.
+  private wroteSinceUnsent = false;
+
+  /// The socket knows whether the room has everything this tab wrote. It
+  /// repeats itself for as long as the room does not, so someone who has read
+  /// and dismissed the notice is told again only when it says something new, or
+  /// once they have written more. Not taken from ERROR 4004, which can be lost,
+  /// or come for an edit that is sent again on a new connection and stored.
+  private unsentChanged(state: UnsentState | null): void {
+    if (this.destroyed) return;
+    const before = this.unsent;
+    this.unsent = state;
+    if (state === null) {
+      if (before === null) return;
+      this.events.onHistoryPressure(null);
+      if (this.socket.isConnected && !this.socket.isStopped && !this.keyStatus.alarming()) this.events.onTemper("SECURE");
+      return;
+    }
+    const now = performance.now();
+    if (state === before) {
+      if (!this.wroteSinceUnsent) return;
+      if (state === "too-large" && now - this.unsentSaidAt < TOO_LARGE_AGAIN_MS) return;
+    }
+    this.wroteSinceUnsent = false;
+    this.unsentSaidAt = now;
+    this.events.onHistoryPressure(UNSENT_TEXT[state]);
+    this.events.onTemper("WATCH");
+  }
+
+  /// Why the server turned the current connection away, if it did.
+  private turnedAway = false;
+
+  private connectionRefused(code: number): void {
+    this.turnedAway = true;
+    this.events.onConnectionRefused(
+      code === 4003
+        ? "This room is full: as many people as it can hold are connected. " +
+            "This tab keeps trying, and nothing you write here reaches the others until it gets in."
+        : code === 4007
+          ? "Your network already has as many connections to this server as one address may. Retrying…"
+          : "This server is at its connection limit. Retrying…",
+    );
+  }
+
+  /// The connection ended. If the server did not turn it away, what it said to
+  /// an earlier one is no longer what keeps this tab out.
+  private connectionEnded(): void {
+    if (!this.turnedAway) this.events.onConnectionRefused(null);
+    this.turnedAway = false;
   }
 
   /// A join refused as "no such room" while holding a restart ticket is the
@@ -948,7 +1053,22 @@ export class Session {
     return true;
   }
 
+  /// Until when, on performance.now(), the room takes no removal and no link
+  /// change: the first minute after a restart ticket brought it back. The
+  /// server drops a request made then without a word, so this tab does not
+  /// make one.
+  private removalsFrom = 0;
+  /// Which JOIN_ACK is the latest. An earlier one still being worked through
+  /// when it came is dropped, or it would put back what that connection knew.
+  private joinSeq = 0;
+  /// Members the server no longer listed at a join, not yet reported as gone.
+  private departedAtJoin: RosterEntry[] = [];
+
   private async handleJoinAck(ack: JoinAck): Promise<void> {
+    const seq = ++this.joinSeq;
+    this.removalsFrom = validSecs(ack.removal_wait_secs)
+      ? performance.now() + Math.min(ack.removal_wait_secs, REMOVAL_WAIT_MAX_SECS) * 1000
+      : 0;
     this.events.onConnectionRefused(null);
     this.ackSent = false;
     if (this.missingSince !== null) {
@@ -1008,6 +1128,7 @@ export class Session {
     // left while it was disconnected and no PEER_LEAVE could be delivered.
     const rosterBefore = [...this.internals.roster.values()];
     replaceRoster(this.internals.roster, ack.roster);
+    this.departedAtJoin.push(...departedMembers(rosterBefore, [...this.internals.roster.values()]));
     for (const r of ack.roster) this.noteRosterSeen(r.peer_id);
     this.events.onPeersChanged(this.internals.roster.size);
 
@@ -1023,6 +1144,9 @@ export class Session {
     // level, so a server cannot strip it to have a highest-security room's
     // key written into the tab's saved state.
     const opened = ack.config_blob ? await this.decryptConfigBlob(ack.config_blob) : null;
+    // The connection dropped and joined again during that: the later JOIN_ACK
+    // is the one that counts, for this and everything below.
+    if (this.destroyed || seq !== this.joinSeq) return;
     // On a reconnect the sealed config this page already holds stands in for
     // one the server leaves out or that does not open, and the server's word
     // is checked against it. Through 0.5.5 such a join took the server's
@@ -1091,13 +1215,16 @@ export class Session {
     // Members who left while this tab was away count as departures, the same
     // as a PEER_LEAVE it saw (amendment J), and an open vote they were part
     // of fails as voter-left now rather than at its deadline (amendment K).
-    for (const gone of departedMembers(rosterBefore, [...this.internals.roster.values()])) {
+    // Those of a join this one overtook are still to be said, unless they are
+    // back.
+    for (const gone of departedMembers(this.departedAtJoin.splice(0), [...this.internals.roster.values()])) {
       this.coordinator.memberLeft(gone);
       void this.evict?.memberLeft(gone);
     }
     // A JOIN_ACK without root_epoch comes from a server that predates
     // amendment J: it never advances a room, so no step is sent or followed.
     await this.coordinator.joined(typeof ack.epoch === "number" ? ack.epoch : 0, ack.root_epoch !== undefined);
+    if (this.destroyed || seq !== this.joinSeq) return;
     // A tab that comes back already holding the keys says hello at once: the
     // members would otherwise each hand it the keys in turn until its next
     // heartbeat. One still waiting for keys says it when they arrive.
@@ -1150,9 +1277,12 @@ export class Session {
     }
 
     this.events.onPeersChanged(this.internals.roster.size);
-    this.events.onTemper("SECURE");
+    // The connection may have gone during the awaits above, and the page has
+    // been told so.
+    if (this.socket.isConnected) this.events.onTemper("SECURE");
     // SECURE must not hide an alarm the coordinator raised a moment ago.
-    if (this.keyStatus.alarming()) this.events.onTemper("WATCH");
+    // Nor that the room still lacks something this tab wrote.
+    if (this.keyStatus.alarming() || this.unsent) this.events.onTemper("WATCH");
     this.events.onJoinAck(ack);
     // Resume rather than replay: asking from 0 on every reconnect pulls the
     // entire room log down again each time. With indexes, resume from exactly
@@ -1228,6 +1358,10 @@ export class Session {
   async proposeEviction(targetKey: Uint8Array | null, passphrase?: string): Promise<string | null> {
     // A removed or left-out tab holds no way in the room still opens.
     if (this.destroyed || this.removedSaid || this.leftOutSaid) return "failed";
+    // Said before the new keys are made, which takes seconds, and before
+    // anyone is asked. The server would drop the request, and a minute later
+    // the vote would end blaming people who never saw it.
+    if (performance.now() < this.removalsFrom) return "just-restarted";
     // Any connection listed under the key: the one the dialog showed may
     // have gone while another of theirs is here.
     const victim = targetKey
@@ -1252,6 +1386,11 @@ export class Session {
     if (this.destroyed || this.removedSaid || this.leftOutSaid) {
       wipeWayIn(way);
       return "failed";
+    }
+    // Nor may the server have restarted since.
+    if (performance.now() < this.removalsFrom) {
+      wipeWayIn(way);
+      return "just-restarted";
     }
     // The coordinator looks the key up in the roster again, on its queue,
     // so a person with no connection left after Argon2id is refused there.
@@ -1492,6 +1631,7 @@ export class Session {
     if (this.removedSaid) return;
     this.removedSaid = true;
     this.rootSettled();
+    quietly(() => this.holdIdleClock());
     quietly(() => this.socket.stopReconnecting());
     quietly(() => this.events.onRemoved?.());
   }
@@ -1532,6 +1672,7 @@ export class Session {
     if (this.leftOutSaid) return;
     this.leftOutSaid = true;
     this.rootSettled();
+    quietly(() => this.holdIdleClock());
     quietly(() => this.socket.stopReconnecting());
     quietly(() => this.events.onLeftOut?.());
   }
@@ -1608,33 +1749,48 @@ export class Session {
 
   /// Absolute TTL anchors at join against the AEAD-protected config value
   /// when present. Idle TTL is an activity-driven window: any local edit,
-  /// remote update or peer change refreshes it, so a tab never
-  /// self-destructs mid-session while the server still considers the room
-  /// alive.
+  /// remote update or arrival refreshes it, it does not run while this tab is
+  /// out of the room, and at its end the server is asked first, so a tab
+  /// never self-destructs mid-session while others are active in the room.
   private visibilityHandler: (() => void) | null = null;
 
   private armExpiryClock(model: ExpiryModel): void {
     this.expiry = model;
-    if (this.expiryTimer) clearInterval(this.expiryTimer);
-    this.expiryTimer = null;
     // Re-armed on every JOIN_ACK, so every reconnect used to add another
     // listener that was never removed.
-    if (this.visibilityHandler) {
-      document.removeEventListener("visibilitychange", this.visibilityHandler);
-      this.visibilityHandler = null;
-    }
-    if (model.kind === "none") return;
+    this.stopExpiryClock();
+    if (model.kind === "none" || this.destroyed) return;
+    // Stopped for good while its last JOIN_ACK was still being worked through.
+    if (this.idleHeld && model.kind === "idle") return;
     this.expiryTimer = setInterval(() => this.tickExpiry(), 250);
     this.visibilityHandler = () => this.tickExpiry();
     document.addEventListener("visibilitychange", this.visibilityHandler);
     this.tickExpiry();
   }
 
-  /// The server can no longer take this tab's edits (4016). An idle room's
-  /// clock stops, so the tab does not wipe itself on activity it can no
-  /// longer see; an absolute deadline keeps running.
+  /// The server can no longer take this tab's edits (4016).
   holdForReload(): void {
+    this.holdIdleClock();
+  }
+
+  /// This tab has stopped for good and an idle room's clock with it.
+  private idleHeld = false;
+
+  /// Stops an idle room's clock in a tab that will not be in the room again:
+  /// one that has to be reloaded, was removed, or was left out. The clock runs
+  /// on activity such a tab can no longer see. Left running, it wiped the
+  /// text the page had just said it would keep, and said that the room was
+  /// destroyed while others were writing in it. An absolute deadline is the
+  /// same for everyone and keeps running.
+  private holdIdleClock(): void {
+    this.idleHeld = true;
     if (!stopsOnReloadNotice(this.expiry.kind)) return;
+    this.stopExpiryClock();
+    // Or the last countdown would stay on the page, never moving.
+    this.events.onCountdown({ kind: "none" });
+  }
+
+  private stopExpiryClock(): void {
     if (this.expiryTimer) clearInterval(this.expiryTimer);
     this.expiryTimer = null;
     if (this.visibilityHandler) {
@@ -1650,7 +1806,13 @@ export class Session {
   }
 
   private tickExpiry(): void {
-    if (this.wiped) return;
+    if (this.wiped || this.confirmingIdle) return;
+    // Out of the room this tab cannot see whether anyone is active in it. The
+    // next JOIN_ACK starts the clock again, or says that the room is gone.
+    if (this.expiry.kind === "idle" && !this.socket.isConnected) {
+      this.events.onCountdown({ kind: "normal", remainingMs: this.expiry.windowMs });
+      return;
+    }
     let remaining: number;
     switch (this.expiry.kind) {
       case "none":
@@ -1662,6 +1824,10 @@ export class Session {
         remaining =
           this.expiry.lastActivityPerfMs + this.expiry.windowMs - performance.now();
         break;
+    }
+    if (remaining <= 0 && this.expiry.kind === "idle") {
+      void this.endIdleRoom();
+      return;
     }
     if (remaining <= 0) {
       this.wiped = true;
@@ -1678,6 +1844,28 @@ export class Session {
     } else {
       this.events.onCountdown({ kind: "normal", remainingMs: remaining });
     }
+  }
+
+  private confirmingIdle = false;
+
+  /// The idle window ran out here. A connection can be dead without the
+  /// browser knowing (a laptop that just woke), and others may have been
+  /// writing all along, so the server has to answer first. Whatever it relayed
+  /// before its answer has arrived by then, and counts once it is opened.
+  private async endIdleRoom(): Promise<void> {
+    this.confirmingIdle = true;
+    let alive = false;
+    try {
+      alive = await this.socket.serverHasRead();
+      if (alive) await new Promise((r) => setTimeout(r, IDLE_OPENING_MS));
+    } finally {
+      this.confirmingIdle = false;
+    }
+    if (!alive || this.destroyed || this.wiped || this.idleHeld || this.expiry.kind !== "idle") return;
+    if (this.expiry.lastActivityPerfMs + this.expiry.windowMs > performance.now()) return;
+    this.wiped = true;
+    if (this.expiryTimer) clearInterval(this.expiryTimer);
+    await this.purgeNow();
   }
 
   /// `remainingSecs` is what the server says is left, not what we asked for.
@@ -1921,6 +2109,13 @@ export class Session {
   private repairAttemptedAt = 0;
 
   private evaluateDivergence(): void {
+    // Out of the room, what the others last reported is old, and there is
+    // nobody to ask for a repair. One asked for before counts for nothing, so
+    // back in the room the first answer to a disagreement is to ask again.
+    if (!this.socket.isConnected) {
+      if (!this.divergenceReported) this.repairAttemptedAt = 0;
+      return;
+    }
     if (Date.now() - this.lastDocChangeAt < DIVERGENCE_QUIET_MS) return;
     const counts = this.awareness?.foreignHashCounts();
     const reporters = counts ? [...counts.values()].reduce((a, b) => a + b, 0) : 0;
@@ -2326,6 +2521,9 @@ export class Session {
     this.destroyed = true;
     // Before the page is taken elsewhere: nothing is left to warn about.
     this.rootSettled();
+    // Left running, a deadline reached after this page had moved on to another
+    // room took that one away.
+    this.stopExpiryClock();
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     if (this.snapshotTimer) clearInterval(this.snapshotTimer);
     this.steady?.stop();

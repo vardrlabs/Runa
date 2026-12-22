@@ -68,6 +68,10 @@ export interface JoinAck {
   indexed?: boolean;
   /// PING is answered with PONG (amendment G).
   heartbeat?: boolean;
+  /// Seconds left in which the room takes no removal and no link change,
+  /// after a restart ticket brought it back (amendment I). Left out when it
+  /// takes them, and by a server that predates the field.
+  removal_wait_secs?: number;
   /// Which log the room has. It changes only when the room was brought back
   /// after a restart with a new, empty one (amendment I).
   log_id?: string;
@@ -133,8 +137,25 @@ export interface SocketEvents {
   /// The server's current roster, sent with every PONG.
   onRoster?(roster: WireRoster): void;
   /// The server turned this connection away: 4007 when this address holds as
-  /// many connections as one address may, 4008 when the server is full.
+  /// many connections as one address may, 4008 when the server is full, 4003
+  /// when the room is.
   onRefused?(code: number): void;
+  /// Whether the log has refused something of this client's that it still does
+  /// not have, raised at each refusal and each time it is found too large to
+  /// send now: "trying" while it goes out again within minutes, "too-large"
+  /// while it takes several frames and waits longer (`splitRepairDue`). Null
+  /// once the log has all of it, or once this socket has stopped for good.
+  onUnsent?(state: UnsentState | null): void;
+}
+
+export type UnsentState = "trying" | "too-large";
+
+/// Where the socket keeps track of what the log refused (`RunaDoc`).
+export interface RefusedUpdates {
+  note(wrapped: Uint8Array): void;
+  /// Everything noted, as one wrapped update of at least `minBytes`.
+  asOne(minBytes: number): Uint8Array;
+  clear(): void;
 }
 
 export interface SocketOptions {
@@ -158,6 +179,13 @@ export interface SocketOptions {
   /// wrapped payloads, padded to at least `minBytes`; without it every queued
   /// update goes out on its own.
   compactUpdates?: (wrapped: Uint8Array[], minBytes: number) => Uint8Array[];
+  /// With it, what the log refused is sent again later (`tryRepair`). Without
+  /// it, a refused update is dropped.
+  refusedUpdates?: RefusedUpdates;
+  /// The first wait before that, and the wait after a refused split update.
+  /// Tests shorten them.
+  repairMs?: number;
+  splitRepairMs?: number;
   /// How long a sent update may go unacknowledged before the connection it
   /// went out on is treated as dead. Also how long a PING may go unanswered.
   ackTimeoutMs?: number;
@@ -202,6 +230,22 @@ const DOC_FRAME_OVERHEAD = HEADER_LEN + 4 + 8 + 16;
 /// until TCP gives up, which takes minutes, and everything sent into it in
 /// that time is lost.
 const ACK_TIMEOUT_MS = 10_000;
+
+/// How long after the log refused an update what it refused is sent again.
+/// It doubles up to the second figure while the log goes on refusing.
+const REPAIR_MS = 10_000;
+const REPAIR_MAX_MS = 120_000;
+
+/// One that takes several frames costs the room when it is refused: the parts
+/// before the refused one stay in the log, useless to everyone, until a
+/// snapshot covers them, and meanwhile nobody else's edits may fit. So it
+/// waits longer, about as long as receivers take to give those parts up. Each
+/// refusal doubles that, up to twelve times as long, an hour: it never stops
+/// trying, since the room may be given space again without any sign of it, and
+/// a room that never has enough loses little to it. One that has become much
+/// smaller does not wait.
+const SPLIT_REPAIR_MS = 300_000;
+const SPLIT_REPAIR_MAX_TIMES = 12;
 
 /// How often a connection is pinged. Acks only cover a connection something
 /// is being sent on, so one that died while nobody typed was noticed at the
@@ -364,8 +408,11 @@ interface Pending {
   acked: number;
   /// Frames sent on the current connection, acknowledged or not.
   sent: number;
-  /// The log refused it. Resending cannot help.
+  /// The log refused it, or it builds on one that was. It is not sent again.
   refused: boolean;
+  /// It carries everything the log refused before it (`tryRepair`). Kept when
+  /// queued updates are merged.
+  repair?: boolean;
   /// For a split update: when its last part went out on this connection,
   /// on both clocks.
   partAt?: { perf: number; wall: number };
@@ -456,6 +503,21 @@ export class RunaSocket {
   /// `epoch` is the one it was sealed under.
   private inflight: { item: Pending; sentAt: number; oldestAt: number; epoch: number }[] = [];
   private pumping = false;
+  /// The log refused an update of ours and does not have it yet. Every later
+  /// one builds on it, so the others could apply none of them, and none is
+  /// sent until what was refused goes out again.
+  private gap = false;
+  /// What was refused since `gap` was set took several frames.
+  private gapIsLarge = false;
+  private repairTimer: ReturnType<typeof setTimeout> | null = null;
+  private repairWaitMs = 0;
+  /// Something was written since `tryRepair` last looked.
+  private wroteInGap = false;
+  /// How large the missing part was when that found it too large to send now.
+  private tooLargeBytes = 0;
+  /// Split updates the log has refused in a row: how many, when the last one
+  /// was, and the size of the smallest.
+  private splitRefusals = { count: 0, at: 0, smallest: Infinity };
   private bucket = { frames: 0, bytes: 0, at: 0 };
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
   private reassembly = new Map<string, Group>();
@@ -546,6 +608,18 @@ export class RunaSocket {
 
   get serverEpoch(): number {
     return this.roomEpoch;
+  }
+
+  /// Not trying to be in the room: closed, turned away for good, or waiting
+  /// for `resume`.
+  get isStopped(): boolean {
+    return this.closedByUs;
+  }
+
+  /// The server answers every document update, so a refusal is known from the
+  /// answer (`onUnsent`) and not only from an ERROR.
+  get acknowledges(): boolean {
+    return this.acksEnabled;
   }
 
   get isAwaitingKeys(): boolean {
@@ -718,7 +792,7 @@ export class RunaSocket {
     ws.onclose = (ev) => {
       if (this.ws === ws) this.connectionLost();
       const code = (ev as CloseEvent | undefined)?.code;
-      if (code === 4007 || code === 4008) this.events.onRefused?.(code);
+      if (code === 4003 || code === 4007 || code === 4008) this.events.onRefused?.(code);
       // Removed from the room: the ERROR before this close says so, but a
       // close that arrives alone means the same.
       if (code === 4014) {
@@ -849,8 +923,11 @@ export class RunaSocket {
       item.wrapped.fill(0);
       for (const p of item.parts ?? []) p.fill(0);
     }
+    const owed = this.owesRefused();
     this.outbox = [];
     this.inflight = [];
+    this.endGap();
+    if (owed) this.events.onUnsent?.(null);
     this.clearReassembly();
     this.stopLiveness();
   }
@@ -916,11 +993,13 @@ export class RunaSocket {
   /// for a room whose log is new. It contains every queued update already, and
   /// the new log has none of what was sent to the old one.
   replaceBacklogWith(wrapped: Uint8Array): void {
+    const owed = this.owesRefused();
     for (const item of this.outbox) {
       item.wrapped.fill(0);
       for (const p of item.parts ?? []) p.fill(0);
     }
-    this.outbox = [{ wrapped, parts: null, acked: 0, sent: 0, refused: false }];
+    this.endGap();
+    this.outbox = [{ wrapped, parts: null, acked: 0, sent: 0, refused: false, repair: owed }];
     this.inflight = [];
   }
 
@@ -1439,15 +1518,132 @@ export class RunaSocket {
     const { item } = entry;
     if (item.refused) return;
     if (!ok) {
-      // The log is full. Resending cannot help, and the ERROR sent alongside
-      // this has already told the person their edits did not reach anyone.
-      item.refused = true;
-      this.removeFromOutbox(item);
+      // The log is full. Sending it again now cannot help.
+      this.noteRefusal(item);
       return;
     }
     item.acked += 1;
     this.events.onUpdatesStored?.(1);
-    if (item.acked >= this.framesFor(item).length) this.removeFromOutbox(item);
+    if (item.acked >= this.framesFor(item).length) {
+      this.removeFromOutbox(item);
+      if (item.repair) this.repairStored();
+    }
+  }
+
+  /// Whether the log has refused something it still does not have: held back
+  /// (`gap`), or on its way again in a queued update.
+  private owesRefused(): boolean {
+    return this.gap || this.outbox.some((i) => i.repair);
+  }
+
+  /// An update that carries what the log refused is stored. That settles only
+  /// what was refused before it was built. Merging and splitting reorder the
+  /// queue, so something the log refused since may have been ahead of it, and
+  /// then the gap stays, with everything noted, until the next one is stored.
+  private repairStored(): void {
+    if (this.owesRefused()) return;
+    this.endGap();
+    this.events.onUnsent?.(null);
+  }
+
+  /// The log refused `item`. It may have room again later: someone else's
+  /// room gave some back, a snapshot compacted this one, or what was too large
+  /// was deleted. Until then nothing of ours is sent, since the others could
+  /// not apply it. Through 0.5.6 the refused update was dropped and later
+  /// ones were sent on top of it: the log took them, no other tab could read
+  /// them, and nothing this tab wrote reached anyone again.
+  private noteRefusal(item: Pending): void {
+    item.refused = true;
+    this.removeFromOutbox(item);
+    const refused = this.opts.refusedUpdates;
+    if (!refused) return;
+    refused.note(item.wrapped);
+    // Never sent, and built on it. What has gone out in part goes on: its
+    // parts in the log are of use only once the rest is there.
+    for (const i of this.outbox) {
+      if (i.sent !== 0 || i.acked !== 0) continue;
+      i.refused = true;
+      refused.note(i.wrapped);
+    }
+    this.outbox = this.outbox.filter((i) => !i.refused);
+    if (item.parts) {
+      const s = this.splitRefusals;
+      this.splitRefusals = { count: s.count + 1, at: performance.now(), smallest: Math.min(s.smallest, item.wrapped.length) };
+    }
+    this.gapIsLarge = item.parts !== null || (this.gap && this.gapIsLarge);
+    this.gap = true;
+    // After a split one the next look is soon, since it only sends what has
+    // become much smaller or has waited its turn (`splitRepairDue`).
+    this.armRepair(item.parts === null);
+    this.events.onUnsent?.(this.gapIsLarge ? "too-large" : "trying");
+  }
+
+  /// `backOff` when the log has just refused something. A check that could
+  /// not send comes back after the first wait. Spread a little, so the tabs of
+  /// a full room do not all try at once.
+  private armRepair(backOff: boolean): void {
+    if (this.repairTimer) return;
+    const first = this.opts.repairMs ?? REPAIR_MS;
+    const wait = backOff ? this.repairWaitMs || first : first;
+    if (backOff) this.repairWaitMs = Math.min(wait * 2, REPAIR_MAX_MS);
+    const spread = (crypto.getRandomValues(new Uint32Array(1))[0] % 1000) / 5000;
+    this.repairTimer = setTimeout(() => {
+      this.repairTimer = null;
+      this.tryRepair();
+    }, wait * (1 + spread));
+  }
+
+  /// Queue everything the log refused, as the document has it now. It goes
+  /// out like any edit, on the Steady tick if that is on and under whatever
+  /// key the room has by then. At most one is out at a time, and the timer is
+  /// never cut short by a reconnect, so a server that refuses everything gets
+  /// one frame every ten seconds at first and every two minutes soon after.
+  private tryRepair(): void {
+    const refused = this.opts.refusedUpdates;
+    if (!this.gap || !refused) return;
+    // What went out before has to be answered first, so that once this one is
+    // taken nothing refused is outstanding.
+    if (this.closedByUs || !this.canSendDocuments() || this.outbox.length > 0 || this.inflight.length > 0) {
+      this.armRepair(false);
+      return;
+    }
+    // Too large the last time and unchanged since: not worth building again.
+    const known = this.wroteInGap ? 0 : this.tooLargeBytes;
+    let wrapped: Uint8Array | null = null;
+    if (known === 0 || this.splitRepairDue(known)) wrapped = refused.asOne(this.steadyMin ?? 0);
+    if (!wrapped || (wrapped.length + DOC_FRAME_OVERHEAD > this.limits.maxFrameBytes && !this.splitRepairDue(wrapped.length))) {
+      if (wrapped) this.tooLargeBytes = wrapped.length;
+      this.wroteInGap = false;
+      this.events.onUnsent?.("too-large");
+      // Nothing was sent, so this may look again soon: whoever takes out what
+      // was too large should not wait minutes for the rest to arrive.
+      this.armRepair(false);
+      return;
+    }
+    this.gap = false;
+    this.wroteInGap = false;
+    this.tooLargeBytes = 0;
+    this.outbox.push({ wrapped, parts: null, acked: 0, sent: 0, refused: false, repair: true });
+    void this.pump();
+  }
+
+  /// Whether what the log refused may go out in parts again (SPLIT_REPAIR_MS).
+  private splitRepairDue(bytes: number): boolean {
+    const s = this.splitRefusals;
+    if (s.count === 0 || bytes <= s.smallest / 2) return true;
+    const wait = (this.opts.splitRepairMs ?? SPLIT_REPAIR_MS) * Math.min(2 ** (s.count - 1), SPLIT_REPAIR_MAX_TIMES);
+    return performance.now() - s.at >= wait;
+  }
+
+  private endGap(): void {
+    this.gap = false;
+    if (this.repairTimer) clearTimeout(this.repairTimer);
+    this.repairTimer = null;
+    this.repairWaitMs = 0;
+    this.wroteInGap = false;
+    this.tooLargeBytes = 0;
+    this.splitRefusals = { count: 0, at: 0, smallest: Infinity };
+    this.opts.refusedUpdates?.clear();
   }
 
   /// Receive one DOC_UPDATE plaintext, with its log index when the server
@@ -1838,6 +2034,11 @@ export class RunaSocket {
   /// and kept, across reconnects, until the server says it stored it.
   async sendUpdate(plaintext: Uint8Array): Promise<void> {
     if (this.closedByUs) return;
+    if (this.gap) {
+      this.wroteInGap = true;
+      this.opts.refusedUpdates?.note(plaintext);
+      return;
+    }
     this.outbox.push({ wrapped: plaintext, parts: null, acked: 0, sent: 0, refused: false });
     if (!this.joined && this.outbox.length >= COMPACT_WHILE_OFFLINE_AT) this.compactOutbox();
     void this.pump();
@@ -1953,16 +2154,15 @@ export class RunaSocket {
     } catch {
       return;
     }
-    const looseSet = new Set(loose);
-    const at = this.outbox.indexOf(loose[0]);
-    const rest = this.outbox.filter((i) => !looseSet.has(i));
-    const before = rest.filter((i) => this.outbox.indexOf(i) < at);
-    const after = rest.filter((i) => this.outbox.indexOf(i) > at);
-    this.outbox = [
-      ...before,
-      ...merged.map((wrapped) => ({ wrapped, parts: null, acked: 0, sent: 0, refused: false })),
-      ...after,
-    ];
+    this.putMerged(loose, merged);
+  }
+
+  /// Puts `merged` in the queue where the first of the items it replaces was.
+  private putMerged(loose: Pending[], merged: Uint8Array[]): void {
+    const gone = new Set(loose);
+    const repair = loose.some((i) => i.repair);
+    const items = merged.map((wrapped) => ({ wrapped, parts: null, acked: 0, sent: 0, refused: false, repair }));
+    this.outbox = this.outbox.flatMap((i) => (i === loose[0] ? items : gone.has(i) ? [] : [i]));
   }
 
   /// Merge updates that have not been partly stored into fewer. A backlog of
@@ -1979,11 +2179,7 @@ export class RunaSocket {
     } catch {
       return;
     }
-    const looseSet = new Set(loose);
-    this.outbox = [
-      ...this.outbox.filter((i) => !looseSet.has(i)),
-      ...merged.map((wrapped) => ({ wrapped, parts: null, acked: 0, sent: 0, refused: false })),
-    ];
+    this.putMerged(loose, merged);
   }
 
   /// Send queued frames, one at a time and in order, for as long as the
@@ -2023,7 +2219,7 @@ export class RunaSocket {
         const epoch = this.epoch;
         const header = this.ownHeader(FT.DOC_UPDATE);
         const envelope = await this.cipher.encrypt(header, plaintext);
-        if (gen !== this.generation) continue;
+        if (gen !== this.generation || item.refused) continue;
         // The same for Steady turned on while this frame was being sealed. Its
         // nonce is never used again; a gap in the counter is harmless, as for
         // a frame dropped by the generation check just above.
@@ -2041,7 +2237,10 @@ export class RunaSocket {
         } else {
           item.acked = item.sent;
           this.events.onUpdatesStored?.(1);
-          if (item.acked >= this.framesFor(item).length) this.removeFromOutbox(item);
+          if (item.acked >= this.framesFor(item).length) {
+            this.removeFromOutbox(item);
+            if (item.repair) this.repairStored();
+          }
         }
         this.restartIfStalled(item);
       }

@@ -56,7 +56,7 @@ vi.mock("../session", async (importOriginal) => {
   };
 });
 
-const { Room } = await import("./Room");
+const { MONACO_OPTIONS, Room } = await import("./Room");
 
 let root: Root | null = null;
 
@@ -301,5 +301,84 @@ describe("what the page says it did", () => {
     await act(async () => events().onRoomUnavailable(4001));
     expect(page()).toContain("THIS ROOM IS GONE");
     expect(page()).not.toContain("could not be brought back");
+  });
+});
+
+describe("the countdown", () => {
+  it("gives the editor and the status back when it ends early", async () => {
+    await live();
+    await act(async () => events().onCountdown({ kind: "burn", remainingMs: 9_000 }));
+    expect(editor()!.dataset.readonly).toBe("true");
+    expect(page()).toContain("BURN");
+    await act(async () => events().onCountdown({ kind: "normal", remainingMs: 3_600_000 }));
+    expect(editor()!.dataset.readonly).toBe("false");
+    expect(page()).not.toContain("BURN");
+    // Monaco changes only what it is given: left out, the editor would stay
+    // as the countdown set it.
+    expect(MONACO_OPTIONS.readOnly).toBe(false);
+  });
+
+  it("still shows in a removed tab, which its deadline clears too, with nothing it cannot do", async () => {
+    await live();
+    await act(async () => {
+      events().onRemoved?.();
+      events().onCountdown({ kind: "watch", remainingMs: 200_000 });
+    });
+    expect(banners().some((b) => b.includes("This room expires in"))).toBe(true);
+    for (const label of ["Extend +30m", "Shred now"]) expect(buttons()).not.toContain(label);
+  });
+
+  it("takes notices about sending down in a tab that sends nothing any more", async () => {
+    await live();
+    await act(async () => events().onHistoryPressure("Editing still works"));
+    expect(page()).toContain("Editing still works");
+    await act(async () => events().onRemoved?.());
+    expect(page()).not.toContain("Editing still works");
+  });
+
+  it("says after a restart that ends the room that this tab still has the text", async () => {
+    await live();
+    await act(async () => events().onServerRestart(-1, false));
+    expect(page()).toContain("this room ends with it. Export what you need from this tab now.");
+    expect(page()).not.toContain("is gone");
+  });
+});
+
+describe("the passphrase page", () => {
+  const enter = async (resolve: () => Promise<Response>) => {
+    // The page looks the name up by itself first; that answer is not the one
+    // under test.
+    let calls = 0;
+    vi.stubGlobal("fetch", () => (calls++ === 0 ? Promise.reject(new Error("offline")) : resolve()));
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => root!.render(createElement(Room, { name: "standup" })));
+    await click("Enter room");
+    await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+  };
+
+  it("does not call a passphrase wrong that was never tried", async () => {
+    await enter(() => Promise.reject(new Error("offline")));
+    expect(page()).toContain("The server did not answer, so the passphrase was not tried.");
+    expect(button("Enter room")?.disabled).toBe(false);
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response(null, { status: 429 })));
+    await click("Enter room");
+    await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+    expect(page()).toContain("too many requests from your network");
+    expect(page()).not.toContain("did not answer");
+    // An answer all the same: a fault, or a proxy's page in place of one.
+    for (const answer of [() => new Response(null, { status: 502 }), () => new Response("<html>", { status: 200 })]) {
+      vi.stubGlobal("fetch", () => Promise.resolve(answer()));
+      await click("Enter room");
+      await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+      expect(page()).toContain("The server could not look this room up, so the passphrase was not tried.");
+      expect(page()).not.toContain("did not answer");
+    }
+  });
+
+  it("still says so when the server knows no such room", async () => {
+    await enter(() => Promise.resolve(new Response(JSON.stringify({ found: false }), { status: 200 })));
+    expect(page()).toContain("no longer exists");
   });
 });

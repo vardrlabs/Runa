@@ -1292,6 +1292,23 @@ fn ticket_body(ticket: &str) -> Value {
     serde_json::from_slice(&B64U.decode(ticket.split_once('.').unwrap().0).unwrap()).unwrap()
 }
 
+/// A room a ticket brought back tells whoever joins how long it takes no
+/// removal and no link change, so a page need not ask in vain. Any other room
+/// leaves the field out.
+#[tokio::test]
+async fn a_join_in_a_rooms_first_minute_after_a_restart_is_told_how_long_no_removal_is_taken() {
+    let room_id = rand16();
+    let auth = rand32();
+    let (server, _state) = spawn_with_state(keyed()).await;
+    assert_eq!(restore(&server, &earlier_ticket(room_id, &auth, 30)).await, 201);
+    let ack = try_join(&server, &hex::encode(room_id), auth).await.unwrap();
+    let wait = ack["removal_wait_secs"].as_u64().expect("the wait is named");
+    assert!((1..=60).contains(&wait), "{wait}");
+    let k = create(&server).await;
+    let ack = try_join(&server, &k.hex, k.auth).await.unwrap();
+    assert!(ack.get("removal_wait_secs").is_none(), "{ack}");
+}
+
 /// Audit T1. A room brought back from a ticket can be removed from by a
 /// member who still holds that ticket. If the process then stops (or
 /// crashes) within the ticket's lifetime, the removed member's ticket used to

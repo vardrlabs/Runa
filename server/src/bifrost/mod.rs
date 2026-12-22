@@ -186,6 +186,11 @@ struct JoinAck {
     /// than derived from the client's own clock so that a difference between
     /// the two clocks cannot masquerade as tampering.
     elapsed_secs: u64,
+    /// Seconds left in which the room takes no removal and no link change,
+    /// after a restart ticket brought it back (amendment I). Left out when it
+    /// takes them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removal_wait_secs: Option<u64>,
     ceiling_optout: bool,
     kdf: KdfJson,
     /// True only when the JOIN asked for acks. A client that predates them
@@ -817,6 +822,7 @@ async fn run_connection(
             older_root,
             ttl: ttl_json(&room),
             elapsed_secs: crate::runar::room::unix_now().saturating_sub(room.created_unix),
+            removal_wait_secs: Some(room.removal_wait_secs()).filter(|s| *s > 0),
             ceiling_optout: room.ceiling_optout,
             kdf: KdfJson {
                 alg: "argon2id",

@@ -46,7 +46,7 @@ Encrypted body = `counter` (8 B BE) `||` AES-256-GCM output `||` tag (16 B).
 | Value | Name | Dir | Body |
 |---|---|---|---|
 | 0x01 | JOIN | C→S | JSON `{auth_key_b64? (32 B), session_pubkey_b64 (32 B), client_version, acks?, indexed?, heartbeat?, kx_pubkey?, kx_sig?, reload_notice?}`; amendments E, G, H, J; `reload_notice` (from 0.5.6) says the page understands 4016 |
-| 0x02 | JOIN_ACK | S→C | JSON `{peer_id, epoch, log_len, base_index, has_snapshot, older_root, ttl, elapsed_secs, ceiling_optout, kdf:{alg,m,t,p,salt_b64}, config_blob?, roster:[{peer_id,pubkey_b64,joined_at_seq,kx_pubkey?,kx_sig?}], acks?, limits?:{max_frame_bytes,frames_per_sec,bytes_per_sec}, indexed?, heartbeat?, log_id, root_epoch}`; amendments E, G, H, I, J; `older_root`, amendment K |
+| 0x02 | JOIN_ACK | S→C | JSON `{peer_id, epoch, log_len, base_index, has_snapshot, older_root, ttl, elapsed_secs, removal_wait_secs?, ceiling_optout, kdf:{alg,m,t,p,salt_b64}, config_blob?, roster:[{peer_id,pubkey_b64,joined_at_seq,kx_pubkey?,kx_sig?}], acks?, limits?:{max_frame_bytes,frames_per_sec,bytes_per_sec}, indexed?, heartbeat?, log_id, root_epoch}`; amendments E, G, H, I, J; `older_root`, amendment K |
 | 0x03 | DOC_UPDATE | both | encrypted Yjs update, or one part of a split one; amendment E |
 | 0x04 | DOC_SYNC_REQ | C→S | JSON `{from_index}` (index form; state vectors leak clocks and are not used) |
 | 0x05 | DOC_SYNC_RESP | S→C | one or more encrypted entries: snapshot blob then tail |
@@ -89,7 +89,8 @@ key has been checked, the server turns it away, with one of two codes:
   link, then reload the tab; a Highest-security room adds that the tab alone
   holds the room's key. It does not navigate away and does not wipe on the
   notice. An idle room's expiry clock stops, since the tab can no longer see
-  the room's activity; an absolute deadline still runs. A 4016 that answers
+  the room's activity; an absolute deadline still runs. (The same holds for a
+  tab that was removed or left out, 4014 and 4017.) A 4016 that answers
   the first JOIN shows the same notice in place of "connecting"; before the
   room has said its level, a 0.6.0 page uses the Highest wording for an
   unlisted room, since its key is then in the tab's memory only. 0.6.0 pages
@@ -546,6 +547,24 @@ window were lost, and nothing noticed.
   client abandons it without waiting for the browser to agree. Yjs discards
   what it already holds, so resending something that did arrive costs log
   space and nothing else.
+- An update the log refused is not sent again as it was, and nothing written
+  after it is sent on its own: it builds on the refused one, so the log would
+  store it and nobody could apply it. (Through 0.5.6 it was sent, and nothing
+  that tab wrote reached anyone again.) Ten seconds later, with up to a fifth
+  more so that the tabs of a full room do not all try at once, the client sends
+  one update with everything the log is missing from its copy as it is then,
+  without the rest of the document. Each refusal doubles the wait, up to two
+  minutes. A reconnect does not cut it short, but if the join finds a new log
+  (amendment I) the whole document goes out at once. One that takes several
+  frames leaves parts in the log when it is refused, so it is tried again only
+  after five minutes, then ten, twenty and so on up to an hour, for as long as
+  the tab is open, or within seconds once it is at most half the size of the
+  smallest one refused. In Steady mode it leaves on a tick like any edit.
+  Nothing counts as made good until an update with everything refused so far is
+  stored: one refused while that update waited goes into the next. The page
+  says that the room lacks something from the first `{ok: false}` until then,
+  and goes by that answer, not by ERROR 4004, which the server may drop when
+  the connection's queue is full.
 - No encrypted frame is sent before JOIN_ACK. Until then the client does not
   know the peer id that receivers bind into the AAD, so anything it sent would
   be rejected by every peer while the server stored it regardless.
@@ -1133,7 +1152,11 @@ its sender, the time and the join sequence number the next peer would get. It
 cannot read the request, so the record is that sender's most recent request;
 one sender's request never replaces another's. In the first 60 seconds after a
 restart ticket brings a room back it records and relays no request (amendment
-I). The proposer's page is not told: its vote runs out as unanswered, or, when
+I). JOIN_ACK says how much of that is left in `removal_wait_secs`, whole seconds
+rounded up, and leaves the field out when the room takes requests. A page that
+got one does not ask until it has passed, and says why; it believes at most 60
+seconds, and nothing that is not a positive number. A page that does not know
+the field asks and is not told: its vote runs out as unanswered, or, when
 nobody else had to approve, its commit is not echoed. A record counts for 150
 seconds. A step leaves these records as they are, and a re-root clears them
 all. For each connected member the server also notes when its latest

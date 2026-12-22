@@ -1338,6 +1338,20 @@ impl Room {
         self.vote_checks.load(Ordering::Relaxed)
     }
 
+    /// How many seconds from now the room takes no removal and no link change,
+    /// because a restart ticket brought it back less than
+    /// `CARRY_OVER_WINDOW` ago. 0 once it does. Rounded up, so a page that
+    /// waits this long never asks too early.
+    pub fn removal_wait_secs(&self) -> u64 {
+        self.removal_wait_secs_at(clock())
+    }
+
+    fn removal_wait_secs_at(&self, now: Instant) -> u64 {
+        let until = self.epochs.lock().unwrap().carried_over_until;
+        let left = until.map_or(Duration::ZERO, |u| u.saturating_duration_since(now));
+        left.as_secs() + u64::from(left.subsec_nanos() > 0)
+    }
+
     /// An EVICT_REQUEST from `sender` is being relayed (amendment K). Remember
     /// who could have seen it: everyone who joined before now. False if the
     /// request opens nothing and is not to be relayed: its sender is gone, or
@@ -5879,6 +5893,10 @@ mod carry_over_tests {
         let rr = ReRoot { at_epoch: 1, root: 0, target, voters, verifier, salt: test_salt(), config_blob: None };
 
         assert!(!r.note_evict_request_at(m, t + secs(59)), "a request in the first minute is not relayed");
+        // What a page is told in its JOIN_ACK covers the whole wait.
+        let wait = r.removal_wait_secs_at(t);
+        assert!((60..=61).contains(&wait), "{wait}");
+        assert_eq!(r.removal_wait_secs_at(t + secs(61)), 0);
         assert_eq!(r.step_epoch(1, t + secs(59), Duration::ZERO, &frame, other, &none), Offer::Advanced, "it held the room's key");
         assert_eq!(r.admit_commit(1, target, &[m, other], &verifier, m, t + secs(59)), Err(Refusal::CarriedOver));
         assert_eq!(r.commit_eviction(&rr, t + secs(59), &frame, m, &none, &none, None), Err(Refusal::CarriedOver));
