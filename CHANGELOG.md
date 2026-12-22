@@ -27,10 +27,11 @@ a new room.
   same happened to them. It took a member with a changed client and ten bytes,
   and it is in every release from 0.2.0-rc.2 to 0.6.0. The library that merges
   edits took such an update in halfway and then stopped reporting changes for
-  good. Two others like it could stop the room's history from being saved for
-  newcomers and from being filled in again after a restart. RÚNA now reads the
-  whole of every update before it touches the document, and drops one that is
-  damaged or that the library would stumble over.
+  good. Others like it could make the room look empty to newcomers, or keep it
+  from being filled in again after a restart. RÚNA now reads the whole of every
+  update before it touches the document, drops one that is damaged or has a form
+  I know the library stumbles over, and doesn't let a forged entry stand in for
+  text that is already there.
 - **A room's document now takes in plain text and nothing else.** The same
   library can also carry objects, formatting and nested documents, which RÚNA
   never writes, and a member with a changed client could send them anyway. 0.6.0
@@ -42,7 +43,10 @@ a new room.
 - **A member could hide what you were about to type.** Your tab writes under a
   number, and a changed client could delete that number's next characters before
   you had typed them. Your text then showed on your screen and on nobody else's.
-  Your tab now takes a new number as soon as such an update reaches it.
+  Your tab now takes a new number as soon as such an update reaches it. What you
+  type in that same moment can still be lost, and in some cases what you type
+  after it stays hidden from the others too, until the page notices that the
+  copies differ.
 
 ### Fixed
 

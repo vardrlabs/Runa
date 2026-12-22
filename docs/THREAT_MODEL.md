@@ -689,19 +689,28 @@ writes the editor's text and is not affected. The worker holds a copy of
 the text; it is stopped in the wipe and dies with the page.
 
 A hostile member can send any bytes as an edit. Each page reads an update to its
-end before any of it goes into the document (`web/src/doc/update-check.ts`), and
-drops it if it is damaged, holds anything but plain text of the one document, or
-has one of the forms the library is known to stumble over. Up to 0.6.0 the page let the library find
-out on the way, and ten bytes could leave every tab in the room, and everyone who
-joined later, no longer sending or showing edits without a word. A member can
-still write and delete whatever they like in a room, since that is what being a
-member means. They can also write under the number the library gave somebody
-else's tab, or delete ahead of time what that tab is about to write. The tab
-takes a new number as soon as such an update reaches it, but what its owner
-typed in between can be missing for the others, and a member who keeps at it can
-keep doing that. Two tabs that got a hostile member's updates in a different
-order can also end up with different text. The page compares copies and warns
-when they differ.
+end before any of it goes into the document (`web/src/doc/update-check.ts`). It
+drops the update if it is damaged, holds anything but plain text of the one
+document, or has a form I know the library stumbles over. After taking one in it
+also lets go of waiting entries that claim a place the document has already
+filled. Up to 0.6.0 the page let the library find out on the way, and ten bytes
+could leave every tab in the room, and everyone who joined later, no longer
+sending or showing edits without a word.
+
+What is left is that members are trusted with the document. A member can write
+and delete whatever they like in a room. They can write under the number the
+library gave somebody else's tab, or delete ahead of time what that tab is about
+to write. The tab takes a new number as soon as such an update reaches it, but
+what its owner types in that moment can disappear for the others or for
+everyone, and a member who keeps at it can keep doing that. With updates that
+cross somebody's typing, a member can also keep what that tab writes afterwards
+from the others without sending anything more. The page asks for the room's log
+again when the copies differ, which brings the text back unless a snapshot from
+another tab has replaced that log. A member can also
+make tabs that got updates in a different order hold different text, and can
+send updates that are slow to take in. The page compares its copy with the
+others and warns when more than half of them agree on another text, so in a room
+of three, one member who reports something false can keep that warning away.
 
 Undo needs the text you deleted, so your tab keeps it. It is in that tab's
 memory only (`web/src/doc/history.ts`), about 8 MB on top of the largest single

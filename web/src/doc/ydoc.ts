@@ -231,9 +231,33 @@ export class RunaDoc {
     this.applyingRemote = true;
     try {
       Y.applyUpdate(this.ydoc, update, "remote");
+      this.settleParked();
       if (ahead) this.ydoc.clientID = new Y.Doc().clientID;
     } finally {
       this.applyingRemote = false;
+    }
+  }
+
+  /// Lets go of whatever Yjs has parked that this copy already has.
+  ///
+  /// An entry that waits for another is parked, and passed on in snapshots so
+  /// that it is not lost. Yjs parks one that waits for something that never
+  /// comes even when it names a place this copy has long filled, and may then
+  /// write the parked entry in a snapshot instead of the real one. A forged
+  /// copy of a document's first entry made every snapshot read as empty to
+  /// whoever joined, with nothing to see in the room. It also held back all
+  /// that came after it. Real entries at a known place are known already, so
+  /// nothing honest is let go of here.
+  private settleParked(): void {
+    const { store } = this.ydoc;
+    for (;;) {
+      const parked = store.pendingStructs;
+      if (!parked) return;
+      const { structs } = Y.decodeUpdateV2(parked.update);
+      if (!structs.some((s) => !(s instanceof Y.Skip) && s.id.clock < Y.getState(store, s.id.client))) return;
+      store.pendingStructs = null;
+      // What was held back by the part that is cut off can go in now.
+      Y.applyUpdateV2(this.ydoc, Y.diffUpdateV2(parked.update, Y.encodeStateVector(this.ydoc)), "remote");
     }
   }
 

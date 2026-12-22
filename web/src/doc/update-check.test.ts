@@ -159,6 +159,77 @@ describe("a member who writes under this tab's number, ahead of it", () => {
   });
 });
 
+describe("a forged copy of what a tab has written, waiting for something that never comes", () => {
+  const varint = (n: number): number[] => (n > 127 ? [128 | n % 128, ...varint(Math.floor(n / 128))] : [n]);
+  /// One deleted entry in the place of the author's first, behind a neighbour
+  /// nobody has. A second author, with a higher number, makes Yjs write it in
+  /// front of the real one.
+  const forged = (id: number) => {
+    const higher = id + 1;
+    return Uint8Array.from([
+      2, 1, ...varint(higher), 1, 1, ...TEXT, 1,
+      1, ...varint(id), 0, 129, 7, 0, 1, 0,
+    ]);
+  };
+
+  it("does not take the place of the real text in a snapshot", async () => {
+    const a = member();
+    await a.type("the room's text. ");
+    const b = member(a.sent[0]);
+    const evil = forged(a.doc.ydoc.clientID);
+    expect([a.take(evil), b.take(evil)]).toEqual([true, true]);
+    await a.type("typed after. ");
+    b.doc.applyRemote(a.sent[1]);
+    for (const from of [a, b]) {
+      const late = member(wrapWithLengthAndPad(Y.encodeStateAsUpdate(from.doc.ydoc)));
+      expect(late.doc.value).toBe("the room's text. typed after. ");
+      expect(late.sent).toHaveLength(0);
+    }
+  });
+
+  it("nor when it came before the real one", async () => {
+    const a = member();
+    await a.type("the room's text. ");
+    const b = member();
+    b.take(forged(a.doc.ydoc.clientID));
+    b.doc.applyRemote(a.sent[0]);
+    expect(b.doc.value).toBe("the room's text. ");
+    const late = member(wrapWithLengthAndPad(Y.encodeStateAsUpdate(b.doc.ydoc)));
+    expect(late.doc.value).toBe("the room's text. ");
+  });
+
+  it("does not hold back what is typed next", async () => {
+    const a = member();
+    await a.type("hello ");
+    const b = member(a.sent[0]);
+    const id = a.doc.ydoc.clientID;
+    const both = (bytes: Uint8Array) => [a, b].forEach((m) => m.take(bytes));
+    both(Uint8Array.from([1, 1, ...varint(id), 0, 129, 7, 0, 1, 0]));
+    // Crosses with what the tab types.
+    const crossing = Uint8Array.from([1, 1, ...varint(id), 7, 132, ...varint(id), 6, 9, ...Array(8).fill(35), 33, 0]);
+    b.take(crossing);
+    await a.type("one ");
+    a.take(crossing);
+    await a.type("two");
+    for (const u of a.sent.slice(1)) b.doc.applyRemote(u);
+    expect(b.doc.value).toBe(a.doc.value);
+    expect(b.doc.value).toContain("two");
+  });
+
+  it("keeps what really waits for something, and passes it on", async () => {
+    const a = member();
+    for (const s of ["one ", "two ", "three"]) await a.type(s);
+    const b = member(a.sent[0]);
+    b.doc.applyRemote(a.sent[2]);
+    expect(b.doc.value).toBe("one ");
+    const late = member(wrapWithLengthAndPad(Y.encodeStateAsUpdate(b.doc.ydoc)));
+    for (const m of [b, late]) {
+      m.doc.applyRemote(a.sent[1]);
+      expect(m.doc.value).toBe("one two three");
+    }
+  });
+});
+
 describe("what members really send", () => {
   it("is never refused: edits, undone and not, merged, cut out and with gaps", () => {
     let state = 5;
