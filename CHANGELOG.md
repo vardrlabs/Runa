@@ -241,6 +241,53 @@ under the fixed handover.
   It now writes your host name, once. If you ran it before, look in
   `/etc/caddy/Caddyfile` for blocks that start with `runa.example.com` and
   delete them. This was in every release since 0.2.0-rc.2.
+- **An edit the server had no room for no longer cuts a tab off from everyone
+  else.** When a room's history or the whole server's was full, the server
+  refused an edit and the page dropped it. Everything that tab wrote later
+  builds on the dropped edit, so the server stored it and nobody else could read
+  it, for as long as the tab was open, and the page could stop saying so. One
+  large paste was enough, or one keystroke at a moment when somebody had filled
+  the space all rooms share. The page now keeps what you write after a refusal
+  and sends all of it in one piece once there is room. It tries after ten
+  seconds and then at growing gaps, and says so until everything has gone out.
+  An edit too large for one message is tried less often, at most an hour apart,
+  because every try that is refused takes space from the others. By reading the
+  code, 0.5.6 and earlier have this.
+- **A tab no longer clears itself while the room is alive.** The server ends an
+  idle room only once nobody is in it, but each page also ran a clock of its own
+  from the last edit it had seen. A tab that was offline when that clock ran out
+  wiped what you had just written, and said that the room was destroyed, while
+  the others were still working in it. An offline tab now keeps its text until
+  it is back in the room or you close it, and a connected one asks the server
+  before it clears itself. Someone joining counts as activity on every tab. A
+  room with a fixed end still ends then, everywhere. The price is that an
+  offline tab leaves an idle room's text on its screen, and the threat model
+  says so. By reading the code, 0.5.6 and earlier have this.
+- **The editor can be typed in again when a countdown is called off.** In an
+  idle room's last seconds the editor turns read-only. If somebody else then
+  typed, the countdown went away and the editor stayed locked.
+- **A slow reply no longer finishes over a newer one.** When a connection
+  dropped right after joining, the page could say SECURE while it was offline,
+  and with two joins close together the older one could finish last and put its
+  settings back.
+- **The page says why when a room is full or the server doesn't answer.** A full
+  room left a newcomer on "Connecting" with no reason, and a passphrase that was
+  never tried, because the server hadn't answered, was called wrong.
+- **A PDF fits wide tables and long links on the page, and says when it can't
+  fit everything.** The last columns of a wide table, the end of a long link and
+  most of a table row taller than a page were left out of the PDF, and nothing
+  said so. If something still doesn't fit, the page now asks before it prints
+  and points at Markdown export, which has all of it.
+- **Export and the votes work from the keyboard, and your next space no longer
+  answers them.** Opening Export left the keyboard in the editor, so it couldn't
+  be used without a mouse. A request to shred, to remove someone or to change
+  the link put the focus on one of its buttons, so whoever was typing answered
+  it by accident. Now each dialog takes the focus itself, keeps Tab inside, and
+  gives the focus back.
+- **The shred dialog says when the server can take up to a minute.** If somebody
+  left in the last 30 seconds, a reload of your own tab included, or the server
+  has just restarted, it waits before it destroys its encrypted copy. Opening
+  the link again in that time can keep the room, and the page now says so.
 - **A join could in principle lock up the server.** The server built its reply
   to a join while holding the room log's read lock and asking for it twice
   more in the same statement. Rust's standard lock makes a new reader wait
@@ -261,6 +308,15 @@ under the fixed handover.
   the instant it is back. The server now records the destruction before the
   room leaves and checks for it again under that lock. This was in every
   release with restart tickets, from 0.5.0.
+
+### Known limit
+
+- **Undo can take out someone else's text.** If somebody writes above the place
+  you last typed and you then press undo, the editor undoes at the old position,
+  so it can delete some of their text and leave some of yours. As far as I can
+  tell from the code it has always been like this. The usual way to fix it keeps
+  deleted text in the document's history, where people who join later could dig
+  it out, so I want to think that through before I change it.
 
 ### Security
 
@@ -533,6 +589,16 @@ under the fixed handover.
   ms waiting for its tick, plus anything still queued because the connection
   was down or a key hadn't arrived. Tabs on 0.5.6 and earlier read the padded
   frames as usual. The threat model and the button's tooltip now say exactly
+  this.
+- **A member could shift where everyone else's typing lands.** Somebody with a
+  changed client could put things in the document that no editor shows, such as
+  embedded objects or carriage returns. The page used the editor's positions as
+  positions in the shared text, so from then on every edit by anyone landed that
+  many characters to the left, and Backspace deleted the wrong ones. Nothing
+  showed why, and joining again didn't cure it. Typing now lands where you type
+  it, whatever the document holds, and no tab answers a hostile message with one
+  of its own. An unusual line separator in a document also no longer opens a
+  browser dialog in everyone's tab. By reading the code, 0.5.6 and earlier have
   this.
 - **A few tens of kilobytes of markdown could freeze everyone's tab.** Some
   shapes of markdown take time that grows with the square of their length to
