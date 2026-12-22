@@ -38,25 +38,41 @@
 //! small frame from someone who has sent little lately finishes early and
 //! goes next, whatever size the flood's frames are (flood review 2, R1).
 //!
-//! An address keeps the place it had when it started waiting. The place used
-//! to be worked out again from the current virtual time every time a frame
-//! asked, so a large frame's tag slid back as fast as others were served:
-//! against 31 addresses sending small frames a 1 MiB frame waited about 16
-//! minutes, and one address reconnecting a few times a second held it for
-//! good, because an address was forgotten with its last connection (Mythos
-//! audit, MF-1). A page gives a held frame up after two minutes and comes
-//! back as a newcomer to every vote. An address is now remembered until the
-//! virtual time has passed its last frame, which is when remembering it
-//! stops making a difference.
+//! A frame's start is worked out once, when it starts waiting. It used to be
+//! worked out again from the current virtual time every time it asked, so a
+//! large frame's tag slid back as fast as others were served: against 31
+//! addresses sending small frames a 1 MiB frame waited about 16 minutes, and
+//! one address reconnecting a few times a second held it for good, because an
+//! address was forgotten with its last connection (Mythos audit, MF-1). A
+//! page gives a held frame up after two minutes and comes back as a newcomer
+//! to every vote. An address is now remembered until the virtual time has
+//! passed its last frame, which is when remembering it stops making a
+//! difference.
 //!
 //! Shares alone still give no bound a room can promise: a member sharing an
 //! address with sixteen flooding connections, against fifteen more flooding
 //! addresses, has a sixteenth of a sixteenth. So a frame that has waited
-//! `AGED` joins a second line, oldest first, which gets at least three
-//! quarters of what the room sends while anyone is in it. A connection has
-//! one frame waiting at a time, so at most one from each can be older, and no
-//! frame waits longer than `AGED` plus four thirds of what one frame from
-//! every connection takes to send (`longest_wait`), whatever the others do. `Config::settle` keeps that under the page's allowance.
+//! `AGED` goes by age instead. It waits for the aged frames older than it and
+//! for nothing else, and the others may only spend what the aged ones have
+//! earned them, one byte for every three (`credit`). A connection has one
+//! frame waiting at a time, so at most one from each can be older.
+//!
+//! What a frame claims, it can also waste: with the bucket full enough and its
+//! connection busy writing to a client that is not reading, it holds everyone
+//! behind it for nothing. Each aged frame may do that for `STALL` in all, over
+//! its whole life, after which nobody waits for it any more. (Counted again
+//! from each time it asked, thirty stalled connections taking turns held a
+//! frame for minutes; review of the first fix, AB-1.) Together: no frame whose
+//! connection keeps asking waits longer than `longest_wait`, whatever the
+//! others do. `Config::settle` keeps that under the page's allowance.
+//!
+//! Sharing by address has a price: someone typing at the same address as a
+//! flooder shares its debt too, and their edits waited half a minute. So each
+//! connection also has a small allowance of its own (`LIGHT_PART` of the
+//! room's rate, saved up to four seconds of it), and a frame it covers goes as
+//! soon as the bucket can pay, past every line. It is enough for typing and
+//! votes, and thirty-two connections using all of it take an eighth of the
+//! room. A connection starts with none, so coming back buys nothing.
 //!
 //! The address is the client pseudonym the rate limiters use (an IPv6 client
 //! counts by its /64). A visitor over Tor arrives with a pseudonym per
@@ -65,9 +81,9 @@
 //! less than one connection's share, it only stops one address from buying
 //! more by opening more connections.
 //!
-//! A waiting frame whose connection has not asked again for `PRESENT_FOR`
-//! is passed over until it does (its connection is busy writing to a slow
-//! socket, say), so one stalled connection cannot hold the whole room.
+//! Among the frames that are not aged, one whose connection has not asked
+//! again for `PRESENT_FOR` is passed over until it does (its connection is
+//! busy writing to a slow socket, say).
 //!
 //! The lock here is a leaf: taken alone, never while any of the room's locks
 //! are held, like the room's auth limiter.
@@ -92,9 +108,22 @@ const PRESENT_FOR: Duration = Duration::from_millis(500);
 /// How long a frame waits its fair turn before it goes by age instead.
 pub const AGED: Duration = Duration::from_secs(10);
 
+/// How long in all an aged frame may hold up the ones behind it while the
+/// bucket could pay for it and its connection does not ask.
+const STALL: Duration = Duration::from_millis(500);
+
 /// While an aged frame waits, the others get one byte for every three the
 /// aged ones do, so a typed edit still goes after at most about one frame.
 const AGED_SHARE: f64 = 3.0;
+
+/// What the others may send before the first aged frame has earned them
+/// anything: a few edits, votes and joins.
+const FIRST_CREDIT: f64 = 16.0 * 1024.0;
+
+/// Each connection's own allowance, as a part of the room's rate, and how many
+/// seconds of it can be saved up.
+const LIGHT_PART: f64 = 1.0 / 256.0;
+const LIGHT_SAVED: f64 = 4.0;
 
 /// Addresses remembered after their last connection has gone. One is dropped
 /// as soon as it stops mattering, so this is only reached by a client with
@@ -104,32 +133,16 @@ const GONE_KEPT: usize = 256;
 /// The longest a frame can wait in a room of `peers` connections whose
 /// largest frame costs `cost` bytes, at `rate` bytes a second, as long as its
 /// own connection keeps asking: `AGED`, then one frame from every connection
-/// and the others' part beside them. Each can also hold its turn for
-/// `PRESENT_FOR` without taking it, by not reading what it is sent.
+/// and the others' part beside them, and `STALL` for each that wastes its
+/// turn, all while every connection spends its own allowance too. One more of
+/// each allows for the frame's own cost and for the wait between two asks.
 pub fn longest_wait(peers: usize, cost: usize, rate: u64) -> Duration {
-    let turn = cost as f64 / rate.max(1) as f64 + PRESENT_FOR.as_secs_f64();
-    AGED + Duration::from_secs_f64((peers as f64 + 1.0) * turn * (1.0 + 1.0 / AGED_SHARE))
-}
-
-/// How a frame leaves the line, for the credit it earns or spends.
-#[derive(Clone, Copy, PartialEq)]
-enum Turn {
-    /// No aged frame is waiting: nobody owes anybody.
-    Plain,
-    /// The oldest aged frame.
-    ByAge,
-    /// Any other, on what the aged ones have earned it.
-    OnCredit,
-}
-
-impl Turn {
-    fn credit(self, credit: f64, cost: f64, cap: f64) -> f64 {
-        match self {
-            Turn::Plain => 0.0,
-            Turn::ByAge => (credit + cost / AGED_SHARE).min(cap),
-            Turn::OnCredit => credit - cost,
-        }
-    }
+    // The bucket never fills slower than this for the lines; past 128
+    // connections the allowances would take over half of it, and `Config`
+    // has made such a room smaller long before.
+    let left = (1.0 - peers as f64 * LIGHT_PART).max(0.5);
+    let turn = cost as f64 / rate.max(1) as f64 * (1.0 + 1.0 / AGED_SHARE) / left + STALL.as_secs_f64();
+    AGED + Duration::from_secs_f64((peers as f64 + 1.0) * turn)
 }
 
 struct Waiting {
@@ -137,11 +150,24 @@ struct Waiting {
     address: String,
     /// Its finishing tag among its own address's frames.
     finish: f64,
+    /// Where its address may start in the room's line: the later of where the
+    /// address's last frame had finished and the virtual time, when this frame
+    /// started waiting.
+    start: f64,
     /// The order frames first asked in.
     seq: u64,
     cost: f64,
     since: Instant,
     asked: Instant,
+    /// How long it has held others up for nothing (`STALL`).
+    stalled: Duration,
+}
+
+impl Waiting {
+    /// Whether frames younger than this one wait for it by age.
+    fn claims(&self, now: Instant) -> bool {
+        now.duration_since(self.since) >= AGED && self.stalled < STALL
+    }
 }
 
 /// One client address's place in its room's line.
@@ -150,9 +176,6 @@ struct Address {
     connections: usize,
     /// Where its latest frame finished, in the room's line.
     finish: f64,
-    /// Where its next frame starts there, while it has one waiting. Set once,
-    /// when it starts waiting, and moved only by its own frames.
-    start: Option<f64>,
     /// The virtual time among its own connections.
     clock: f64,
 }
@@ -188,12 +211,15 @@ pub struct Flow<'a> {
     address: String,
     /// Where this connection's latest frame finished, among its address's.
     finish: f64,
+    /// What is left of its own allowance, and since when.
+    light: f64,
+    light_at: Option<Instant>,
 }
 
 impl Drop for Flow<'_> {
     fn drop(&mut self) {
         let mut s = self.budget.state.lock().unwrap();
-        s.leave_line(self.id, &self.address);
+        s.waiting.retain(|w| w.flow != self.id);
         if let Some(a) = s.addresses.get_mut(&self.address) {
             a.connections -= 1;
         }
@@ -202,14 +228,28 @@ impl Drop for Flow<'_> {
 }
 
 impl State {
-    /// Take `flow`'s waiting frame, if any, out of line without passing it.
-    fn leave_line(&mut self, flow: u64, address: &str) {
-        self.waiting.retain(|w| w.flow != flow);
-        if !self.waiting.iter().any(|w| w.address == address) {
-            if let Some(a) = self.addresses.get_mut(address) {
-                a.start = None;
+    /// Move to `now`: refill the bucket, and count the time the oldest
+    /// claiming frames have wasted since the last look. The bucket could pay
+    /// for such a frame and it was not taken, so nobody behind it could go.
+    /// One that has used up its `STALL` stops claiming, and what is left of
+    /// the time falls to the next.
+    fn advance(&mut self, now: Instant, rate: f64, capacity: f64) {
+        let mut from = 0.0;
+        let elapsed = now.duration_since(self.last).as_secs_f64();
+        let mut claiming: Vec<usize> = (0..self.waiting.len()).filter(|i| self.waiting[*i].claims(now)).collect();
+        claiming.sort_by_key(|i| self.waiting[*i].seq);
+        for i in claiming {
+            let w = &mut self.waiting[i];
+            from = f64::max(from, (w.cost - self.tokens) / rate);
+            if from >= elapsed {
+                break;
             }
+            let wasted = Duration::from_secs_f64(elapsed - from).min(STALL - w.stalled);
+            w.stalled += wasted;
+            from += wasted.as_secs_f64();
         }
+        self.tokens = (self.tokens + elapsed * rate).min(capacity);
+        self.last = now;
     }
 
     /// Drop every address that has no connection and whose last frame the
@@ -232,61 +272,33 @@ impl State {
         }
     }
 
-    /// Where `address`'s next frame starts in the room's line.
-    fn start_of(&self, address: &str) -> f64 {
-        self.addresses.get(address).map_or(self.clock, |a| a.start.unwrap_or(a.finish.max(self.clock)))
-    }
-
-    /// The room's line as it stands, as (flow, cost, turn): every frame that is
-    /// waiting and still asked for, plus `extra` (a frame asking for the first
-    /// time), in the order they will go. Within an address, frames go in the
-    /// order of their tags among its own, and take the room's tags one after
-    /// the other from where the address starts.
-    fn line(&self, now: Instant, extra: Option<&Waiting>, cap: f64) -> Vec<(u64, f64, Turn)> {
-        let mut present: Vec<&Waiting> =
-            self.waiting.iter().filter(|w| now.duration_since(w.asked) <= PRESENT_FOR).chain(extra).collect();
+    /// The shares' line as it stands, as (flow, finishing tag, cost): every
+    /// frame that is not claiming by age, is waiting and still asked for, plus
+    /// `extra` (a frame asking for the first time). Within an address, frames
+    /// go in the order of their tags among its own, and take the room's tags
+    /// one after the other from where the address's last frame finished, none
+    /// starting before it was there.
+    fn shares(&self, now: Instant, extra: Option<&Waiting>) -> Vec<(u64, f64, f64)> {
+        let mut present: Vec<&Waiting> = self
+            .waiting
+            .iter()
+            .filter(|w| !w.claims(now) && now.duration_since(w.asked) <= PRESENT_FOR)
+            .chain(extra)
+            .collect();
         present.sort_by(|a, b| {
             a.address.cmp(&b.address).then(a.finish.total_cmp(&b.finish)).then(a.cost.total_cmp(&b.cost)).then(a.seq.cmp(&b.seq))
         });
-        let mut fair: Vec<(f64, &Waiting)> = Vec::with_capacity(present.len());
-        let mut at = (None, 0.0);
+        let mut line: Vec<(u64, f64, f64, u64)> = Vec::with_capacity(present.len());
+        let mut at: (Option<&String>, f64) = (None, 0.0);
         for w in &present {
             if at.0 != Some(&w.address) {
-                at = (Some(&w.address), self.start_of(&w.address));
+                at = (Some(&w.address), self.addresses.get(&w.address).map_or(0.0, |a| a.finish));
             }
-            at.1 += w.cost;
-            fair.push((at.1, w));
+            at.1 = at.1.max(w.start) + w.cost;
+            line.push((w.flow, at.1, w.cost, w.seq));
         }
-        fair.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cost.total_cmp(&b.1.cost)).then(a.1.seq.cmp(&b.1.seq)));
-        let mut aged: Vec<&Waiting> = present.iter().copied().filter(|w| now.duration_since(w.since) >= AGED).collect();
-        aged.sort_by_key(|w| w.seq);
-
-        // The two lines merged: the oldest aged frame, unless the others have
-        // earned enough for the one that is next among them.
-        let mut line = Vec::with_capacity(present.len());
-        let mut gone = std::collections::HashSet::with_capacity(present.len());
-        let (mut f, mut a) = (0, 0);
-        let mut credit = self.credit;
-        while f < fair.len() {
-            let next = fair[f].1;
-            if gone.contains(&next.flow) {
-                f += 1;
-                continue;
-            }
-            while a < aged.len() && gone.contains(&aged[a].flow) {
-                a += 1;
-            }
-            let (pick, turn) = match aged.get(a) {
-                None => (next, Turn::Plain),
-                // Its fair turn and its turn by age at once.
-                Some(oldest) if credit < next.cost || oldest.flow == next.flow => (*oldest, Turn::ByAge),
-                Some(_) => (next, Turn::OnCredit),
-            };
-            credit = turn.credit(credit, pick.cost, cap);
-            gone.insert(pick.flow);
-            line.push((pick.flow, pick.cost, turn));
-        }
-        line
+        line.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)).then(a.3.cmp(&b.3)));
+        line.into_iter().map(|(flow, tag, cost, _)| (flow, tag, cost)).collect()
     }
 }
 
@@ -300,7 +312,7 @@ impl RoomBudget {
                 tokens: capacity,
                 last: now,
                 clock: 0.0,
-                credit: 0.0,
+                credit: FIRST_CREDIT,
                 waiting: Vec::new(),
                 addresses: HashMap::new(),
                 next_flow: 0,
@@ -319,9 +331,9 @@ impl RoomBudget {
         let id = s.next_flow;
         s.addresses
             .entry(address.to_string())
-            .or_insert(Address { connections: 0, finish: 0.0, start: None, clock: 0.0 })
+            .or_insert(Address { connections: 0, finish: 0.0, clock: 0.0 })
             .connections += 1;
-        Flow { budget: self, id, address: address.to_string(), finish: 0.0 }
+        Flow { budget: self, id, address: address.to_string(), finish: 0.0, light: 0.0, light_at: None }
     }
 
     /// Spend `cost` for one frame from `flow`. `Err` carries how long to hold
@@ -332,11 +344,22 @@ impl RoomBudget {
         // `now` was read before the lock: a caller that waited for it can
         // hold an earlier instant than the one before it (flood review F5).
         let now = now.max(s.last);
-        let elapsed = now.duration_since(s.last).as_secs_f64();
-        s.tokens = (s.tokens + elapsed * self.rate).min(self.capacity);
-        s.last = now;
+        s.advance(now, self.rate, self.capacity);
+        let saved = flow.light_at.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
+        flow.light = (flow.light + saved * self.rate * LIGHT_PART).min(LIGHT_SAVED * self.rate * LIGHT_PART);
+        flow.light_at = Some(now);
 
         let at = s.waiting.iter().position(|w| w.flow == flow.id);
+        // On its own allowance: past every line, and out of nobody's share.
+        let own = at.map_or((cost as f64).min(self.capacity), |i| s.waiting[i].cost);
+        if flow.light >= own && s.tokens >= own {
+            flow.light -= own;
+            s.tokens -= own;
+            if let Some(i) = at {
+                s.waiting.swap_remove(i);
+            }
+            return Ok(());
+        }
         let fresh = match at {
             Some(i) => {
                 s.waiting[i].asked = now;
@@ -344,64 +367,99 @@ impl RoomBudget {
             }
             None => {
                 let cost = (cost as f64).min(self.capacity);
-                let local = s.addresses.get(&flow.address).map_or(0.0, |a| a.clock);
+                let (local, last) = s.addresses.get(&flow.address).map_or((0.0, 0.0), |a| (a.clock, a.finish));
                 flow.finish = flow.finish.max(local) + cost;
                 s.next_seq += 1;
                 Some(Waiting {
                     flow: flow.id,
                     address: flow.address.clone(),
                     finish: flow.finish,
+                    start: last.max(s.clock),
                     seq: s.next_seq,
                     cost,
                     since: now,
                     asked: now,
+                    stalled: Duration::ZERO,
                 })
             }
         };
-        let line = s.line(now, fresh.as_ref(), self.capacity);
+        let me = at.map_or_else(|| fresh.as_ref().expect("a frame not waiting is fresh"), |i| &s.waiting[i]);
+        let (cost, seq, aged) = (me.cost, me.seq, me.claims(now));
+        // By age: what the older aged frames and this one need.
+        let older: f64 = s.waiting.iter().filter(|w| w.seq < seq && w.claims(now)).map(|w| w.cost).sum();
+        let by_age = aged && s.tokens >= older + cost;
+        // By its share: what the frames ahead of it there and this one need,
+        // and, while anyone waits by age, have been earned. An aged frame
+        // still has its share, and takes whichever turn comes first.
+        let line = s.shares(now, if aged { Some(me) } else { fresh.as_ref() });
         let mine = line.iter().position(|f| f.0 == flow.id).expect("the asking frame is in line");
-        let ahead: f64 = line[..mine].iter().map(|f| f.1).sum();
-        let (_, cost, turn) = line[mine];
-        if s.tokens >= ahead + cost {
+        let ahead: f64 = line[..mine].iter().map(|f| f.2).sum();
+        let tag = line[mine].1;
+        let anyone_aged = s.waiting.iter().any(|w| w.claims(now));
+        let earned = !anyone_aged || s.credit >= ahead + cost;
+        if by_age || (earned && s.tokens >= ahead + cost) {
             s.tokens -= cost;
-            s.credit = turn.credit(s.credit, cost, self.capacity);
+            s.credit = if by_age {
+                (s.credit + cost / AGED_SHARE).min(self.capacity)
+            } else if anyone_aged {
+                s.credit - cost
+            } else {
+                FIRST_CREDIT
+            };
             let me = match at {
                 Some(i) => s.waiting.swap_remove(i),
                 None => fresh.expect("a frame not waiting is fresh"),
             };
-            // The virtual times move on as a fluid fair server's would: by
-            // this frame's cost over the addresses with something in line,
-            // and, within the address, over its connections in line.
-            let start = s.start_of(&me.address);
-            let mut addresses: Vec<&str> = s.waiting.iter().map(|w| w.address.as_str()).chain([me.address.as_str()]).collect();
-            addresses.sort_unstable();
-            addresses.dedup();
-            let n = addresses.len().max(1) as f64;
-            let local = s.waiting.iter().filter(|w| w.address == me.address).count();
-            s.clock += cost / n;
-            if let Some(a) = s.addresses.get_mut(&me.address) {
-                a.finish = start + cost;
-                a.start = (local > 0).then_some(a.finish);
-                a.clock += cost / (local + 1) as f64;
+            // A frame that went by age took nothing from its address's share:
+            // someone typing at the same address does not pay for it. For the
+            // others, the virtual times move on as a fluid fair server's
+            // would: by this frame's cost over the addresses with something in
+            // line, and, within the address, over its connections in line.
+            if !by_age {
+                let mut addresses: Vec<&str> =
+                    s.waiting.iter().map(|w| w.address.as_str()).chain([me.address.as_str()]).collect();
+                addresses.sort_unstable();
+                addresses.dedup();
+                let n = addresses.len().max(1) as f64;
+                let local = s.waiting.iter().filter(|w| w.address == me.address).count() + 1;
+                s.clock += cost / n;
+                if let Some(a) = s.addresses.get_mut(&me.address) {
+                    a.finish = tag;
+                    a.clock += cost / local as f64;
+                }
             }
             return Ok(());
         }
+        // When to ask again: when the bucket could pay for it by either turn.
+        // On credit it goes once an aged frame has earned it, which only that
+        // frame's own turn decides.
+        let mut wait = if earned { (ahead + cost - s.tokens) / self.rate } else { MAX_WAIT.as_secs_f64() };
+        if aged {
+            // The older frames may waste their turns instead of taking them,
+            // and this one can then go that much sooner: it asks by then, so
+            // that it does not waste its own.
+            let wasted: f64 =
+                s.waiting.iter().filter(|w| w.seq < seq && w.claims(now)).map(|w| (STALL - w.stalled).as_secs_f64()).sum();
+            wait = wait
+                .min((older + cost - s.tokens) / self.rate)
+                .min(((cost - s.tokens) / self.rate).max(0.0) + wasted);
+        }
+        // Or when its own allowance will cover it.
+        let light = (cost - flow.light) / (self.rate * LIGHT_PART);
+        if cost <= LIGHT_SAVED * self.rate * LIGHT_PART {
+            wait = wait.min(light.max((cost - s.tokens) / self.rate));
+        }
         if let Some(w) = fresh {
-            let start = s.start_of(&w.address);
-            if let Some(a) = s.addresses.get_mut(&w.address) {
-                a.start = Some(start);
-            }
             s.waiting.push(w);
             self.waits.fetch_add(1, Ordering::Relaxed);
         }
-        let short = ahead + cost - s.tokens;
-        Err(Duration::from_secs_f64(short / self.rate).clamp(MIN_WAIT, MAX_WAIT))
+        Err(Duration::from_secs_f64(wait.max(0.0)).clamp(MIN_WAIT, MAX_WAIT))
     }
 
     /// Take `flow`'s waiting frame, if any, out of line without passing it:
     /// its connection is closing and will never send it.
     pub fn withdraw(&self, flow: &Flow<'_>) {
-        self.state.lock().unwrap().leave_line(flow.id, &flow.address);
+        self.state.lock().unwrap().waiting.retain(|w| w.flow != flow.id);
     }
 
     /// How many frames in this room have had to wait.
@@ -764,12 +822,96 @@ mod tests {
         {
             let mut s = b.state.lock().unwrap();
             for i in 0..1000 {
-                s.addresses.insert(format!("gone-{i}"), Address { connections: 0, finish: 1e12 + i as f64, start: None, clock: 0.0 });
+                s.addresses.insert(format!("gone-{i}"), Address { connections: 0, finish: 1e12 + i as f64, clock: 0.0 });
             }
         }
         drop(b.flow("one more"));
         let s = b.state.lock().unwrap();
         assert_eq!(s.addresses.values().filter(|a| a.connections == 0).count(), GONE_KEPT);
         assert!(s.addresses.contains_key("gone-999"), "the one that owes most is kept");
+    }
+
+    /// Thirty connections park a whole frame each and ask one after another,
+    /// each just before the last one's claim runs out, while one more spends
+    /// what the aged frames earn on small frames that empty the bucket a
+    /// little. The first fix counted a stalled turn again from every ask, and
+    /// this held a whole frame for 235 to 1,112 seconds.
+    #[test]
+    fn stalled_turns_cannot_be_chained_into_a_long_wait() {
+        for (parked, spend, margin) in [(30usize, 0usize, 20u64), (30, 64 * 1024, 20), (30, 16 * 1024, 20), (8, 32 * 1024, 20), (4, 16 * 1024, 10)] {
+            let t0 = Instant::now();
+            let b = RoomBudget::new(MIB as u64, (MIB + 88) as u64, t0);
+            let mut held: Vec<Flow<'_>> = (0..parked).map(|i| b.flow(&format!("parked-{i}"))).collect();
+            let mut spender = b.flow("spender");
+            let mut victim = b.flow("victim");
+            assert!(b.take(&mut spender, MIB, t0).is_ok());
+            for f in held.iter_mut() {
+                assert!(b.take(f, MIB, t0).is_err());
+            }
+            let start = Duration::from_secs(11);
+            let (mut t, mut turn, mut next_ask, mut victim_at) = (Duration::from_millis(5), 0usize, start, start);
+            let limit = longest_wait(32, MIB + 88, MIB as u64);
+            let mut passed = vec![false; parked];
+            let waited = loop {
+                assert!(t < start + limit, "{parked} parked, {spend} B spent: still waiting after {limit:?}");
+                if t >= next_ask {
+                    // The next parked frame asks as the last one's turn ends.
+                    let i = turn % parked;
+                    if !passed[i] {
+                        passed[i] = b.take(&mut held[i], MIB, t0 + t).is_ok();
+                    }
+                    if spend > 0 && b.state.lock().unwrap().tokens >= MIB as f64 {
+                        let _ = b.take(&mut spender, spend, t0 + t);
+                    }
+                    turn += 1;
+                    next_ask = t + PRESENT_FOR - Duration::from_millis(margin);
+                }
+                if t >= victim_at {
+                    match b.take(&mut victim, MIB, t0 + t) {
+                        Ok(()) => break t - start,
+                        Err(w) => victim_at = t + w,
+                    }
+                }
+                t += Duration::from_millis(2);
+            };
+            eprintln!("{parked} parked, {spend} B spent at a time: a whole frame waited {waited:?}");
+        }
+    }
+
+    /// Someone typing at an address that fifteen flooding connections share
+    /// is not made to pay for what those connections send by age.
+    #[test]
+    fn a_typist_who_shares_a_flooders_address_still_gets_edits_through() {
+        let t0 = Instant::now();
+        let b = RoomBudget::new(MIB as u64, (MIB + 88) as u64, t0);
+        let mut flood: Vec<(Flow<'_>, Duration)> =
+            (0..30).map(|i| (b.flow(&if i < 15 { "office".into() } else { format!("a-{i}") }), Duration::ZERO)).collect();
+        let mut typist = b.flow("office");
+        let (mut t, mut asked, mut at) = (Duration::ZERO, None, Duration::from_secs(20));
+        let mut longest = Duration::ZERO;
+        while t < Duration::from_secs(140) {
+            for (f, next) in flood.iter_mut() {
+                if t >= *next {
+                    if let Err(w) = b.take(f, MIB, t0 + t) {
+                        *next = t + w;
+                    }
+                }
+            }
+            if t >= at {
+                let since = *asked.get_or_insert(t);
+                match b.take(&mut typist, 388, t0 + t) {
+                    Ok(()) => {
+                        longest = longest.max(t - since);
+                        asked = None;
+                        at = t + Duration::from_millis(80);
+                    }
+                    Err(w) => at = t + w,
+                }
+            }
+            t += Duration::from_millis(4);
+        }
+        longest = longest.max(asked.map_or(Duration::ZERO, |s| t - s));
+        eprintln!("typing beside fifteen flooding connections: the longest an edit waited was {longest:?}");
+        assert!(longest <= Duration::from_secs(12), "an edit waited {longest:?}");
     }
 }

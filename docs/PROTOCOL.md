@@ -236,7 +236,8 @@ known limits.
 
 Each connection may send `RUNA_FRAME_RATE` frames (default 100) and
 `RUNA_BYTE_RATE` bytes (default 1 MiB) a second, each with a burst of twice
-that. A connection that goes past either is closed with 4002, and a client
+that. WebSocket pings and pongs count like any message. A connection that goes
+past either is closed with 4002, and a client
 that asked for acks is told both in `limits` so it can pace itself under half.
 
 On top of that, everything that reaches anyone but its sender counts against
@@ -262,8 +263,9 @@ finishing tag, where its address's (or connection's) previous frame finished
 or the room's virtual time when it started waiting if that is later, plus its
 cost; the virtual time moves on by each frame's cost over the addresses (or
 connections) that have something waiting, as a perfectly fair server's would.
-An address keeps its place while it waits, and is remembered after its last
-connection leaves for as long as it still owes the room a turn. Frames go in
+A frame's start is fixed when it starts
+waiting, and an address is remembered after its last connection leaves for as
+long as it still owes the room a turn. Frames go in
 order of their tags, smaller frame first on a tie, and a frame passes once the
 budget holds enough for it and for every frame ahead of it, so nobody spends
 what a frame ahead of them is waiting for. Bytes are therefore shared evenly
@@ -275,29 +277,35 @@ measured on the shipped settings, a typed edit or a join under a flood of
 whole 1 MiB frames from 31 connections waits 0 to 4 ms, whether they come
 from one address or 31.
 
-A frame that has waited ten seconds is served by age instead, oldest first,
-and while any such frame waits the aged ones get at least three bytes in every
-four. A connection has one frame waiting at a time, so at most one from each
-other connection can be older. That gives every frame a bound that does not
-depend on what the others do: ten seconds, plus four thirds of the time one
-whole frame from every connection takes, counting up to half a second for each
-that lets its turn lapse. With the shipped 1 MiB frames, 1 MiB a second and 32
-people that is 76 seconds, and in a simulation a whole 1 MiB frame waited 2 to
-12 seconds under floods from 31 connections: from one address, from 31, coming
-back under the same address after every frame, or sharing the member's own
-address. The server keeps the bound under 100 seconds by capping the room's
-size if it has to (see `RUNA_MAX_PEERS`), so it stays within the two minutes a
-client allows each held frame. It is per frame: a long run of large frames
+A frame that has waited ten seconds can also go by age: it then waits only for
+frames that are older and have waited as long, and the others may send one
+byte for every three those aged frames do. A connection has one frame waiting
+at a time, so at most one from each other connection can be older. An aged
+frame whose turn has come but whose connection does not take it, because it is
+busy writing to a client that is not reading, may hold the others up for half a
+second in all, and after that nobody waits for it. Each connection also has a
+small allowance of its own, 1/256 of the room's rate (4 KiB a second by
+default, up to four seconds of it saved, none on connecting), and a frame that
+fits it goes at once. It keeps typing and votes moving for someone who shares
+an address with a flooder. Together these give every frame a bound that does
+not depend on what the others do: with the shipped 1 MiB frames, 1 MiB a second
+and 32 people it is 77 seconds. In a simulation a whole 1 MiB frame waited 2 to
+34 seconds under floods from 31 connections: from one address, from 31, coming
+back under the same address after every frame, sharing the member's own
+address, or letting their turns lapse one after another. The server keeps the
+bound under 100 seconds by capping the room's size if it has to (see
+`RUNA_MAX_PEERS`), so it stays within the two minutes a client allows each held
+frame. It is per frame: a long run of large frames
 from one member, a big paste in parts, waits for each part in turn, and a
 client counts each part's two minutes from when it becomes the oldest waiting
 (amendment G). An IPv6 client counts by its /64, as for every per-address limit. A client
 over Tor arrives with an address per circuit, so an onion flooder gets a
 share per circuit, as every connection did before; nobody gets less than one
-connection's share. A frame whose connection has not asked for 500 ms (busy
-writing to a slow link, say) is passed over until it asks again, so one
-stalled connection cannot hold the room; the bound above is for a connection
-that keeps asking, which a member whose own link needs more than half a second
-for each frame it is sent does not always do. Once the budget takes a frame that
+connection's share. Among
+frames that are not aged, one whose connection has not asked for 500 ms (busy
+writing to a slow link, say) is passed over until it asks again. The bound
+above is for a connection that keeps asking, which a member whose own link
+needs more than half a second for each frame it is sent does not always do. Once the budget takes a frame that
 waited, or once a write to a member whose link had stalled finally goes
 out (the server reads nothing from that member meanwhile either), the
 connection's own frame and byte limits are credited with what they refilled

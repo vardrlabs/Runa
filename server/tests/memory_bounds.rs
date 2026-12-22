@@ -451,3 +451,39 @@ async fn the_limiter_tables_fit_what_is_counted_for_them() {
     let counted = runa_server::config::LIMITER_TABLES_MIB as usize * MIB;
     assert!(held <= counted, "four full tables hold {:.1} MiB against {:.1} MiB counted", mib(held), mib(counted));
 }
+
+/// One frame of plain nested JSON in place of a small control frame used to
+/// be built into a tree a hundred times its size: 100 MiB for 1 MiB sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_control_frame_full_of_json_costs_no_more_than_its_own_size() {
+    let _alone = alone().await;
+    let (server, state) = spawn(prod_cfg()).await;
+    let (room, auth) = new_room(&server).await;
+    let mut c = Raw::join(&server, &room, &auth).await;
+    let mut f = app_frame(&room, 0x04, 32);
+    f.push(b'[');
+    f.extend(std::iter::repeat_n(b"[],".as_slice(), (MIB - 64) / 3).flatten());
+    f.extend_from_slice(b"[]]");
+    let peak = std::sync::Arc::new(AtomicUsize::new(0));
+    let before = live();
+    let watcher = {
+        let peak = peak.clone();
+        std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            while t.elapsed() < Duration::from_secs(4) {
+                peak.fetch_max(live().saturating_sub(before), Ordering::Relaxed);
+                std::hint::spin_loop();
+            }
+        })
+    };
+    for ft in [0x04u8, 0x14, 0x22] {
+        f[3] = ft;
+        c.send(&f).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+    }
+    watcher.join().unwrap();
+    let peak = peak.load(Ordering::Relaxed);
+    eprintln!("three 1 MiB control frames of JSON peaked at {:.1} MiB", mib(peak));
+    assert!(peak < 12 * MIB, "a 1 MiB control frame made the process hold {:.1} MiB", mib(peak));
+    assert_eq!(state.live_connections(), 1);
+}

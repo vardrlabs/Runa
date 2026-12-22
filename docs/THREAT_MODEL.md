@@ -204,13 +204,16 @@ someone who has sent little lately (an edit, a vote, a cancel, a join) goes
 next whatever the flood sends: measured on the shipped settings under 31
 connections flooding whole 1 MiB frames, from one address or 31, it waits 0
 to 4 ms. A large frame (a paste, or the snapshot the longest member takes)
-waits its share, and once it has waited ten seconds it goes by age, oldest
-first, so nobody can hold it for longer than one frame from every other
-connection takes: 76 seconds at the very most on the shipped settings, and 2 to
-12 seconds for a whole 1 MiB frame in a simulation of floods from 31
-connections, whether they came from one address, from 31, from the member's own
-address, or left and came back after every frame. The server keeps that bound
-under 100 seconds by capping the room's size. While a
+waits its share, and once it has waited ten seconds it waits only for frames
+older than it, at most one from each other connection, and for half a second in
+all for each connection that lets its turn go to waste. That is 77 seconds at
+the very most on the shipped settings, and 2 to 34 seconds for a whole 1 MiB
+frame in a simulation of floods from 31 connections, whether they came from one
+address, from 31, from the member's own address, left and came back after every
+frame, or stalled one after another. Typing and votes also have a small
+allowance of their own on each connection, so someone who shares an address with
+a flooder can still take part. The server keeps the bound under 100 seconds by
+capping the room's size. While a
 connection's frame waits for more than a second, the server tells its page so
 every few seconds, and the page counts its acknowledgement and heartbeat
 deadlines from the latest of those notices rather than giving the connection

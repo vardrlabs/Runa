@@ -397,7 +397,7 @@ impl Config {
         // and the page allows a held frame two minutes (flood review 2, R3).
         // Past `HELD_WAIT_BUDGET` the room is made smaller rather than let a
         // page give up on a member who is only waiting their turn. The room's
-        // rate is at least half a frame a second, so this never goes below 26
+        // rate is at least half a frame a second, so this never goes below 25
         // people.
         let cost = c.max_frame_bytes + crate::runar::room::RELAY_OVERHEAD;
         while c.max_peers_per_room > 2
@@ -489,8 +489,16 @@ impl Config {
     /// or not the socket will take one, and with no cap a client that pinged
     /// and never read grew that queue without end (Mythos audit, MM-1). Full,
     /// it keeps the latest Pong and drops the ones before it.
+    ///
+    /// The server's own frames have to fit whatever `RUNA_MAX_FRAME` says: a
+    /// roster (JOIN_ACK, PONG) of up to `ROSTER_ENTRY_MAX` bytes a person with
+    /// the room's settings, and a restart ticket.
     pub fn transport_write_cap(&self) -> usize {
-        self.transport_message_cap().saturating_add(TRANSPORT_WRITE_SLACK)
+        let roster = self.max_peers_per_room.saturating_mul(ROSTER_ENTRY_MAX).saturating_add(self.max_config_blob_bytes * 2);
+        self.transport_message_cap()
+            .max(roster)
+            .max(crate::runar::ticket::MAX_TICKET_LEN)
+            .saturating_add(TRANSPORT_WRITE_SLACK)
     }
 
     /// The most the kernel queues for one accepted socket that is not being
@@ -551,6 +559,9 @@ pub const MAX_CONFIG_BLOB_CEILING: usize = 32 * 1024;
 const TRANSPORT_SLACK: usize = 8 * 1024;
 /// See `Config::transport_write_cap`.
 const TRANSPORT_WRITE_SLACK: usize = 16 * 1024;
+/// One person in a roster: a peer id, two keys and a signature in base64, a
+/// join number and the field names, at most 382 bytes (`charge_tests`).
+pub const ROSTER_ENTRY_MAX: usize = 512;
 /// How much the websocket layer reads from a socket at once, allocated as
 /// soon as a connection opens. Its own default is 128 KiB.
 pub const TRANSPORT_READ_BUFFER: usize = 32 * 1024;
