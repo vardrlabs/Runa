@@ -50,7 +50,7 @@ const onScreen = (el: HTMLElement): boolean => el.isConnected && el.getClientRec
 /// Moves focus into a dialog when it opens and gives it back to whatever had
 /// it when the dialog closes, as the shred dialog does. When that control is
 /// gone or hidden, focus goes to `fallback` instead of the page body.
-function useDialogFocus(first: RefObject<HTMLElement | null>, fallback?: FocusFallback): void {
+export function useDialogFocus(first: RefObject<HTMLElement | null>, fallback?: FocusFallback): void {
   const fallbackRef = useRef(fallback);
   fallbackRef.current = fallback;
   useEffect(() => {

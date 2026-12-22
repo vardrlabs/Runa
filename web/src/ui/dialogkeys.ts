@@ -1,0 +1,40 @@
+import { useEffect, useRef, type RefObject } from "react";
+
+const CAN_FOCUS = "button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href]";
+
+/// The keyboard stays in a dialog while it is the one on top: Tab goes round
+/// its controls, and `onEscape`, if there is one, answers Escape.
+///
+/// Tab out of a dialog leads into the editor under it, which keeps Tab for
+/// itself: the dialog could not be reached again, and every further Tab typed
+/// spaces into the shared document. A dialog under another one leaves the keys
+/// alone, so Escape does not close what the person cannot see.
+export function useDialogKeys(dialog: RefObject<HTMLElement | null>, onEscape?: () => void): void {
+  const escapeRef = useRef(onEscape);
+  escapeRef.current = onEscape;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      const el = dialog.current;
+      // Dialogs share one layer, so the last in the document is on top.
+      const open = document.querySelectorAll('[aria-modal="true"]');
+      if (!el || open[open.length - 1] !== el) return;
+      if (e.key === "Escape") {
+        escapeRef.current?.();
+        return;
+      }
+      if (e.key !== "Tab") return;
+      const stops = [...el.querySelectorAll<HTMLElement>(CAN_FOCUS)];
+      if (stops.length === 0) return;
+      const at = stops.indexOf(document.activeElement as HTMLElement);
+      // Every step is taken here and none left to the browser: Safari passes
+      // over buttons on Tab unless a system setting says otherwise.
+      e.preventDefault();
+      e.stopPropagation();
+      const next = at === -1 ? (e.shiftKey ? stops.length - 1 : 0) : (at + (e.shiftKey ? -1 : 1) + stops.length) % stops.length;
+      stops[next].focus();
+    };
+    // Before the editor sees it, in case the focus is still there.
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [dialog]);
+}

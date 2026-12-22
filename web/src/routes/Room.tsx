@@ -67,9 +67,12 @@ import {
   EvictVotePrompt,
   ReRootNotice,
   evictInFlight,
+  useDialogFocus,
   type EvictCandidate,
+  type FocusFallback,
   type ReRootView,
 } from "../ui/EvictModal";
+import { useDialogKeys } from "../ui/dialogkeys";
 import { earlierMissingText, EVICT_COPY, evictCopy, evictStateText, ignoredText, rootOwedText } from "../evict/copy";
 import { EMPTY_PROMPTS, MAX_ENDED_PROMPTS, promptAnswered, promptArrived, shownPrompt, voteEnded, type PromptQueue } from "../evict/prompts";
 import type { WayKind } from "../evict/reroot";
@@ -1369,7 +1372,10 @@ function JoinableRoom(props: RoomProps) {
       </div>
 
       <ShredModal
-        open={shredOpen}
+        // Not under someone else's question. Its Cancel button took the focus
+        // there, and the next space of whoever was typing pressed it: the
+        // answer they then gave to the question was no longer counted.
+        open={shredOpen && !shredPrompt}
         awayNames={awayNames}
         peerCount={peerCount}
         peers={
@@ -1460,6 +1466,7 @@ function JoinableRoom(props: RoomProps) {
       )}
       {exportOpen && (
         <ExportDialog
+          returnFocus={focusFallback}
           onClose={() => setExportOpen(false)}
           onMarkdown={() => {
             setExportOpen(false);
@@ -1475,6 +1482,7 @@ function JoinableRoom(props: RoomProps) {
       )}
       {shredPrompt && (
         <ShredVotePrompt
+          returnFocus={focusFallback}
           onDecide={(choice) => {
             const req = shredPrompt;
             setShredPrompt(null);
@@ -1529,25 +1537,24 @@ function stallText(stall: Exclude<PreviewOutcome, { kind: "rendered" }>): string
 /// to hit. It also leaves room to say what the sizes are for, which a row of
 /// bare labels does not.
 function ExportDialog({
+  returnFocus,
   onClose,
   onMarkdown,
   onPdf,
 }: {
+  returnFocus?: FocusFallback;
   onClose(): void;
   onMarkdown(): void;
   onPdf(density: ExportDensity): void;
 }) {
+  // Focus goes to the dialog itself, not to a button: an Enter held down a
+  // moment too long on the toolbar would press it.
   const ref = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  useDialogFocus(ref, returnFocus);
+  useDialogKeys(ref, onClose);
   return (
     <div className="modal-backdrop" onPointerDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="export-title" ref={ref}>
+      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="export-title" ref={ref} tabIndex={-1}>
         <h2 id="export-title" className="micro-label">EXPORT</h2>
         <p className="hint">
           Both write an unencrypted file to this computer. RÚNA cannot shred that copy.
@@ -1575,10 +1582,21 @@ function ExportDialog({
   );
 }
 
-function ShredVotePrompt({ onDecide }: { onDecide(choice: "APPROVE" | "REJECT"): void }) {
+function ShredVotePrompt({
+  returnFocus,
+  onDecide,
+}: {
+  returnFocus?: FocusFallback;
+  onDecide(choice: "APPROVE" | "REJECT"): void;
+}) {
+  // It opens when someone else asks, which can be in the middle of a word, so
+  // focus goes to the dialog itself: on a button, the next space would answer.
+  const ref = useRef<HTMLDivElement | null>(null);
+  useDialogFocus(ref, returnFocus);
+  useDialogKeys(ref);
   return (
     <div className="modal-backdrop">
-      <div className="modal" role="alertdialog" aria-modal="true" aria-labelledby="vote-title">
+      <div className="modal" role="alertdialog" aria-modal="true" aria-labelledby="vote-title" ref={ref} tabIndex={-1}>
         <h2 id="vote-title" className="micro-label">SHRED REQUESTED BY A PEER</h2>
         <p>{LIMIT_COPY}</p>
         <div className="row" style={{ justifyContent: "flex-end", marginTop: 12 }}>

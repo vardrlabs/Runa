@@ -35,6 +35,7 @@ vi.mock("../session", async (importOriginal) => {
     destroySession: () => {},
     requestShred: async () => void fake.calls.push("requestShred"),
     cancelShred: say("cancelShred"),
+    respondToShred: async (_req: unknown, choice: string) => void fake.calls.push(`respondToShred ${choice}`),
     evictCandidates: async () => [],
     extendExpiry: () => {
       fake.calls.push("extendExpiry");
@@ -218,6 +219,89 @@ describe("a document not saved under the new link yet (audit SC-1)", () => {
     expect(banners().some((b) => b.includes("may look empty or incomplete"))).toBe(true);
     await act(async () => events().onEarlierMissing?.(false));
     expect(banners().some((b) => b.includes("may look empty or incomplete"))).toBe(false);
+  });
+});
+
+describe("the keyboard in the page's dialogs", () => {
+  /// jsdom lays nothing out, and focus is only given back to what is on screen.
+  beforeEach(() => {
+    vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue([{}] as never);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  const focused = () => document.activeElement as HTMLElement;
+  const dialogs = () => [...document.querySelectorAll('[aria-modal="true"]')].map((d) => d.querySelector("h2")!.textContent);
+  /// Presses a key where the focus is. True when the page let the browser act on it.
+  const press = async (key: string, shiftKey = false) => {
+    let left = true;
+    await act(async () => {
+      left = focused().dispatchEvent(new KeyboardEvent("keydown", { key, shiftKey, bubbles: true, cancelable: true }));
+    });
+    return left;
+  };
+  const request = { requestId: "r", initiatorPeerIdB64: "b" } as never;
+
+  it("Export takes the focus, keeps Tab in the dialog, and gives the focus back", async () => {
+    await live();
+    button("Export")!.focus();
+    const opener = focused();
+    await click("Export");
+    expect(focused().getAttribute("role")).toBe("dialog");
+    const seen: (string | null)[] = [];
+    for (let i = 0; i < 6; i++) {
+      // Taken by the dialog, so that it never reaches the editor.
+      expect(await press("Tab")).toBe(false);
+      seen.push(focused().textContent);
+    }
+    expect(seen).toEqual(["Markdown (.md)", "Compact", "Normal", "Large", "Cancel", "Markdown (.md)"]);
+    await press("Tab", true);
+    expect(focused().textContent).toBe("Cancel");
+    await press("Escape");
+    expect(dialogs()).toEqual([]);
+    expect(focused()).toBe(opener);
+  });
+
+  it("someone else's shred request shows one dialog, and no button in it has the focus", async () => {
+    await live();
+    const typing = document.createElement("textarea");
+    document.body.appendChild(typing);
+    typing.focus();
+    await act(async () => events().onShredPrompt(request));
+    expect(dialogs()).toEqual(["SHRED REQUESTED BY A PEER"]);
+    expect(focused().getAttribute("role")).toBe("alertdialog");
+    await press("Escape");
+    expect(dialogs()).toEqual(["SHRED REQUESTED BY A PEER"]);
+    expect(fake.calls).toEqual([]);
+    await press("Tab");
+    expect(focused().textContent).toBe("Reject");
+    await press("Tab");
+    expect(focused().textContent).toBe("Approve");
+    await press("Tab");
+    expect(focused().textContent).toBe("Reject");
+    await click("Approve");
+    expect(fake.calls).toEqual(["respondToShred APPROVE"]);
+    expect(dialogs()).toEqual([]);
+    expect(focused()).toBe(typing);
+  });
+
+  it("the request on top has the keys, and Export under it stays as it was", async () => {
+    await live();
+    await click("Export");
+    await act(async () => events().onShredPrompt(request));
+    await press("Escape");
+    expect(dialogs()).toEqual(["EXPORT", "SHRED REQUESTED BY A PEER"]);
+    await press("Tab");
+    expect(focused().textContent).toBe("Reject");
+    await click("Reject");
+    expect(dialogs()).toEqual(["EXPORT"]);
+    expect(focused().getAttribute("aria-labelledby")).toBe("export-title");
+  });
+
+  it("says why a shred failed in the dialog again, once the request is off the screen", async () => {
+    await live();
+    await act(async () => events().onShredPrompt(request));
+    await act(async () => events().onShredFailed!("offline"));
+    expect(dialogs()).toEqual(["SHRED"]);
   });
 });
 
