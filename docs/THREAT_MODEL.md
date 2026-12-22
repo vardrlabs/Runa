@@ -688,6 +688,17 @@ later edit, by anyone, out of every PDF without a word. Markdown export
 writes the editor's text and is not affected. The worker holds a copy of
 the text; it is stopped in the wipe and dies with the page.
 
+A hostile member can send any bytes as an edit. Each page reads an update to its
+end before any of it goes into the document (`web/src/doc/update-check.ts`), and
+drops it if it is damaged, has entries that can't be taken in, or holds anything
+but plain text of the one document. Up to 0.6.0 the page let the library find
+out on the way, and ten bytes could leave every tab in the room, and everyone who
+joined later, no longer sending or showing edits without a word. A member can
+still write and delete whatever they like in a room, since that is what being a
+member means. They can also write under the number the library gave somebody
+else's tab. That tab takes a new number as soon as it sees this, but something
+its owner typed in between can be missing for the others.
+
 Undo needs the text you deleted, so your tab keeps it. It is in that tab's
 memory only (`web/src/doc/history.ts`), about 8 MB on top of the largest single
 step, and it goes back into the shared document only when you press undo, as an

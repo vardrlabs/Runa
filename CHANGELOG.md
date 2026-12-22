@@ -4,7 +4,39 @@ Newest first. The release workflow reads the section matching the tag and
 publishes it as the release notes, and refuses to build a tag that has no
 section, so this file is not documentation of the release, it is part of it.
 
-## Unreleased
+## 0.6.1
+
+**Reload every open tab after this upgrade.** The two security fixes are in the
+page, so a tab that was opened on 0.6.0 goes on without them until it is
+reloaded. Rooms carry over this time: people see the restart countdown and their
+tabs join again by themselves. Wait until the room is back, then reload. In a
+Highest-security room copy the link first, because the tab is the only place
+that holds the room's key.
+
+If a member had put odd content into a room before the upgrade, a reloaded tab
+does not take in what a tab still on 0.6.0 sends of it, and the room can look
+empty to it. If that happens, copy the text out of the old tab and paste it into
+a new room.
+
+### Security
+
+- **One damaged update from a member could silently cut everyone in the room off
+  from each other.** Every tab kept working as if nothing had happened, but
+  nothing typed after that left it and nothing from anyone else showed, and no
+  warning came up. The server keeps updates for people who join later, so the
+  same happened to them. It took a member with a changed client and ten bytes,
+  and it is in every release from 0.2.0-rc.2 to 0.6.0. The library that merges
+  edits took such an update in halfway and then stopped reporting changes for
+  good. RÚNA now reads the whole of every update before it touches the document,
+  and drops one that can't be taken in completely.
+- **A room's document now takes in plain text and nothing else.** The same
+  library can also carry objects, formatting and nested documents, which RÚNA
+  never writes, and a member with a changed client could send them anyway. 0.6.0
+  worked around several of these one by one, and some were left. With text that
+  claimed to belong somewhere else, a member could still make your next edit
+  land on the wrong characters: in my test, deleting "and " from "100 and not
+  200" left "100 and n00". Such content is now dropped before it gets into the
+  document.
 
 ### Fixed
 
@@ -25,16 +57,6 @@ section, so this file is not documentation of the release, it is part of it.
   it. It holds about 8 MB on top of your largest single edit, and past that the
   oldest steps go first. As before, reloading the page or opening a new tab
   starts without anything to undo.
-
-### Security
-
-- **A member with a changed client could make your next edit land on the wrong
-  characters.** They could plant text in a document that claimed to belong
-  somewhere else. When somebody deleted it, your editor went on showing it, and
-  until the next edit put it right everything after it was that many characters
-  off: in my test, deleting "and " from "100 and not 200" left "100 and n00".
-  0.6.0 fixed other ways to do this and missed this one. The editor now shows
-  such text like any other and drops it when it is deleted.
 
 ## 0.6.0
 
