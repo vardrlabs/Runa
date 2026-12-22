@@ -41,7 +41,8 @@
 //!   gets a bounded time to take the rest, and is then reset. A websocket's
 //!   does too (`linger`);
 //! - when the server stops, connections still in flight get `DRAIN_LIMIT`
-//!   to finish before the process exits anyway.
+//!   to finish, and ended ones `linger::AT_STOP` to be taken, before the
+//!   process exits anyway.
 //!
 //! A connection leaves all but that one when it becomes a websocket: hyper hands
 //! the socket to the websocket layer, which has its own caps and its own
@@ -210,7 +211,7 @@ where
         next_id: AtomicU64::new(0),
         origin: Instant::now(),
         said_full: AtomicU64::new(0),
-        lingering: limits.lingering,
+        lingering: limits.lingering.clone(),
     });
 
     loop {
@@ -245,6 +246,7 @@ where
             "connections still open after the drain limit; stopping anyway"
         );
     }
+    limits.lingering.emptied(linger::AT_STOP).await;
 }
 
 /// Connections the onion listener holds between accept and admission, while

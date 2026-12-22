@@ -826,7 +826,8 @@ under the fixed handover.
   memory belongs to every TCP connection on the box, so with the limits a 4 GB
   machine has, another visitor's page load took up to 12 seconds meanwhile. Now
   the client gets up to 30 seconds without taking a byte, and two minutes in
-  all, and then the connection is reset, which frees the memory. Someone on a
+  all, and then the connection is reset, which frees the memory. The same test
+  now holds 8 MB. Someone on a
   slow link still gets the last thing they were sent, which can be their room's
   new link or their restart ticket, and a member who was typing when they were
   closed no longer loses it to a reset. At most as many of these sockets as

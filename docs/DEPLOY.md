@@ -340,13 +340,13 @@ minutes. In a test on Linux, members who stopped reading, were dropped and
 joined again left 10,850 such sockets and 425 MB behind in five minutes, and
 nothing counted them. The server now gives such a client up to 30 seconds
 without taking a byte, and two minutes in all, and then resets the connection,
-which frees the memory at once. That is long enough for someone on a slow link
+which frees the memory at once, and the same test holds 8 MB. That is long enough for someone on a slow link
 to get the last thing they were sent, which may be the new link of their room or
 the ticket that brings it back after a restart. At most as many sockets as
 `RUNA_MAX_CONNECTIONS` wait like this at once, over both listeners, so a restart
 can close every websocket at the same moment. When there are more, the client
 that holds the most of them loses the one that has gone longest without taking
-anything. Nothing waits for them when the server stops.
+anything. A server that is stopping waits up to three seconds for them.
 
 The shipped values, 256 MB of history, 168 concurrent websockets (42 from one
 address, and 84 from all the clients of one IPv6 /48 or from all Tor visitors
@@ -503,11 +503,13 @@ take over from there.
 The stop limit comes after the restart countdown and the handover. The
 handover gives every member still connected their room's ticket at once,
 ahead of anything queued for them, waits up to 2 s in all for the tickets to
-be written, then waits up to 3 s for the connections to close. So the
-longest stop is `RUNA_SHUTDOWN_GRACE_SECS`, plus 2 s, plus 3 s, plus the 10 s
-drain, however many members there are, and that has to stay below
-`TimeoutStopSec` in `runa.service` (90 s as shipped). With the shipped 60 s
-grace that is 75 s. Through 0.5.6 the tickets went out one member at a time,
+be written, then waits up to 3 s for the connections to close. After the drain,
+the server waits up to 3 s more for clients that are still taking the last of
+what they were sent, because once the process is gone, someone who is still
+typing would lose their ticket to a reset. So the longest stop is
+`RUNA_SHUTDOWN_GRACE_SECS`, plus 2 s, plus 3 s, plus the 10 s drain, plus 3 s,
+however many members there are, and that has to stay below `TimeoutStopSec` in
+`runa.service` (90 s as shipped). With the shipped 60 s grace that is 78 s. Through 0.5.6 the tickets went out one member at a time,
 with up to 2 s for each member whose connection was backed up, behind
 whatever was already queued for them.
 
@@ -656,10 +658,11 @@ curl -s https://runa.example.com/version
   changes it ends every open room. A crash skips the handover, so
   `Restart=on-failure` brings the service back without them. A non-zero
   restart count in `systemctl status runa` is worth investigating.
-- **The handover needs about five seconds after the countdown.** Tickets go
+- **The handover needs up to eight seconds after the countdown.** Tickets go
   to every member at once, ahead of anything queued for them, with at most
   2 s spent waiting for them to be written, and the process then waits up to
-  3 s for the connections to close. `TimeoutStopSec` must cover `RUNA_SHUTDOWN_GRACE_SECS`
+  3 s for the connections to close and 3 s for the last bytes to be taken.
+  `TimeoutStopSec` must cover `RUNA_SHUTDOWN_GRACE_SECS`
   plus that; the shipped 90 s against a 60 s countdown does.
 - **Shared rooms cannot be created for a minute after each start** while a
   restart key is set: `POST /api/rooms/named` answers 503 `RESTARTING`, and

@@ -25,9 +25,12 @@
 //! are full, a visitor on a slow link takes nothing from this socket for many
 //! seconds and then all of it. `STALL` is the time HTTP answers get
 //! (`config::DEFAULT_HTTP_WRITE_STALL`), and longer than a stopping process
-//! has left once the tickets are out, so none is ever cut off here. Nothing
-//! waits for these sockets at a stop: when the process is gone the kernel
-//! sends what is left, as it always did.
+//! has left once the tickets are out, so none is ever cut off here.
+//!
+//! A stopping process waits for these sockets for `AT_STOP` and no longer.
+//! When it is gone the kernel goes on sending what is left, but it resets a
+//! socket nobody has open as soon as its peer sends anything, and with it
+//! goes the ticket of someone who was still typing.
 //!
 //! Memory is bounded by number, not by time: at most
 //! `Config::max_lingering_sockets`, as many as there are websockets, so all
@@ -57,6 +60,11 @@ pub const STALL: Duration = Duration::from_secs(30);
 /// How long it may take in all: 128 KiB, the most the kernel holds for one
 /// socket at the default buffers, at about 1 KB a second.
 pub const TOTAL: Duration = Duration::from_secs(120);
+
+/// How long a stopping process waits for these sockets at most. It comes on
+/// top of the countdown, the handover and `serve::DRAIN_LIMIT`, and all of it
+/// has to fit in the unit's `TimeoutStopSec`.
+pub const AT_STOP: Duration = Duration::from_secs(3);
 
 /// How often the sockets are looked at.
 const TICK: Duration = Duration::from_millis(50);
@@ -118,6 +126,14 @@ impl Lingering {
     /// How many sockets are held now.
     pub fn count(&self) -> usize {
         self.held().sockets.len()
+    }
+
+    /// Returns once no socket is held, or after `limit`.
+    pub async fn emptied(&self, limit: Duration) {
+        let until = Instant::now() + limit;
+        while self.count() > 0 && Instant::now() < until {
+            tokio::time::sleep(TICK).await;
+        }
     }
 
     fn held(&self) -> MutexGuard<'_, Held> {
