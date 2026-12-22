@@ -70,7 +70,7 @@ import {
   type EvictCandidate,
   type ReRootView,
 } from "../ui/EvictModal";
-import { earlierMissingText, EVICT_COPY, evictCopy, evictStateText, ignoredText, rootOwedText } from "../evict/copy";
+import { changedOrGoneText, earlierMissingText, EVICT_COPY, evictCopy, evictStateText, ignoredText, rootOwedText } from "../evict/copy";
 import { EMPTY_PROMPTS, MAX_ENDED_PROMPTS, promptAnswered, promptArrived, shownPrompt, voteEnded, type PromptQueue } from "../evict/prompts";
 import type { WayKind } from "../evict/reroot";
 import type { SecurityLevel } from "../security-level";
@@ -98,7 +98,9 @@ type Phase =
 /// Why a live tab can no longer take part in its room (amendment K): the room
 /// removed it, or changed its key without giving this tab the new one. Either
 /// way what the tab holds stays on screen, read-only, to read, copy or export.
-type Stranded = "removed" | "left-out";
+/// "changed-or-gone" is a tab that lost its connection during a vote and can't
+/// tell whether it was left out or the room ended.
+type Stranded = "removed" | "left-out" | "changed-or-gone";
 
 let extNoticeShown = false;
 let highestNoticeShown = false;
@@ -160,7 +162,8 @@ function JoinableRoom(props: RoomProps) {
   const [clock, setClock] = useState(() => performance.now());
   const [connRefused, setConnRefused] = useState<string | null>(null);
   // The server does not know this room, and the tab is asking again for a while.
-  const [awaitingRoom, setAwaitingRoom] = useState(false);
+  // While the server can't find the room: whether the text stays if it never does.
+  const [awaitingRoom, setAwaitingRoom] = useState<"keeps" | "drops" | null>(null);
   const [evictOpen, setEvictOpen] = useState<null | { relink: boolean }>(null);
   const [evictCandidates, setEvictCandidates] = useState<EvictCandidate[]>([]);
   // Where this tab's own request stands, for the ask dialog.
@@ -483,7 +486,7 @@ function JoinableRoom(props: RoomProps) {
           onKeyStatus: (m, alarming) => setKeyStatus(m ? { text: m, alarming } : null),
           // Either way the session found out, this tab was left out of the
           // room's latest re-root.
-          onLeftOut: () => strand("left-out"),
+          onLeftOut: (certain) => strand(certain ? "left-out" : "changed-or-gone"),
           onRootOwed: (state) => {
             rootOwedRef.current = state !== null;
             setRootOwed(state);
@@ -497,7 +500,7 @@ function JoinableRoom(props: RoomProps) {
             if (strandedRef.current) return;
             setPhase({ kind: "unavailable" });
           },
-          onRoomAwaited: (waiting) => setAwaitingRoom(waiting),
+          onRoomAwaited: (waiting, keeps) => setAwaitingRoom(waiting ? (keeps ? "keeps" : "drops") : null),
           onServerRestart: (inSecs, handover) => {
             restartAnnouncedRef.current = true;
             setRestartHandover(handover);
@@ -522,7 +525,7 @@ function JoinableRoom(props: RoomProps) {
             closeRoomActions();
             setConnRefused(null);
             setRestartAt(null);
-            setAwaitingRoom(false);
+            setAwaitingRoom(null);
             setDiverged(false);
             // Nobody can hand this tab a key any more; an alarm still stands.
             setKeyStatus((k) => (k?.alarming ? k : null));
@@ -1055,6 +1058,7 @@ function JoinableRoom(props: RoomProps) {
               </>
             )}
             {stranded === "left-out" && <>{evictStateText("FAILED", "left-out", wayKind)} </>}
+            {stranded === "changed-or-gone" && <>{changedOrGoneText(wayKind)} </>}
             {STRANDED_KEEP}
           </span>
           <button ref={strandedExportRef} onClick={() => setExportOpen(true)}>
@@ -1118,7 +1122,7 @@ function JoinableRoom(props: RoomProps) {
       )}
       {awaitingRoom && (
         <div className="banner" role="alert">
-          <span>{ROOM_AWAITED}</span>
+          <span>{awaitingRoom === "keeps" ? ROOM_AWAITED_KEEPS : ROOM_AWAITED}</span>
           <button onClick={() => setExportOpen(true)}>Export</button>
         </div>
       )}
@@ -1618,6 +1622,10 @@ function ShredVotePrompt({ onDecide }: { onDecide(choice: "APPROVE" | "REJECT"):
 /// ended, so it promises nothing.
 const ROOM_AWAITED =
   "The server can't find this room right now. If it has just restarted, someone else here may still bring the room back, so this tab keeps your text and goes on trying for about a minute. If the room doesn't come back, the text goes with it, so export it now if you need it.";
+
+/// The same for a tab that keeps its text either way (`onLeftOut`).
+const ROOM_AWAITED_KEEPS =
+  "The server can't find this room right now. This tab lost its connection during a vote, so the way into the room may have changed, or the server may have just restarted. This tab keeps your text and goes on trying for about a minute.";
 
 /// What a removed or left-out tab can still do with what it holds.
 const STRANDED_KEEP =

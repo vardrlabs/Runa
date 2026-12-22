@@ -205,6 +205,11 @@ interface Page {
   tempers: string[];
   prompts: string[];
   fragments: string[];
+  /// Refused for good, told it was left out (and whether for certain), and
+  /// told to wait for the room (and whether the text stays either way).
+  gone: number[];
+  leftOut: boolean[];
+  awaited: (boolean | undefined)[];
   text: () => string;
 }
 
@@ -233,7 +238,7 @@ async function makeRoom(): Promise<Way> {
 
 async function open(way: Way): Promise<Page> {
   const keys = await deriveRoomKeys(null, way.link, way.salt);
-  const p = { owed: [], missing: [], tempers: [], prompts: [], fragments: [] } as unknown as Page;
+  const p = { owed: [], missing: [], tempers: [], prompts: [], fragments: [], gone: [], leftOut: [], awaited: [] } as unknown as Page;
   let joined = false;
   const noop = () => {};
   const events: SessionEvents = {
@@ -248,7 +253,9 @@ async function open(way: Way): Promise<Page> {
     onShredRejected: noop,
     onHistoryPressure: noop,
     onDivergence: noop,
-    onRoomUnavailable: noop,
+    onRoomUnavailable: (code) => void p.gone.push(code),
+    onLeftOut: (certain) => void p.leftOut.push(certain),
+    onRoomAwaited: (waiting, keeps) => void (waiting && p.awaited.push(keeps)),
     onServerRestart: noop,
     onConnectionRefused: noop,
     onReloadRequired: noop,
@@ -706,5 +713,112 @@ describe("when part of a split update from before the change never becomes whole
     expect(rootTurnMs(1, MIB)).toBe(ROOT_TURN_MS + 8_000);
     for (let r = 1; r < 32; r++) expect(rootTurnMs(r, MIB) - rootTurnMs(r - 1, MIB)).toBeGreaterThanOrEqual(2_000);
     expect(rootTurnMs(31, MIB)).toBeLessThan(120_000);
+  });
+});
+
+describe("a member who agreed to a change and lost the connection before hearing of it (review C)", () => {
+  afterEach(() => void vi.restoreAllMocks());
+
+  /// B has the text, and A has asked for a new link.
+  async function asked(): Promise<{ a: Page; b: Page }> {
+    const way = await makeRoom();
+    const a = await open(way);
+    const b = await open(way);
+    type(b, "B's own text.");
+    await until("both have it", () => a.text() === "B's own text.");
+    expect(await a.session.proposeEviction(null)).toBeNull();
+    await until("the question", () => b.prompts.length === 1);
+    return { a, b };
+  }
+  /// Nothing more reaches this page on its connection.
+  const mute = (p: Page) => void (p.conn().push = () => {});
+  /// The tab comes back, is refused, and the time it goes on asking runs out.
+  async function comesBackInVain(p: Page): Promise<void> {
+    await until("refused", () => p.awaited.length > 0);
+    (p.session as unknown as { missingSince: number }).missingSince = -1e9;
+    p.session.socket.resume();
+    await until("the end", () => p.gone.length + p.leftOut.length > 0);
+  }
+
+  it("keeps the text, and is told that the link has changed or the room is gone", async () => {
+    const { a, b } = await asked();
+    await b.session.respondToEviction(b.prompts[0], "APPROVE");
+    mute(b);
+    await until("A has the new link", () => a.fragments.length === 1);
+    // The room was to end at a fixed time, and this copy with it.
+    (globalThis as { document?: unknown }).document ??= { addEventListener() {}, removeEventListener() {} };
+    const s = b.session as unknown as { armExpiryClock(m: object): void; purgeNow(): Promise<void> };
+    let wiped = 0;
+    s.purgeNow = async () => void (wiped += 1);
+    s.armExpiryClock({ kind: "absolute", deadlinePerfMs: performance.now() + 1_500, anchor: { perfAt: 0, wallAt: 0, remainingMs: 0 } });
+    b.conn().close();
+    await comesBackInVain(b);
+    expect(wiped).toBe(0);
+    expect(b.awaited).toEqual([true]);
+    expect(b.leftOut).toEqual([false]);
+    expect(b.gone).toEqual([]);
+    expect(b.text()).toBe("B's own text.");
+    expect(b.session.socket.isStopped).toBe(true);
+    // As for any tab that was left out: it asks the room for nothing more.
+    expect(await b.session.proposeEviction(null)).toBe("failed");
+    await until("the deadline still holds", () => wiped === 1, 3_000);
+  });
+
+  it("also when the page had given up on the vote before it noticed the connection was dead", async () => {
+    const { a, b } = await asked();
+    await b.session.respondToEviction(b.prompts[0], "APPROVE");
+    mute(b);
+    await until("A has the new link", () => a.fragments.length === 1);
+    // A phone asleep for an hour, whose timers run once more as it wakes.
+    const perf = performance.now.bind(performance);
+    const date = Date.now;
+    vi.spyOn(performance, "now").mockImplementation(() => perf() + 3_600_000);
+    vi.spyOn(Date, "now").mockImplementation(() => date() + 3_600_000);
+    await b.session.evict.tick();
+    expect(b.session.evict.isOpen()).toBe(false);
+    b.conn().close();
+    await comesBackInVain(b);
+    expect(b.leftOut).toEqual([false]);
+    expect(b.gone).toEqual([]);
+  });
+
+  it("but not a member who was asked and had not agreed", async () => {
+    const { b } = await asked();
+    mute(b);
+    server.verifier = "none";
+    b.conn().close();
+    await comesBackInVain(b);
+    expect(b.awaited).toEqual([false]);
+    expect(b.leftOut).toEqual([]);
+    expect(b.gone).toEqual([4001]);
+  });
+
+  it("nor one who had agreed to shred the room", async () => {
+    const { a, b } = await asked();
+    await b.session.requestShred();
+    await b.session.respondToEviction(b.prompts[0], "APPROVE");
+    mute(b);
+    await until("A has the new link", () => a.fragments.length === 1);
+    b.conn().close();
+    await comesBackInVain(b);
+    expect(b.leftOut).toEqual([]);
+    expect(b.gone).toEqual([4001]);
+  });
+
+  it("nor one who has been back in the room since, or whose vote was long over", async () => {
+    const { a, b } = await asked();
+    // A's page never hears the answer, so nothing changes.
+    const push = a.conn().push.bind(a.conn());
+    a.conn().push = (f) => void (f[3] !== FT.EVICT_VOTE && push(f));
+    await b.session.respondToEviction(b.prompts[0], "APPROVE");
+    const first = b.conn();
+    first.close();
+    await until("B is back", () => b.conn() !== first && b.session.socket.isConnected);
+    await until("its vote is over", () => !b.session.evict.isOpen());
+    server.verifier = "none";
+    b.conn().close();
+    await comesBackInVain(b);
+    expect(b.leftOut).toEqual([]);
+    expect(b.gone).toEqual([4001]);
   });
 });

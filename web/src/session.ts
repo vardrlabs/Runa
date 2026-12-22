@@ -414,7 +414,9 @@ export interface SessionEvents {
   /// The server does not know this room any more, though this tab was in it a
   /// moment ago (true): the tab keeps its text and tries again for about a
   /// minute, then says `onRoomUnavailable`. False once it is back in.
-  onRoomAwaited?(waiting: boolean): void;
+  /// `keeps`: if it is not let back in it keeps the text all the same, as
+  /// `onLeftOut(false)` says then.
+  onRoomAwaited?(waiting: boolean, keeps?: boolean): void;
   /// The server stops in this many seconds. With `handover`, the room comes
   /// back on the new process for anyone who keeps it open; without, it ends.
   onServerRestart(inSecs: number, handover: boolean): void;
@@ -468,7 +470,11 @@ export interface SessionEvents {
   /// (raised after `onEvictState("FAILED", "left-out")`), or a member's
   /// commit for an epoch this tab has not reached (with that state only if a
   /// vote was open here).
-  onLeftOut?(): void;
+  ///
+  /// `certain` is false when the connection went while a vote this tab had
+  /// agreed to could still pass, and the server then knew no such room: either
+  /// the way in changed, or the room is gone, and the tab cannot tell which.
+  onLeftOut?(certain: boolean): void;
   /// The room's way in changed and the document is not saved under the new
   /// one yet, so whoever opens the new link is missing text, and closing this
   /// tab may lose it for them ("owed"); or it cannot be, because it no longer
@@ -519,6 +525,10 @@ const ROOM_GRACE_MS = 60_000;
 /// How often it asks meanwhile. The server takes five tries a minute at one
 /// room and thirty from one address, and a try that finds no room counts.
 const ROOM_RETRY_MS = 15_000;
+/// A vote that ended here this long or less before the server was last heard
+/// from may still have passed: a member stops waiting for the change before
+/// the server stops taking it.
+const VOTE_JUST_ENDED_MS = 30_000;
 
 /// How long an idle room's end waits, after the server's answer, for edits
 /// that arrived ahead of that answer to be decrypted.
@@ -807,6 +817,7 @@ export class Session {
           // while the socket retried forever.
           if (code === 4001 && sessionRef?.carryOver()) return;
           if (code === 4001 && sessionRef?.awaitRoom()) return;
+          if (code === 4001 && sessionRef?.endWithoutRoom()) return;
           if (action === "unavailable") {
             socket.stopReconnecting();
             events.onRoomUnavailable(code);
@@ -1001,8 +1012,36 @@ export class Session {
   /// The connection ended. If the server did not turn it away, what it said to
   /// an earlier one is no longer what keeps this tab out.
   private connectionEnded(): void {
+    // A page can take a while to notice that its connection is dead, and may
+    // have given up on the vote meanwhile.
+    if (this.evict?.mayHavePassed(VOTE_JUST_ENDED_MS + this.socket.silentMs)) this.voteUnsettled = true;
     if (!this.turnedAway) this.events.onConnectionRefused(null);
     this.turnedAway = false;
+  }
+
+  /// The connection went while a vote this tab had agreed to was open, or had
+  /// only just ended without a change, and no join has succeeded since.
+  private voteUnsettled = false;
+  /// This tab has agreed to shred this room, or asked for it.
+  private shredAgreed = false;
+
+  /// Whether the refusal "no such room" may mean that the way in changed in a
+  /// vote this tab agreed to and never heard the end of. It then keeps the
+  /// text, as a tab that saw itself left out does: through review C the member
+  /// who had approved a change and lost the connection a second too early lost
+  /// the text a minute later. Not where this tab had agreed to destroy the
+  /// text, or was told that the room ended.
+  private keepsWithoutRoom(): boolean {
+    return this.voteUnsettled && !this.shredAgreed && !this.roomEnded && !this.ackSent && !this.destroyed;
+  }
+
+  /// The room is not coming back for this tab. False if the text goes too.
+  private endWithoutRoom(): boolean {
+    if (!this.keepsWithoutRoom()) return false;
+    this.missingSince = null;
+    this.events.onRoomAwaited?.(false);
+    this.leftOutOfReRoot(false);
+    return true;
   }
 
   /// A join refused as "no such room" while holding a restart ticket is the
@@ -1040,7 +1079,7 @@ export class Session {
           wait = Math.min(wait * 2, 15_000);
         }
         this.socket.dropRestartTicket();
-        if (this.destroyed) return;
+        if (this.destroyed || this.endWithoutRoom()) return;
         this.socket.stopReconnecting();
         this.events.onRoomUnavailable(4001);
       } finally {
@@ -1075,7 +1114,7 @@ export class Session {
     // Spread a little, so tabs that were refused together do not all ask at
     // once, and never sooner.
     this.socket.retryIn(ROOM_RETRY_MS + (crypto.getRandomValues(new Uint32Array(1))[0] % 1_000));
-    this.events.onRoomAwaited?.(true);
+    this.events.onRoomAwaited?.(true, this.keepsWithoutRoom());
     return true;
   }
 
@@ -1097,6 +1136,7 @@ export class Session {
       : 0;
     this.events.onConnectionRefused(null);
     this.ackSent = false;
+    this.voteUnsettled = false;
     if (this.missingSince !== null) {
       this.missingSince = null;
       this.events.onRoomAwaited?.(false);
@@ -1722,13 +1762,13 @@ export class Session {
   /// connected, it would sit in every later vote's list of people without
   /// being able to answer, and block them all. Its document stays on screen.
   /// Said once.
-  private leftOutOfReRoot(): void {
+  private leftOutOfReRoot(certain = true): void {
     if (this.leftOutSaid) return;
     this.leftOutSaid = true;
     this.rootSettled();
     quietly(() => this.holdIdleClock());
     quietly(() => this.socket.stopReconnecting());
-    quietly(() => this.events.onLeftOut?.());
+    quietly(() => this.events.onLeftOut?.(certain));
   }
 
   /// A commit that failed a check may mean tampering: it is a key change
@@ -2507,6 +2547,7 @@ export class Session {
       this.shredFailed(this.socket.isConnected ? "no-key" : "offline");
       return;
     }
+    this.shredAgreed = true;
     await this.flushPendingPurge();
   }
 
@@ -2529,6 +2570,7 @@ export class Session {
       this.shredFailed("answer-not-sent");
       return;
     }
+    if (choice === "APPROVE") this.shredAgreed = true;
     if (this.pendingPurge) {
       await this.flushPendingPurge();
       return;

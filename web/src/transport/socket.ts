@@ -587,6 +587,7 @@ export class RunaSocket {
   /// once nothing else has arrived for the timeout (HELD stretches it only
   /// within HELD_MAX_PAUSE_MS).
   private lastFrameAt = 0;
+  private lastFrameWall = 0;
   /// The latest HELD on this connection (see HELD_MAX_PAUSE_MS). An ack
   /// does not clear it: the next frame in flight may be held too, and its
   /// next HELD can be up to three seconds away.
@@ -664,6 +665,12 @@ export class RunaSocket {
   /// one: only `serverHasRead` says that something sent has arrived.
   get isConnected(): boolean {
     return this.joined && this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  /// How long ago the server last sent anything, on whichever clock moved
+  /// further: one of them stops while some machines sleep.
+  get silentMs(): number {
+    return Math.max(performance.now() - this.lastFrameAt, Date.now() - this.lastFrameWall);
   }
 
   /// Whether the server has read everything sent on this connection so far.
@@ -1114,7 +1121,10 @@ export class RunaSocket {
     // flight, each within its own bound (`deadlineFrom`), and counted here
     // it would let a server that answers nothing but HELD keep a page with
     // nothing in flight on its connection for good (final client review, M1).
-    if (parsed.header.frameType !== FT.HELD) this.lastFrameAt = performance.now();
+    if (parsed.header.frameType !== FT.HELD) {
+      this.lastFrameAt = performance.now();
+      this.lastFrameWall = Date.now();
+    }
     const { header } = parsed;
     if (header.version !== PROTOCOL_VERSION) {
       this.events.onError(4005);

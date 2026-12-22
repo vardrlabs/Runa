@@ -782,7 +782,8 @@ members had shredded.
   refusal, then takes the room as gone. That is at most five JOINs a minute,
   the room's own limit. Through 0.5.6 it took the first refusal as final and
   dropped the text seconds before the room was back. A first JOIN refused with
-  4001 is final as before.
+  4001 is final as before. A client that lost its connection during a vote to
+  remove someone or change the link keeps its text even then (amendment K).
 - A restored room's idle clocks start at the restore: its last edit and the
   moment its last member left count from then. (Who a shred waits for after a
   restore is in amendment A.) So a room that ends after a stretch with no
@@ -1455,7 +1456,19 @@ already applied. A device that cannot run Argon2id, a phone short of memory
 say, cannot check a new passphrase and stops the same way, and is told that it
 was left out, not that a check failed. A member left without a wrap cannot
 follow and stops, as described below; one offline at the commit finds its next JOIN refused with
-4001, and either needs the new link or passphrase from someone who was there. A
+4001, and either needs the new link or passphrase from someone who was there. If
+its connection went while a vote it had approved, or asked for, was open, the
+4001 may mean that the vote passed, and the same code answers a room that is
+gone. The same is so of a vote that ended there without a commit at most 30
+seconds before it last heard from the server, unless it ended in a refusal, a
+withdrawal, someone leaving, or an approval that was never sent. Such a member
+asks again for a minute like any other (amendment I), then stops as one that
+was left out does, keeps the document on screen read-only, and says that either
+the way in has changed or the room is gone and that it can't tell which. A
+fixed deadline still ends its copy. It lets the text go after the minute, as
+others do, if it had approved or asked for a shred in that room at any time.
+Joining again settles the matter: the old way in still opens the room, and the
+vote cannot pass without the connection that has gone. A
 member that joined during the vote is told by 4017, without the commit. A
 commit signed by a voter for an epoch above the one this member holds means the
 room moved where it cannot follow: it says it was left out. The server cannot
