@@ -1628,7 +1628,6 @@ mod charge_tests {
         let mut frame = Header::new(FT_TTL_EXTEND, [1; 16], 0, [0; 4], 0).encode();
         frame.extend_from_slice(br#"{"add_secs":1}"#);
         assert!(budget_cost(&frame) >= ttl.len() + crate::runar::room::QUEUED_FRAME_OVERHEAD);
-        eprintln!("largest PEER_JOIN {} B, PEER_LEAVE {} B, TTL_EXTEND event {} B", join.len(), leave.len(), ttl.len());
     }
 }
 
