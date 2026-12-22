@@ -301,6 +301,8 @@ describe("after a link change the new link opens the whole document (audit SC-1)
     // The regular snapshot, which covers everything there is.
     const s = a.session as unknown as { internals: { joinPerfMs: number }; trySnapshot(force: boolean): void };
     s.internals.joinPerfMs = -1e9;
+    // It waits for this tab to have read that its edit was stored.
+    await until("the ack", () => a.session.socket.readyForSnapshot());
     s.trySnapshot(true);
     await until("compacted", () => server.base === 1);
     for (let i = 1; i <= 2; i++) {
@@ -398,7 +400,7 @@ describe("after a link change the new link opens the whole document (audit SC-1)
   it("says when the document is too large to be handed on", async () => {
     const a = await open(await makeRoom());
     type(a, "text");
-    await until("stored", () => server.len === 1);
+    await until("stored, and this tab knows", () => server.len === 1 && a.session.socket.readyForSnapshot());
     (a.session.socket as unknown as { limits: { maxFrameBytes: number } }).limits.maxFrameBytes = 100;
     await relink(a);
     await until("too large", () => a.owed.at(-1) === "too-large");
