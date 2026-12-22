@@ -5,8 +5,8 @@ import * as Y from "yjs";
 export const HISTORY_MAX_BYTES = 8 * 1024 * 1024;
 
 /// What a remembered thing takes in memory besides what it holds, measured in
-/// Node for steps of one letter and rounded up.
-const STEP_BYTES = 200;
+/// Node for steps of one letter, typed and deleted, and rounded up.
+const STEP_BYTES = 250;
 const RANGE_BYTES = 100;
 const TAKEN_BYTES = 500;
 
@@ -34,7 +34,7 @@ class Taken {
   count = 0;
 
   get bytes(): number {
-    return this.count === 0 ? 0 : TAKEN_BYTES + this.units.byteLength + this.runs.byteLength;
+    return TAKEN_BYTES + this.units.byteLength + this.runs.byteLength;
   }
 
   /// Makes room for this many more. Exactly that at first, and at least double
@@ -81,7 +81,8 @@ class Taken {
 /// What one undo or redo reverses.
 interface Step {
   typed: Range[];
-  taken: Taken;
+  /// Null when nothing was, as in most steps.
+  taken: Taken | null;
   /// How many carets the edit was made with.
   cursors: number;
 }
@@ -169,17 +170,19 @@ export class OwnHistory {
     // A large step takes no more deletions, so that a run of them without a
     // stop can be cut short like any other.
     if (!this.open || !step || (units > 0 && bytesOf(step) >= this.maxBytes / 4)) {
-      step = { typed: [], taken: new Taken(), cursors: 0 };
+      step = { typed: [], taken: null, cursors: 0 };
       this.past.push(step);
       this.used += STEP_BYTES;
       this.open = true;
     }
     this.used -= bytesOf(step);
     step.cursors = Math.max(step.cursors, cursors);
-    if (step.taken.count === 0) step.taken.reserve(deleted.length, units);
-    for (const item of deleted) {
-      // What the same step typed was not there before it.
-      for (const left of without(rangeOf(item), step.typed)) step.taken.add(item, left);
+    // What the same step typed was not there before it.
+    const left = deleted.flatMap((item) => without(rangeOf(item), step.typed).map((range) => ({ item, range })));
+    if (left.length > 0) {
+      step.taken ??= new Taken();
+      step.taken.reserve(left.length, left.reduce((n, { range }) => n + range.len, 0));
+      for (const { item, range } of left) step.taken.add(item, range);
     }
     append(step.typed, typed);
     this.used += bytesOf(step);
@@ -215,14 +218,14 @@ export class OwnHistory {
     // thousands of steps' worth, and each transaction reads the whole text.
     for (; step; step = from.pop()) {
       this.used -= bytesOf(step);
-      if (step.taken.count > 0 || step.typed.some((range) => this.anyLeft(range))) break;
+      if (step.taken || step.typed.some((range) => this.anyLeft(range))) break;
     }
     if (!step) return 0;
     const { typed, taken } = step;
-    const inverse: Step = { typed: [], taken: new Taken(), cursors: step.cursors };
+    const inverse: Step = { typed: [], taken: null, cursors: step.cursors };
     this.text.doc!.transact((tr) => {
-      this.takeOut(tr, typed, inverse.taken);
-      const moved = this.putBack(tr, taken);
+      inverse.taken = this.takeOut(tr, typed);
+      const moved = taken ? this.putBack(tr, taken) : [];
       for (const { to: at, len } of moved) append(inverse.typed, { ...at, len });
       this.follow(moved);
       // Yjs remembers where some places are, and counts on being told of every
@@ -230,7 +233,12 @@ export class OwnHistory {
       const { _searchMarker: remembered } = this.text as { _searchMarker?: unknown };
       if (Array.isArray(remembered)) remembered.length = 0;
     }, this);
-    taken.wipe();
+    taken?.wipe();
+    // The room can have ended while the change was being passed on.
+    if (this.dropped) {
+      inverse.taken?.wipe();
+      return 0;
+    }
     to.push(inverse);
     this.used += bytesOf(inverse);
     this.trim(to);
@@ -254,14 +262,17 @@ export class OwnHistory {
     return false;
   }
 
-  /// Deletes what is left of these characters, and notes it in `out`.
-  private takeOut(tr: Y.Transaction, ranges: Range[], out: Taken): void {
+  /// Deletes what is left of these characters, and returns what it was.
+  private takeOut(tr: Y.Transaction, ranges: Range[]): Taken | null {
     const items = this.itemsOf(tr, ranges).filter((item) => !item.deleted && isString(item));
+    if (items.length === 0) return null;
+    const out = new Taken();
     out.reserve(items.length, items.reduce((n, { length }) => n + length, 0));
     for (const item of items) {
       out.add(item, rangeOf(item));
       item.delete(tr);
     }
+    return out;
   }
 
   /// Writes deleted characters again, each at the marker it left. Those whose
@@ -344,6 +355,9 @@ export class OwnHistory {
   /// largest. That one is most likely the deletion someone is about to want
   /// back, and the few letters typed after it must not push it out. It is no
   /// larger than the text it was taken from, so there is still a limit.
+  ///
+  /// The list the last step went to gives first: while someone is undoing, that
+  /// is the redo furthest away, and not what they are about to undo next.
   private trim(newest: Step[]): void {
     while (this.used > this.maxBytes) {
       let largest = 0;
@@ -352,7 +366,7 @@ export class OwnHistory {
       }
       let over = this.used - largest - this.maxBytes;
       if (over <= 0) return;
-      const oldest = this.past.length > (newest === this.past ? 1 : 0) ? this.past : this.future;
+      const oldest = newest.length > 1 ? newest : newest === this.past ? this.future : this.past;
       let count = 0;
       while (over > 0 && count < oldest.length - (newest === oldest ? 1 : 0)) {
         const bytes = bytesOf(oldest[count++]);
@@ -368,12 +382,12 @@ export class OwnHistory {
   private forget(steps: Step[], count = steps.length): void {
     for (const step of steps.splice(0, count)) {
       this.used -= bytesOf(step);
-      step.taken.wipe();
+      step.taken?.wipe();
     }
   }
 }
 
-const bytesOf = (step: Step): number => STEP_BYTES + step.typed.length * RANGE_BYTES + step.taken.bytes;
+const bytesOf = (step: Step): number => STEP_BYTES + step.typed.length * RANGE_BYTES + (step.taken?.bytes ?? 0);
 
 const rangeOf = ({ id, length }: Y.Item): Range => ({ client: id.client, clock: id.clock, len: length });
 

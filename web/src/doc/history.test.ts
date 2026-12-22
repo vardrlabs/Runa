@@ -268,6 +268,76 @@ describe("the order of steps", () => {
     expect(a.value).toBe("ob");
   });
 
+  it("an edit after an undo is a step of its own", () => {
+    const { tabs: [a] } = room("");
+    a.edits([0, 0, "one "]);
+    a.model.pushStackElement();
+    a.edits([4, 0, "two "]);
+    a.model.undo();
+    a.edits([4, 0, "three"]);
+    a.model.undo();
+    expect(a.value).toBe("one ");
+  });
+
+  it("a stop that is taken back joins the steps, but not across an undo", () => {
+    const { tabs: [a] } = room("");
+    a.edits([0, 0, "one "]);
+    a.model.pushStackElement();
+    a.model.popStackElement();
+    a.edits([4, 0, "two "]);
+    a.model.undo();
+    expect(a.value).toBe("");
+    a.model.redo();
+    a.step([8, 0, "three"]);
+    a.model.undo();
+    a.model.popStackElement();
+    a.edits([8, 0, "four"]);
+    a.model.undo();
+    expect(a.value).toBe("one two ");
+  });
+
+  it("typing over a selection stays one step however much was selected", () => {
+    const { tabs: [a] } = room("");
+    a.step([0, 0, "x".repeat(1_500_000)]);
+    a.edits([0, 1_500_000, "h"]);
+    a.edits([1, 0, "i"]);
+    a.model.undo();
+    expect(a.value.length).toBe(1_500_000);
+  });
+
+  it("a step goes on when Yjs gives the tab a new identity in the middle of it", () => {
+    // It does so when someone else writes under the old one.
+    const { tabs: [a, b], sync } = room("");
+    a.edits([0, 0, "ab"]);
+    sync();
+    a.ydoc.clientID = a.ydoc.clientID + 1;
+    a.edits([2, 0, "cd"]);
+    a.ydoc.clientID = 5;
+    a.edits([4, 0, "ef"]);
+    sync();
+    b.step([3, 0, "--"]);
+    expect(sync()).toBe("abc--def");
+    a.model.undo();
+    expect(sync()).toBe("--");
+    a.model.redo();
+    expect(sync()).toBe("abc--def");
+  });
+
+  it("does not mix up two identities whose counts happen to meet", () => {
+    const { tabs: [a] } = room("");
+    // Two characters by author 77 are there already, and are not this tab's.
+    const other = new Y.Doc();
+    other.clientID = 77;
+    other.getText("content").insert(0, "..");
+    Y.applyUpdate(a.ydoc, Y.encodeStateAsUpdate(other), "remote");
+    a.edits([2, 0, "ab"]);
+    a.ydoc.clientID = 77;
+    a.edits([4, 0, "cd"]);
+    expect(a.value).toBe("..abcd");
+    a.model.undo();
+    expect(a.value).toBe("..");
+  });
+
   it("several cursors are undone together", () => {
     const { tabs: [a, b], sync } = room("a\nb\nc\n");
     a.step([1, 0, "!"], [3, 0, "?"], [4, 1, "."]);
@@ -325,6 +395,12 @@ describe("where the deleted text is kept", () => {
     expect(a.model.canUndo()).toBe(false);
   });
 
+  /// The arrays a history holds deleted text in.
+  const kept = (history: OwnHistory): Uint16Array[] => {
+    const { past, future } = history as unknown as Record<"past" | "future", { taken: { units: Uint16Array } | null }[]>;
+    return [...past, ...future].flatMap(({ taken }) => (taken && taken.units.length > 0 ? [taken.units] : []));
+  };
+
   /// A history by itself, with a small limit.
   function limited(maxBytes: number, length = 10_000) {
     const text = new Y.Doc().getText("content");
@@ -372,6 +448,91 @@ describe("where the deleted text is kept", () => {
     for (let i = 0; i < 1_000; i++) cut(1);
     expect(history.bytes).toBeLessThanOrEqual(5_600);
     expect(history.undo()).toBeGreaterThan(0);
+  });
+
+  it("counts at least what steps of one letter take, typed or deleted", () => {
+    // What an empty step holds counts too: with two empty arrays in each, the
+    // limit of 8 MB came to 21 MB of typing.
+    const { history, edit, text } = limited(1 << 30, 0);
+    for (let i = 0; i < 50; i++) {
+      history.stop();
+      edit(() => text.insert(text.length, "y"));
+    }
+    const arrays: unknown[] = [];
+    const look = (value: unknown, depth = 0): void => {
+      if (ArrayBuffer.isView(value)) arrays.push(value);
+      else if (value && typeof value === "object" && depth < 5 && !(value instanceof Y.Text)) Object.values(value).forEach((v) => look(v, depth + 1));
+    };
+    look(history);
+    expect(arrays).toEqual([]);
+  });
+
+  it("a run of typing costs one entry however long it is", () => {
+    const { history, edit, text } = limited(1 << 30, 0);
+    edit(() => text.insert(0, "y"));
+    const one = history.bytes;
+    for (let i = 0; i < 100; i++) edit(() => text.insert(text.length, "y"));
+    expect(history.bytes).toBe(one);
+  });
+
+  it("holds nothing for text that was typed and deleted within one step", () => {
+    const { history, edit, text } = limited(1 << 30, 0);
+    edit(() => text.insert(0, "z".repeat(5_000)));
+    edit(() => text.delete(0, 5_000));
+    expect(kept(history)).toEqual([]);
+  });
+
+  it("overwrites deleted text in every way it lets go of it", () => {
+    const { history, edit, text, cut } = limited(1 << 30, 0);
+    edit(() => text.insert(0, "SECRET words that are deleted"));
+    history.stop();
+    const seen = new Set<Uint16Array>();
+    const look = () => kept(history).forEach((units) => seen.add(units));
+    const gone = () => {
+      const now = kept(history);
+      return [...seen].filter((units) => !now.includes(units)).every((units) => units.every((u) => u === 0));
+    };
+    // Growing by deletions without a stop, undone, redone, given up by a new
+    // edit, and dropped.
+    for (let i = 0; i < 6; i++) {
+      cut(3);
+      look();
+      expect(gone()).toBe(true);
+    }
+    for (const act of [() => history.undo(), () => history.redo(), () => history.undo(), () => history.redo(), () => history.undo(),
+      () => edit(() => text.insert(0, "new")), () => { history.stop(); cut(5); }, () => history.drop()]) {
+      act();
+      look();
+      expect(gone()).toBe(true);
+    }
+    expect(seen.size).toBeGreaterThan(5);
+    expect(kept(history)).toEqual([]);
+  });
+
+  it("keeps nothing when the tab leaves while an undo is under way", () => {
+    const { history, text, cut } = limited(1 << 30);
+    cut(10);
+    text.doc!.on("update", () => history.drop());
+    history.undo();
+    expect([history.canUndo, history.canRedo, history.bytes]).toEqual([false, false, 0]);
+    expect(kept(history)).toEqual([]);
+  });
+
+  it("the limit holds while undoing, and never costs the step just made", () => {
+    const { history, edit, text } = limited(3_000, 0);
+    for (let i = 0; i < 4; i++) {
+      history.stop();
+      edit(() => text.insert(0, "w".repeat(1_500)));
+    }
+    // Each undo takes its text into memory, larger than what it replaces.
+    for (let i = 4; i > 0; i--) {
+      history.undo();
+      expect(text.length).toBe((i - 1) * 1_500);
+      expect(history.canRedo).toBe(true);
+      expect(history.bytes).toBeLessThanOrEqual(3_000 + 4_000);
+    }
+    history.redo();
+    expect(text.length).toBe(1_500);
   });
 
   it("text a member cut into thousands of pieces takes about the room its characters do", () => {
@@ -584,6 +745,34 @@ describe("in the editor itself", () => {
     expect(e.caretAt()).toEqual([1, 3, 5]);
     e.press("redo");
     expect(e.caretAt()).toEqual([3, 7, 11]);
+  });
+
+  it("one caret comes back for a change in several places made with one, and it is brought into view", () => {
+    const e = editing("a word here\n".repeat(200));
+    e.editor.setSelection(new monaco.Selection(150, 3, 150, 7));
+    e.editor.executeEdits("runa-toolbar", [
+      { range: new monaco.Range(150, 3, 150, 3), text: "**" },
+      { range: new monaco.Range(150, 7, 150, 7), text: "**" },
+    ]);
+    e.editor.setPosition({ lineNumber: 1, column: 1 });
+    const shown = vi.spyOn(e.editor, "revealRangeInCenterIfOutsideViewport");
+    e.press("undo");
+    expect(e.caretAt()).toEqual([149 * 12 + 6]);
+    expect(shown).toHaveBeenCalledTimes(1);
+    // And nothing moves when there is nothing to undo.
+    e.editor.setPosition({ lineNumber: 1, column: 1 });
+    e.press("undo");
+    expect(e.caretAt()).toEqual([0]);
+  });
+
+  it("one caret comes back when several changed more places than there were carets", () => {
+    const e = editing("aaaa\nbbbb");
+    e.editor.setSelections([1, 2].map((line) => new monaco.Selection(line, 2, line, 4)));
+    e.editor.executeEdits("wrap", [1, 2].flatMap((line) => [2, 4].map((column) => ({ range: new monaco.Range(line, column, line, column), text: "*" }))));
+    expect(e.model.getValue()).toBe("a*aa*a\nb*bb*b");
+    e.press("undo");
+    expect(e.model.getValue()).toBe("aaaa\nbbbb");
+    expect(e.caretAt()).toEqual([8]);
   });
 
   it("a read-only editor undoes nothing, and can again once it may write", () => {
