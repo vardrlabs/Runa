@@ -11,9 +11,10 @@ import { toB64 } from "./transport/socket";
 /// collaborator records what was asked of it.
 function fakeSession(opts: { throwingPage?: boolean; wayKind?: "link" | "pass" } = {}) {
   const calls: string[] = [];
-  const shown: { reRooted: unknown[]; removed: number; ignored: string[]; prompts: unknown[]; keyStatus: (string | null)[] } = {
+  const shown: { reRooted: unknown[]; removed: number; leftOut: number; ignored: string[]; prompts: unknown[]; keyStatus: (string | null)[] } = {
     reRooted: [],
     removed: 0,
+    leftOut: 0,
     ignored: [],
     prompts: [],
     keyStatus: [],
@@ -54,6 +55,9 @@ function fakeSession(opts: { throwingPage?: boolean; wayKind?: "link" | "pass" }
       shown.removed += 1;
       if (opts.throwingPage) boom();
     },
+    onLeftOut: () => {
+      shown.leftOut += 1;
+    },
     onEvictIgnored: (reason: string) => shown.ignored.push(reason),
     onEvictPrompt: (p: unknown) => shown.prompts.push(p),
     onKeyStatus: (m: string | null) => {
@@ -78,8 +82,9 @@ function fakeSession(opts: { throwingPage?: boolean; wayKind?: "link" | "pass" }
     securityLevel: "highest",
     sealed: null,
     rerootAt: null,
-    rerootSnapshotSeen: false,
-    rerootGen: 0,
+    rootDebt: null,
+    rootSaid: null,
+    missingBelow: 0,
     removedSaid: false,
     destroyed: false,
     snapshotSoonTimer: null,
@@ -89,8 +94,8 @@ function fakeSession(opts: { throwingPage?: boolean; wayKind?: "link" | "pass" }
       reset: () => calls.push("shred reset"),
     },
     coordinator: {
-      reRooted: (k: Uint8Array | null) => {
-        calls.push(`reRooted ${k ? "key" : "null"}`);
+      reRooted: () => {
+        calls.push("reRooted");
         // As the real one does: it reports "ok" last.
         (s as unknown as { reportKeyStatus(x: string): void }).reportKeyStatus("ok");
       },
@@ -107,6 +112,8 @@ function fakeSession(opts: { throwingPage?: boolean; wayKind?: "link" | "pass" }
 interface SessionPrivates {
   applyReRoot(r: ReRooted): void;
   forgetOldRoot(): Promise<void>;
+  olderRoot(held: boolean): void;
+  payRoot(): void;
   removedFromRoom(): void;
   evictRefused(reason: string): void;
   evictStateChanged(state: string, reason?: string, vote?: { id: string; mine: boolean }): void;
@@ -134,6 +141,7 @@ function reRooted(kind: "link" | "pass", targetKey: Uint8Array | null): { r: ReR
     target: targetKey ? new Uint8Array(16).fill(2) : null,
     targetKey,
     handedTo: [new Uint8Array(16).fill(3)],
+    listed: [],
   };
   return { r, authKey, seedCopy: fingerprintSeed.slice() };
 }
@@ -147,7 +155,7 @@ describe("a re-root this tab applied", () => {
     const { s, session, socket, calls } = fakeSession();
     const { r, authKey } = reRooted("link", null);
     session.applyReRoot(r);
-    expect(calls.slice(0, 5)).toEqual(["replaceAuthKey", "adoptEpoch 5", "reRooted null", "shred reset", "onShredState IDLE"]);
+    expect(calls.slice(0, 5)).toEqual(["replaceAuthKey", "adoptEpoch 5", "reRooted", "shred reset", "onShredState IDLE"]);
     expect(socket.authKey).toBe(authKey);
     // The socket owns it now: nothing here zeroed it.
     expect(authKey.every((b) => b === 7)).toBe(true);
@@ -198,7 +206,7 @@ describe("a re-root this tab applied", () => {
     expect(() => session.applyReRoot(r)).not.toThrow();
     expect(socket.authKey).toBe(authKey);
     expect(authKey.every((b) => b === 7)).toBe(true);
-    expect(calls).toContain("reRooted key");
+    expect(calls).toContain("reRooted");
     expect(calls).toContain("shred reset");
     expect(r.way.secret.every((b) => b === 0)).toBe(true);
     expect(r.keys.fingerprintSeed.every((b) => b === 0)).toBe(true);
@@ -239,7 +247,7 @@ describe("a re-root this tab applied (fix wave 1)", () => {
       return blocker.then(fn);
     };
     session.applyReRoot(reRooted("link", null).r);
-    s.rerootSnapshotSeen = true;
+    session.olderRoot(false);
     vi.advanceTimersByTime(EPOCH_OVERLAP_MS);
     const runs = [session.forgetOldRoot(), session.forgetOldRoot(), session.forgetOldRoot()];
     expect(queued).toBe(1);
@@ -265,18 +273,18 @@ describe("a re-root this tab applied (fix wave 1)", () => {
 });
 
 describe("the keys from before a re-root", () => {
-  it("are kept until a snapshot under the new root has landed and the overlap has passed", async () => {
+  it("are kept until the server's log holds nothing older and the overlap has passed", async () => {
     vi.useFakeTimers();
-    const { s, session, keyring } = fakeSession();
+    const { session, keyring } = fakeSession();
     session.applyReRoot(reRooted("link", null).r);
     await session.forgetOldRoot();
     expect(keyring.forgot).toBe(0);
-    // The overlap passes, but no snapshot under the new root has landed.
+    // The overlap passes, but the log still holds something from before.
     vi.advanceTimersByTime(EPOCH_OVERLAP_MS);
     await session.forgetOldRoot();
     expect(keyring.forgot).toBe(0);
-    // A snapshot lands.
-    s.rerootSnapshotSeen = true;
+    // A snapshot took its place.
+    session.olderRoot(false);
     await session.forgetOldRoot();
     expect(keyring.forgot).toBe(1);
     // Once is enough.
@@ -284,11 +292,11 @@ describe("the keys from before a re-root", () => {
     expect(keyring.forgot).toBe(1);
   });
 
-  it("are kept while the overlap runs, even once a snapshot has landed", async () => {
+  it("are kept while the overlap runs, even once nothing older is left", async () => {
     vi.useFakeTimers();
-    const { s, session, keyring } = fakeSession();
+    const { session, keyring } = fakeSession();
     session.applyReRoot(reRooted("link", null).r);
-    s.rerootSnapshotSeen = true;
+    session.olderRoot(false);
     vi.advanceTimersByTime(EPOCH_OVERLAP_MS - 1);
     await session.forgetOldRoot();
     expect(keyring.forgot).toBe(0);
@@ -297,11 +305,11 @@ describe("the keys from before a re-root", () => {
     expect(keyring.forgot).toBe(1);
   });
 
-  it("are not forgotten for a snapshot seen before the latest re-root", async () => {
+  it("are not forgotten for what the server said before the latest re-root", async () => {
     vi.useFakeTimers();
-    const { s, session, keyring } = fakeSession();
+    const { session, keyring } = fakeSession();
     session.applyReRoot(reRooted("link", null).r);
-    s.rerootSnapshotSeen = true;
+    session.olderRoot(false);
     // A second re-root starts the wait again.
     session.applyReRoot(reRooted("link", null).r);
     vi.advanceTimersByTime(EPOCH_OVERLAP_MS);
@@ -309,38 +317,32 @@ describe("the keys from before a re-root", () => {
     expect(keyring.forgot).toBe(0);
   });
 
-  it("are not forgotten for this tab's own snapshot when it was begun before the re-root", async () => {
+  it("are not forgotten because this tab sent a snapshot, only once the server says nothing older is left", async () => {
     vi.useFakeTimers();
-    const { s, session } = fakeSession();
+    const { s, session, keyring } = fakeSession();
     const me = new Uint8Array(16).fill(1);
-    let finish: (made: boolean) => void = () => {};
+    const covers: bigint[] = [];
     Object.assign(s, {
-      internals: { roster: new Map([[toB64(me), { peerId: me, joinedAtSeq: 1 }]]), myPeerId: toB64(me), joinPerfMs: performance.now() - 120_000 },
-      indexed: true,
-      lastCovered: 0,
-      doc: {
-        cursor: { watermark: 10 },
-        baseIndex: 0,
-        storedCount: 0,
-        shouldSnapshot: () => true,
-        createSnapshot: () => new Promise<boolean>((res) => (finish = res)),
-      },
+      internals: { roster: new Map([[toB64(me), { peerId: me, joinedAtSeq: 1 }]]), myPeerId: toB64(me), joinPerfMs: 0 },
+      doc: { cursor: { watermark: 10, hasGap: false }, createSnapshot: async (c: bigint) => (covers.push(c), true) },
     });
-    (s.socket as Record<string, unknown>).readyForSnapshot = () => true;
-    const trySnapshot = (force: boolean) => (s as unknown as { trySnapshot(f: boolean): void }).trySnapshot(force);
+    Object.assign(s.socket as object, { canOfferSnapshot: () => true, serverHasRead: async () => true });
     session.applyReRoot(reRooted("link", null).r);
-    // Begun under the first new root, finished after a second re-root.
-    trySnapshot(true);
+    expect(covers).toEqual([10n]);
+    // The server read it, and an old edit is still in the log behind it.
+    session.olderRoot(true);
+    await vi.advanceTimersByTimeAsync(EPOCH_OVERLAP_MS);
+    await session.forgetOldRoot();
+    expect(keyring.forgot).toBe(0);
+    // What the server said before a second change does not count after it.
+    session.olderRoot(false);
     session.applyReRoot(reRooted("link", null).r);
-    finish(true);
-    await Promise.resolve();
-    expect(s.rerootSnapshotSeen).toBe(false);
-    // One begun and finished under the latest root counts.
-    (s.doc as { cursor: { watermark: number } }).cursor.watermark = 20;
-    trySnapshot(true);
-    finish(true);
-    await Promise.resolve();
-    expect(s.rerootSnapshotSeen).toBe(true);
+    await vi.advanceTimersByTimeAsync(EPOCH_OVERLAP_MS);
+    await session.forgetOldRoot();
+    expect(keyring.forgot).toBe(0);
+    session.olderRoot(false);
+    await session.forgetOldRoot();
+    expect(keyring.forgot).toBe(1);
   });
 
   it("are forgotten on the epoch queue, after a task already queued there", async () => {
@@ -356,7 +358,7 @@ describe("the keys from before a re-root", () => {
     };
     const queued = (s.coordinator as { exclusive<T>(fn: () => Promise<T>): Promise<T> }).exclusive(() => blocker);
     session.applyReRoot(reRooted("link", null).r);
-    s.rerootSnapshotSeen = true;
+    session.olderRoot(false);
     vi.advanceTimersByTime(EPOCH_OVERLAP_MS);
     const forgetting = session.forgetOldRoot();
     await Promise.resolve();
@@ -381,7 +383,7 @@ describe("the keys from before a re-root", () => {
     (s.coordinator as { exclusive: unknown }).exclusive = exclusive;
     const queued = exclusive(() => blocker);
     session.applyReRoot(reRooted("link", null).r);
-    s.rerootSnapshotSeen = true;
+    session.olderRoot(false);
     vi.advanceTimersByTime(EPOCH_OVERLAP_MS);
     // The next commit is applied by a task already queued when the timer
     // finds the old keys due.
@@ -431,6 +433,44 @@ describe("what the session says about eviction frames", () => {
     session.evictRefused("commit-signature");
     expect(shown.keyStatus).toEqual([KEY_STATUS_TEXT.refused]);
     expect(shown.ignored).toEqual([]);
+  });
+
+  // The server had already applied every one of these: it relays a commit
+  // only then. Whatever this tab makes of it, its old key opens nothing now,
+  // and it used to reconnect with that key, be refused, and let the text go.
+  it.each(["malformed-commit", "commit-signature", "commit-policy", "commit-keys", "commit-config", "commit-kdf"])(
+    "stops, and keeps its text, after refusing a commit the room took (%s, audit SC-2)",
+    (reason) => {
+      const { session, calls, shown } = fakeSession();
+      session.evictRefused(reason);
+      session.evictRefused(reason);
+      expect(calls.filter((c) => c === "stopReconnecting")).toHaveLength(1);
+      expect(calls).not.toContain("doc destroy");
+      expect(shown.leftOut).toBe(1);
+      expect((session as unknown as { awaitRoom(): boolean }).awaitRoom()).toBe(false);
+    },
+  );
+
+  it("stops the same way, with no alarm, when the commit it refuses is its own", () => {
+    const { session, calls, shown } = fakeSession();
+    session.evictStateChanged("FAILED", "commit-config");
+    session.evictRefused("commit-config");
+    expect(calls).toContain("stopReconnecting");
+    expect(shown.leftOut).toBe(1);
+    expect(shown.keyStatus).toEqual([]);
+  });
+
+  it("says it was left out, not that someone interfered, when Argon2id could not run here", () => {
+    const { session, shown } = fakeSession();
+    session.evictRefused("commit-kdf");
+    expect(shown.keyStatus).toEqual([KEY_STATUS_TEXT["left-out"]]);
+  });
+
+  it("goes on when a commit only lost a race, or a request was ignored", () => {
+    const { session, calls } = fakeSession();
+    session.evictRefused("commit-stale");
+    session.evictRefused("roster-mismatch");
+    expect(calls).not.toContain("stopReconnecting");
   });
 
   it("passes on any other refusal as a request ignored", () => {

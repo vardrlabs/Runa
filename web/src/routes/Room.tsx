@@ -70,7 +70,7 @@ import {
   type EvictCandidate,
   type ReRootView,
 } from "../ui/EvictModal";
-import { EVICT_COPY, evictCopy, evictStateText, ignoredText } from "../evict/copy";
+import { earlierMissingText, EVICT_COPY, evictCopy, evictStateText, ignoredText, rootOwedText } from "../evict/copy";
 import { EMPTY_PROMPTS, MAX_ENDED_PROMPTS, promptAnswered, promptArrived, shownPrompt, voteEnded, type PromptQueue } from "../evict/prompts";
 import type { WayKind } from "../evict/reroot";
 import type { SecurityLevel } from "../security-level";
@@ -169,6 +169,12 @@ function JoinableRoom(props: RoomProps) {
   // to null, which drops the page's last reference to the string.
   const [reRoot, setReRoot] = useState<ReRootView | null>(null);
   const [stranded, setStranded] = useState<Stranded | null>(null);
+  // The room's way in changed, and the document is not saved under the new
+  // one yet. The ref is what the closing warning reads: it has to be right
+  // the moment the session says so, a wipe that leaves the page included.
+  const [rootOwed, setRootOwed] = useState<"owed" | "too-large" | null>(null);
+  const rootOwedRef = useRef(false);
+  const [earlierMissing, setEarlierMissing] = useState(false);
   // The session's events are bound once, when it is created, so what they
   // need to know about the page is read from refs.
   const strandedRef = useRef<Stranded | null>(null);
@@ -190,6 +196,9 @@ function JoinableRoom(props: RoomProps) {
   // The room's key as it stands: the link it was opened with, until a
   // re-root replaces it (amendment K).
   const fragmentRef = useRef(props.fragment);
+  // Whether a re-root has replaced it. The fingerprint then came with the
+  // re-root's notice, and the keys the page was opened with give an old one.
+  const movedRef = useRef(false);
   const levelRef = useRef<SecurityLevel>("highest");
   const restartAnnouncedRef = useRef(false);
   const [showExtNotice, setShowExtNotice] = useState(() => !extNoticeShown);
@@ -226,6 +235,22 @@ function JoinableRoom(props: RoomProps) {
   useEffect(() => {
     shredOpenRef.current = shredOpen;
   }, [shredOpen]);
+
+  // Closing the tab is worth a question only while it may be the last one
+  // that can hand the document to people with the new link. The browser
+  // chooses the words; the banner has the reason. The listener is there only
+  // meanwhile, since one that is always there keeps some browsers from
+  // bringing the page back from their history as it was.
+  useEffect(() => {
+    if (!rootOwed) return;
+    const ask = (e: BeforeUnloadEvent) => {
+      if (!rootOwedRef.current) return;
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", ask);
+    return () => window.removeEventListener("beforeunload", ask);
+  }, [rootOwed]);
 
   useEffect(() => {
     if (restartAt === null) return;
@@ -375,13 +400,11 @@ function JoinableRoom(props: RoomProps) {
               try {
                 const { fingerprintWords } = await import("../crypto/fingerprint");
                 const { hkdfBits, INFO_FP } = await import("../crypto/keys");
-                if (args.roomSalt && args.passMaterial) {
-                  const seed = await hkdfBits(args.passMaterial, args.roomSalt, INFO_FP, 32);
-                  setFingerprint(fingerprintWords(seed).join("-").toUpperCase());
-                } else if (args.linkSecret && args.roomSalt) {
-                  const seed = await hkdfBits(args.linkSecret, args.roomSalt, INFO_FP, 32);
-                  setFingerprint(fingerprintWords(seed).join("-").toUpperCase());
-                }
+                const secret = args.passMaterial ?? args.linkSecret;
+                if (!secret || !args.roomSalt) return;
+                const seed = await hkdfBits(secret, args.roomSalt, INFO_FP, 32);
+                // Read after the awaits: a re-root may have landed meanwhile.
+                if (!movedRef.current) setFingerprint(fingerprintWords(seed).join("-").toUpperCase());
               } catch { void 0; }
             })();
           },
@@ -454,6 +477,11 @@ function JoinableRoom(props: RoomProps) {
           // Either way the session found out, this tab was left out of the
           // room's latest re-root.
           onLeftOut: () => strand("left-out"),
+          onRootOwed: (state) => {
+            rootOwedRef.current = state !== null;
+            setRootOwed(state);
+          },
+          onEarlierMissing: (missing) => setEarlierMissing(missing),
           onDivergence: (d) => setDiverged(d && !reloadRequiredRef.current),
           onPurge: () => setPhase({ kind: "purged" }),
           // A tab that was removed or left out keeps its document on screen;
@@ -546,7 +574,9 @@ function JoinableRoom(props: RoomProps) {
               fragmentRef.current = r.fragment;
               replaceRoomKey(props.roomIdHex, r.fragment, levelRef.current);
             }
-            if (r.fingerprint) setFingerprint(r.fingerprint);
+            movedRef.current = true;
+            // Empty if it could not be worked out: none beats an old one.
+            setFingerprint(r.fingerprint);
             shredOpenRef.current = false;
             setShredOpen(false);
             setShredPrompt(null);
@@ -1093,6 +1123,17 @@ function JoinableRoom(props: RoomProps) {
           <span className={keyStatus.alarming ? "error-text" : undefined}>{keyStatus.text}</span>
         </div>
       )}
+      {rootOwed && (
+        <div className="banner" role="status">
+          <span>{rootOwedText(rootOwed, wayKind)}</span>
+          {rootOwed === "too-large" && <button onClick={() => setExportOpen(true)}>Export</button>}
+        </div>
+      )}
+      {earlierMissing && !cutOff && (
+        <div className="banner" role="status">
+          <span>{earlierMissingText(wayKind)}</span>
+        </div>
+      )}
       {ttlMismatch && (
         <div className="banner" role="alert">
           <span>The server reports a different expiry than this room was created with.</span>
@@ -1409,6 +1450,7 @@ function JoinableRoom(props: RoomProps) {
         <ReRootNotice
           view={reRoot}
           wayKind={wayKind}
+          owed={rootOwed}
           returnFocus={focusFallback}
           onCopy={(text) => {
             void copyThenSay(text, reRoot.link ? EVICT_COPY.copied : EVICT_COPY.copiedPassphrase);

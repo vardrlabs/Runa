@@ -135,6 +135,15 @@ pub struct RoomLog {
     start_index: u64,
     snapshot: Option<LogEntry>,
     snapshot_covers: u64,
+    /// The epoch of the room's root since its latest re-root (amendment K); 0
+    /// before any.
+    root: u32,
+    /// While the log holds anything sealed before `root`: one past the
+    /// highest index of it. Whoever has only the new link can open none of
+    /// that, so until a snapshot sealed under the new root covers all of it,
+    /// they are missing text. An index and not a walk over the entries, since
+    /// it is read for every PONG.
+    before_root: Option<u64>,
     total_bytes: u64,
     max_bytes: u64,
     budget: Arc<LogBudget>,
@@ -176,6 +185,8 @@ impl RoomLog {
             start_index: 0,
             snapshot: None,
             snapshot_covers: 0,
+            root: 0,
+            before_root: None,
             total_bytes: 0,
             max_bytes,
             budget,
@@ -200,6 +211,25 @@ impl RoomLog {
         self.snapshot.is_some()
     }
 
+    /// The room has re-rooted to the epoch `root`: everything held so far was
+    /// sealed before it.
+    pub fn set_root(&mut self, root: u32) {
+        self.root = root;
+        self.before_root = (self.snapshot.is_some() || self.log_len() > 0).then(|| self.log_len());
+    }
+
+    /// Whether the log holds anything sealed before the room's latest root,
+    /// which nobody who has only the new link can open.
+    pub fn holds_older_root(&self) -> bool {
+        self.before_root.is_some()
+    }
+
+    /// Whether a snapshot sealed at `epoch` that covers everything below
+    /// `covers` would leave nothing sealed before the root.
+    pub fn pays_root(&self, epoch: u32, covers: u64) -> bool {
+        epoch >= self.root && self.before_root.is_some_and(|end| covers >= end)
+    }
+
     pub fn append(
         &mut self,
         sender: [u8; 16],
@@ -215,6 +245,10 @@ impl RoomLog {
             return Err(AppendError::LogFull);
         }
         let index = self.log_len();
+        // Written under the key the room has just left, inside the overlap.
+        if epoch < self.root {
+            self.before_root = Some(index + 1);
+        }
         self.total_bytes += entry_len;
         self.entries.push(LogEntry { sender, frame_type, epoch, frame });
         Ok(index)
@@ -227,6 +261,12 @@ impl RoomLog {
         if covers < self.start_index || covers > self.log_len() {
             return false;
         }
+        // Sealed before the re-root that has just landed, and let in a moment
+        // before it: taken, it would shut the new link out of what it covers.
+        if snapshot_entry.epoch < self.root {
+            return false;
+        }
+        let pays = self.pays_root(snapshot_entry.epoch, covers);
         // Only the net change is asked of the budget. Reserving the whole
         // snapshot before releasing what it replaces meant that once the
         // budget was full, the snapshot that would have freed it was refused
@@ -256,6 +296,9 @@ impl RoomLog {
         }
         self.snapshot_covers = covers;
         self.start_index = covers;
+        if pays {
+            self.before_root = None;
+        }
         true
     }
 
@@ -341,6 +384,7 @@ impl RoomLog {
         self.start_index = self.log_len();
         drop(std::mem::take(&mut self.entries));
         drop(self.snapshot.take());
+        self.before_root = None;
         self.budget.shrink(self.total_bytes, 0);
         self.total_bytes = 0;
     }
@@ -402,6 +446,58 @@ mod tests {
         let tail = log.tail_from(3);
         assert!(tail.snapshot.is_some());
         assert_eq!(tail.entries.len(), 2);
+    }
+
+    fn sealed_at(epoch: u32) -> LogEntry {
+        LogEntry { sender: [2; 16], frame_type: 0x21, epoch, frame: frame(10) }
+    }
+
+    /// second audit SC-1. What was sealed before a re-root is what the new
+    /// link cannot open. The log says so until a snapshot under the new root
+    /// covers all of it, and says it again when an edit sealed under the old
+    /// key lands inside the overlap.
+    #[test]
+    fn the_log_knows_while_it_holds_anything_sealed_before_the_root() {
+        let mut log = RoomLog::new(100_000_000);
+        log.set_root(1);
+        assert!(!log.holds_older_root(), "nothing was written, so nothing is missing");
+        let mut log = RoomLog::new(100_000_000);
+        for _ in 0..3 {
+            log.append([1; 16], 0x03, 0, frame(10)).unwrap();
+        }
+        assert!(!log.holds_older_root());
+        log.set_root(1);
+        assert!(log.holds_older_root());
+        // One that covers only some of it is taken, and leaves the rest owed.
+        assert!(log.apply_snapshot(2, sealed_at(1)));
+        assert!(log.holds_older_root());
+        assert!(!log.pays_root(1, 2));
+        assert!(log.apply_snapshot(3, sealed_at(1)));
+        assert!(!log.holds_older_root());
+        // An edit under the new root changes nothing; one under the old does.
+        log.append([1; 16], 0x03, 1, frame(10)).unwrap();
+        assert!(!log.holds_older_root());
+        log.append([1; 16], 0x03, 0, frame(10)).unwrap();
+        assert!(log.holds_older_root());
+        log.append([1; 16], 0x03, 1, frame(10)).unwrap();
+        assert!(!log.pays_root(1, 4) && log.pays_root(1, 5));
+        assert!(log.apply_snapshot(5, sealed_at(2)), "a step after the re-root is under the same root");
+        assert!(!log.holds_older_root());
+    }
+
+    /// A room compacted just before the change holds only a snapshot under
+    /// the old root, and its replacement covers nothing new.
+    #[test]
+    fn a_snapshot_that_covers_nothing_new_still_replaces_one_from_before_the_root() {
+        let mut log = RoomLog::new(100_000_000);
+        log.append([1; 16], 0x03, 0, frame(10)).unwrap();
+        assert!(log.apply_snapshot(1, sealed_at(0)));
+        log.set_root(1);
+        assert!(log.holds_older_root());
+        assert!(!log.apply_snapshot(1, sealed_at(0)), "one sealed under the old root is not taken after the re-root");
+        assert!(log.holds_older_root());
+        assert!(log.apply_snapshot(1, sealed_at(1)));
+        assert!(!log.holds_older_root());
     }
 
     #[test]

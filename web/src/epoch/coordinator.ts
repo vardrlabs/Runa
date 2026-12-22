@@ -77,7 +77,7 @@ function eq(a: Uint8Array, b: Uint8Array): boolean {
 
 /// What this member knew of a frame's sender when the frame arrived: its
 /// roster entry, if listed, and the roster itself, each copied.
-interface Arrival {
+export interface Arrival {
   from: MemberView | undefined;
   roster: MemberView[];
 }
@@ -120,8 +120,11 @@ export class EpochCoordinator {
   /// or were here to be, and a big room would otherwise get one handover per
   /// member in a single tick.
   private seen = new Set<string>();
-  /// Signing keys (hex) that a re-root cut out (amendment K). Their
-  /// departure, whenever it is reported, needs no step.
+  /// Peer ids (hex) of the connections the latest re-root cut out (amendment
+  /// K). Their departure, whenever it is reported, needs no step. By
+  /// connection, never by signing key: a removed person let back in under the
+  /// same key joins on a connection of its own, and that one's departure
+  /// counts like anyone's, however this tab came to hear of it.
   private cutOut = new Set<string>();
   private awaitingEpoch: number | null = null;
   /// False when the JOIN_ACK had no `root_epoch`: that server predates
@@ -170,19 +173,13 @@ export class EpochCoordinator {
     return this.d.members().some((m) => !me || !eq(m.peerId, me));
   }
 
-  /// `announced` is true for a PEER_JOIN: a connection that has just joined,
-  /// not one a roster refresh lists, which may be an old connection of a
-  /// removed peer the server has not dropped yet.
-  memberJoined(m: MemberView, announced = false): void {
+  memberJoined(m: MemberView): void {
     this.noteMember(m).catch(() => undefined);
     if (m.pubkey) {
       const key = hex(m.pubkey);
       this.tracker.returned(key);
       this.departed.delete(key);
       this.seen.add(key);
-      // A key a re-root cut out that joins again was let in with the new way
-      // in: its next departure counts like anyone's.
-      if (announced) this.cutOut.delete(key);
     }
     const me = this.d.me();
     if (me && !eq(m.peerId, me) && this.d.keyring.current.epoch > this.d.keyring.rootEpoch) {
@@ -193,8 +190,8 @@ export class EpochCoordinator {
   memberLeft(m: MemberView, reason?: number): void {
     this.handovers.delete(hex(m.peerId));
     this.verifiedKx.delete(hex(m.peerId));
-    // A peer the room removed was cut out by the re-root that removed it.
-    if (reason === EVICTED_CODE || (m.pubkey && this.cutOut.has(hex(m.pubkey)))) return;
+    // A connection the re-root cut out holds nothing of the new root.
+    if (reason === EVICTED_CODE || this.cutOut.has(hex(m.peerId))) return;
     if (this.d.highest() && m.pubkey) {
       const key = hex(m.pubkey);
       // A late PEER_LEAVE for a connection the member has already replaced:
@@ -447,16 +444,20 @@ export class EpochCoordinator {
   }
 
   /// The room re-rooted (amendment K): a step this member was building is
-  /// moot, and nobody needs a handover from the old root. `cutOut` is the
-  /// removed peer's signing key. `handedTo` are the peer ids the commit handed
-  /// the new way in to: its sender and every member it wrapped for.
+  /// moot, and nobody needs a handover from the old root. `handedTo` are the
+  /// peer ids the commit handed the new way in to: its sender and every member
+  /// it wrapped for. `listed` is the roster as the commit arrived: everyone in
+  /// it who is not in `handedTo` (the removed person's connections, and any
+  /// that joined during the vote) was cut out. A connection this tab hears of
+  /// after that joined the new root, even if it did so while this tab was
+  /// still running Argon2id for the commit.
   ///
   /// A departure is cut out by the re-root only if the departed connection
   /// was not one of those. A member the commit was for that left while the
   /// commit was on its way here, or still being checked here, holds the new
   /// root, so its departure keeps its deadline and a step follows, as one
   /// noted while a step was being built does in `receiveStep`.
-  reRooted(cutOut: Uint8Array | null, handedTo: Uint8Array[]): void {
+  reRooted(listed: MemberView[], handedTo: Uint8Array[]): void {
     this.pendingStep?.secret.fill(0);
     this.pendingStep = null;
     const holdsRoot = new Set(handedTo.map(hex));
@@ -470,7 +471,10 @@ export class EpochCoordinator {
     this.handovers.clear();
     this.dueSince = null;
     this.awaitingEpoch = null;
-    if (cutOut) this.cutOut.add(hex(cutOut));
+    const out = listed.filter((m) => !holdsRoot.has(hex(m.peerId)));
+    this.cutOut = new Set(out.map((m) => hex(m.peerId)));
+    // Whoever of them comes back is a newcomer, to be handed the keys.
+    for (const m of out) if (m.pubkey) this.seen.delete(hex(m.pubkey));
     this.d.status("ok");
   }
 

@@ -8,7 +8,7 @@ import { encodeCommit } from "./evict/frame";
 import { deriveReRoot, newLinkWayIn, newPassWayIn, type WayIn } from "./evict/reroot";
 import type { Keyring } from "./epoch/keyring";
 import { EPOCH_OVERLAP_MS, LEAVE_GRACE_MS, ROTATOR_FALLBACK_MS } from "./epoch/rotation";
-import { KEY_STATUS_TEXT, Session, type SessionConfig, type SessionEvents } from "./session";
+import { KEY_STATUS_TEXT, keyStatusText, Session, type SessionConfig, type SessionEvents } from "./session";
 import { encodeHeader, FT, PROTOCOL_VERSION } from "./transport/frame";
 import { toB64, type JoinAck, type SocketEvents } from "./transport/socket";
 
@@ -224,7 +224,7 @@ async function reRoot(session: Session, keyring: Keyring, evictDeps: EvictDeps, 
   await session.coordinator.exclusive(async () => {
     const ok = await keyring.reroot(root, keys.contentKey, keys.chainKey);
     if (!ok) throw new Error("re-root refused");
-    evictDeps.applyReRoot({ root, way, keys, target: null, targetKey: null, handedTo: [] });
+    evictDeps.applyReRoot({ root, way, keys, target: null, targetKey: null, handedTo: [], listed: [] });
   });
 }
 
@@ -439,6 +439,19 @@ describe("Session.create wiring: a tab left out of a re-root (amendment K)", () 
 });
 
 describe("Session.create wiring: a left-out tab stops (amendment K)", () => {
+  it("says so once and keeps its text when the server closes it with 4017 (audit SC-3)", async () => {
+    const { session, socket, seen } = await joined();
+    session.doc.setInitialContent("what this tab holds");
+    socket.events.onError(4017);
+    socket.events.onError(4017);
+    expect(seen.leftOut).toBe(1);
+    expect(seen.keyStatus.at(-1)).toEqual([keyStatusText("link")["left-out"], false]);
+    expect(socket.calls.filter((c) => c === "stopReconnecting")).toHaveLength(1);
+    expect([seen.removed, seen.unavailable]).toEqual([0, 0]);
+    expect(session.awaitRoom()).toBe(false);
+    expect(session.doc.value).toBe("what this tab holds");
+  });
+
   /// A commit `a` signed for an epoch this tab has not reached: the evict
   /// coordinator's later-epoch route to "left out".
   async function laterCommit(a: { peerId: Uint8Array; identity: Identity }) {
@@ -450,6 +463,7 @@ describe("Session.create wiring: a left-out tab stops (amendment K)", () => {
         target: null,
         targetKeyDigest: null,
         verifier: new Uint8Array(32).fill(0x42),
+        opening: new Uint8Array(32).fill(0x44),
         salt: new Uint8Array(16).fill(0x43),
         config: new Uint8Array(40),
         votes: [{ voter: a.peerId, sig: new Uint8Array(64).fill(1) }],
@@ -570,11 +584,11 @@ describe("Session.create wiring: forgetting the keys from before a re-root (amen
     expect(keyring.has(0)).toBe(true);
   });
 
-  it("forgets them once a snapshot under the new root has landed and the overlap has passed", async () => {
+  it("forgets them once the server's log holds nothing older and the overlap has passed", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
-    const { session, socket, keyring, evictDeps, a } = await joined();
+    const { session, socket, keyring, evictDeps } = await joined();
     await reRoot(session, keyring, evictDeps);
-    socket.events.onSnapshot(a.peerId, 1n, snapshotBlob(), 1);
+    socket.events.onOlderRoot?.(false);
     await forget(session);
     expect(keyring.has(0)).toBe(true);
     vi.setSystemTime(Date.now() + EPOCH_OVERLAP_MS);

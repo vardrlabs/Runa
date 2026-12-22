@@ -3,7 +3,7 @@ import { LogCursor } from "./cursor";
 
 export interface TransportLike {
   sendUpdate(plaintext: Uint8Array): Promise<void>;
-  sendSnapshot(plaintext: Uint8Array, covers: bigint): Promise<void>;
+  sendSnapshot(plaintext: Uint8Array, covers: bigint, offered?: boolean): Promise<void>;
   sendSyncRequest(fromIndex: number): void;
 }
 
@@ -195,11 +195,12 @@ export class RunaDoc {
     return bytesOk || countOk || timeOk;
   }
 
-  /// Returns whether the snapshot was sent.
-  async createSnapshot(logLen: bigint): Promise<boolean> {
+  /// Returns whether the snapshot was sent. `offered` as in
+  /// `RunaSocket.sendSnapshot`.
+  async createSnapshot(logLen: bigint, offered = false): Promise<boolean> {
     const state = Y.encodeStateAsUpdate(this.ydoc);
     try {
-      await this.opts.transport.sendSnapshot(wrapWithLengthAndPad(state), logLen);
+      await this.opts.transport.sendSnapshot(wrapWithLengthAndPad(state), logLen, offered);
     } catch {
       // The server rejects snapshots from anyone but the elected peer. Moving
       // baseIndex anyway would make the next sync request start past history

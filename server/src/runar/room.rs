@@ -94,7 +94,8 @@ pub struct PeerKx {
 
 /// Set when the next ERROR frame queued for a connection is its last, with
 /// the code to close it with: 4005 for a client that cannot be handed a
-/// rotated key, 4014 for a peer the room removed. The first code set stays.
+/// rotated key, 4014 for a peer the room removed, 4017 for one that was not
+/// given the room's new way in. The first code set stays.
 /// The connection's writer holds this and never a `PeerTx`: a second
 /// `Sender` kept alive for the connection's life would stop `recv()` from
 /// returning `None` when the room drops a backlogged peer.
@@ -110,6 +111,7 @@ impl CloseFlag {
         match self.0.load(Ordering::SeqCst) {
             0 => None,
             c if c == u16::from(WireCode::Evicted) => Some(WireCode::Evicted),
+            c if c == u16::from(WireCode::LeftOut) => Some(WireCode::LeftOut),
             _ => Some(WireCode::ProtocolError),
         }
     }
@@ -249,9 +251,9 @@ pub struct ConnectedPeer {
     pub tx: PeerTx,
     /// The room's `Access::generation` this connection holds the way in for:
     /// the one it joined with, or a later one a commit it approved gave it. A
-    /// connection that arrived during such a vote stays in the room without
-    /// the new link, and must not be handed the room's restart ticket, which
-    /// holds the new verifier and salt (`ticket_holders`).
+    /// commit closes every connection it does not give the new one to, so
+    /// everyone listed holds the current one; the restart ticket, which holds
+    /// the new verifier and salt, asks for it all the same (`ticket_holders`).
     way_in: u64,
     /// When this connection's latest EVICT_VOTE passed, by the room's count
     /// (`Room::evict_order`); 0 for none.
@@ -1823,8 +1825,9 @@ impl Room {
     /// still connected, and every other holding the key the votes name) is
     /// queued `evicted_error` and closed with 4014 (a target that has gone
     /// does not stop the commit: controller's decision 3), peers without a
-    /// key-agreement key are queued `kx_less_error` and closed with 4005, and
-    /// every other peer, the sender included, gets the commit with the sender
+    /// key-agreement key are queued `kx_less_error` and closed with 4005,
+    /// every other peer that did not vote is told 4017 and closed with it, and
+    /// the voters, the sender included, get the commit with the sender
     /// envelope. Returns the new epoch.
     ///
     /// With a restart key, in a room that has had a ticket that could still
@@ -1861,6 +1864,8 @@ impl Room {
         for h in epochs.step_holds.values_mut() {
             h.end(now);
         }
+        // Lock order: `epochs`, `peers`, then `log`.
+        self.log.write().unwrap().set_root(epochs.state.root_epoch());
         let generation = epochs.access.generation + 1;
         epochs.access = Access {
             verifier: Some(Secret::new(Box::new(r.verifier))),
@@ -1901,19 +1906,30 @@ impl Room {
                 removed.push(p.peer_id);
                 continue;
             }
+            // And for a connection that is not one of the voters. It joined
+            // after everyone was asked, so nobody sealed the new way in to
+            // it, and it may be a second one of the person being removed. It
+            // used to stay: it was in the roster of every later vote and
+            // shred without being able to answer, and with one key step that
+            // wraps for nobody it could put the members out for a moment and
+            // change the link on its own approval (second audit, SC-3 and
+            // SR-1). It is not shown the commit, whose clear part holds the
+            // new verifier and salt: for a shared room, enough to guess the
+            // new passphrase offline.
+            if !r.voters.iter().any(|(id, _)| *id == p.peer_id) {
+                let _ = p.tx.send_final_error(crate::bifrost::error_frame(self.id, WireCode::LeftOut), WireCode::LeftOut);
+                removed.push(p.peer_id);
+                continue;
+            }
             if p.tx.try_send(outbound.clone()).is_err() {
                 backlogged.push(p.peer_id);
                 continue;
             }
             // A must-have like the commit itself: a peer that cannot take it
-            // is dropped, and rejoins with the new way in it now holds. For
-            // the voters only: the ticket holds the new verifier and salt,
-            // and the voters are who the commit gives the new way in to. A
-            // connection that arrived during the vote is not one of them, and
-            // may be a second one of the person being removed (second audit,
-            // MR-3).
-            let asked = r.voters.iter().any(|(id, _)| *id == p.peer_id);
-            if asked && ticket.as_ref().is_some_and(|t| p.tx.try_send(t.clone()).is_err()) {
+            // is dropped, and rejoins with the new way in it now holds. Only
+            // voters get here, and the ticket is for nobody else, for the
+            // same reason as the commit (second audit, MR-3).
+            if ticket.as_ref().is_some_and(|t| p.tx.try_send(t.clone()).is_err()) {
                 backlogged.push(p.peer_id);
             }
         }
@@ -2090,7 +2106,14 @@ impl Room {
 
     /// Apply a SNAPSHOT and relay it, under one `peers` guard with the checks
     /// that its sender is a live member and the one elected to compact (the
-    /// lowest `joined_at_seq` in the room, spec §5.8). None means the sender
+    /// lowest `joined_at_seq` in the room, spec §5.8).
+    ///
+    /// After a re-root any member may send the one that covers everything
+    /// sealed before it (amendment K). Until it lands, the new link opens a
+    /// page with text missing, and the elected member may be on a slow link,
+    /// asleep, or someone who joined with the new link and has none of that
+    /// text. Only that one snapshot: once it is in, or if it would leave any
+    /// of it, the election decides as ever. None means the sender
     /// is not a live member and nothing happened; Some(false) that it was
     /// refused (not elected, or a claim the log cannot take); Some(true)
     /// that it was applied and relayed. Lock order: `peers`, then `log`.
@@ -2098,12 +2121,15 @@ impl Room {
         let mut peers = self.peers.lock().unwrap();
         let me = live(&peers, &sender)?.joined_at_seq;
         let lowest = peers.iter().filter(|p| p.tx.close.get().is_none()).map(|p| p.joined_at_seq).min();
-        if lowest != Some(me) {
-            return Some(false);
-        }
         let entry = crate::runar::log::LogEntry { sender, frame_type: FT_SNAPSHOT, epoch, frame: frame.clone() };
-        if !self.log.write().unwrap().apply_snapshot(covers, entry) {
-            return Some(false);
+        {
+            let mut log = self.log.write().unwrap();
+            if lowest != Some(me) && !log.pays_root(epoch, covers) {
+                return Some(false);
+            }
+            if !log.apply_snapshot(covers, entry) {
+                return Some(false);
+            }
         }
         let outbound = envelop(frame, sender);
         let dead: Vec<[u8; 16]> = peers
@@ -4184,6 +4210,25 @@ mod evict_tests {
         )
     }
 
+    /// A connection that joined during the vote and was there for a shred
+    /// request leaves that request's record as the removed one does: the
+    /// commit closed it for good, and everyone left can still finish.
+    #[test]
+    fn a_connection_a_commit_leaves_out_leaves_the_shred_cohort_too() {
+        let r = room();
+        let a = member(&r, 1, true);
+        let b = member(&r, 2, true);
+        r.note_evict_request(a.id);
+        let late = member(&r, 3, true);
+        r.note_shred_request();
+        let frame = Bytes::from(vec![0xC0u8; 40]);
+        assert_eq!(commit(&r, &reroot(0, None, &[(&a, 1), (&b, 2)]), &frame, a.id), Ok(1));
+        assert_eq!(late.flag.get(), Some(WireCode::LeftOut));
+        assert_eq!(r.note_purge_ack("req", late.id), PurgeAckStatus::Pending);
+        assert_eq!(r.note_purge_ack("req", a.id), PurgeAckStatus::Pending);
+        assert_eq!(r.note_purge_ack("req", b.id), PurgeAckStatus::AllAcked("req".into()));
+    }
+
     /// A removal during a shred vote takes the removed connection out of the
     /// vote's record rather than voiding it: the rest of the cohort can still
     /// finish, and someone who arrives afterwards is still not waited for.
@@ -4467,6 +4512,30 @@ mod evict_tests {
     }
 
     #[tokio::test]
+    async fn after_a_re_root_any_member_may_send_the_snapshot_the_new_link_needs_and_only_that_one() {
+        let r = room();
+        let a = member(&r, 1, true);
+        let mut b = member(&r, 2, true);
+        let edit = Bytes::from(vec![0u8; 40]);
+        let snap = Bytes::from(vec![1u8; 64]);
+        r.append_update(&edit, a.id, 0).unwrap().unwrap();
+        r.append_update(&edit, b.id, 0).unwrap().unwrap();
+        assert_eq!(r.apply_snapshot_from(&snap, b.id, 0, 2), Some(false), "a is elected, and nothing is owed");
+        r.note_evict_request(a.id);
+        assert_eq!(commit(&r, &reroot(0, None, &[(&a, 1), (&b, 2)]), &edit, a.id), Ok(1));
+        // An edit b wrote before it had applied the change.
+        r.append_update(&edit, b.id, 0).unwrap().unwrap();
+        while b.rx.try_recv().is_ok() {}
+        assert_eq!(r.apply_snapshot_from(&snap, b.id, 1, 2), Some(false), "it leaves the last edit out");
+        assert!(r.log.read().unwrap().holds_older_root());
+        assert_eq!(r.apply_snapshot_from(&snap, b.id, 1, 3), Some(true));
+        assert!(!r.log.read().unwrap().holds_older_root());
+        assert_eq!(r.apply_snapshot_from(&snap, b.id, 1, 3), Some(false), "the election decides again");
+        assert_eq!(r.apply_snapshot_from(&snap, a.id, 1, 3), Some(true));
+        assert!(r.log.read().unwrap().has_snapshot());
+    }
+
+    #[tokio::test]
     async fn connections_opened_after_the_request_do_not_hold_the_floor_down() {
         let r = room();
         let mut a = member(&r, 1, true);
@@ -4480,7 +4549,9 @@ mod evict_tests {
         assert_eq!(commit(&r, &reroot(0, target(t.id, 3), &[(&a, 1), (&b, 2)]), &frame, a.id), Ok(1));
         assert_eq!(a.rx.recv().await.unwrap().len(), 56);
         assert_eq!((r.epoch(), r.root_epoch()), (1, 1));
-        drop(late);
+        // None of them holds the new link, so the commit closes them all.
+        assert_eq!(r.peer_count(), 2);
+        assert!(late.iter().all(|m| m.flag.get() == Some(WireCode::LeftOut)));
     }
 
     #[test]
@@ -5202,6 +5273,9 @@ mod evict_tests {
         g.set(WireCode::ProtocolError);
         g.set(WireCode::Evicted);
         assert_eq!(g.get(), Some(WireCode::ProtocolError));
+        let l = CloseFlag::default();
+        l.set(WireCode::LeftOut);
+        assert_eq!(l.get(), Some(WireCode::LeftOut));
         let h = CloseFlag::default();
         h.set(WireCode::RateLimited);
         assert_eq!(h.get(), Some(WireCode::ProtocolError), "any other code is read as a protocol error");
@@ -5844,10 +5918,10 @@ mod carry_over_tests {
             }
             got
         };
-        use crate::bifrost::frame::{FT_EVICT_COMMIT, FT_RESTART_TICKET};
+        use crate::bifrost::frame::{FT_ERROR, FT_EVICT_COMMIT, FT_RESTART_TICKET};
         assert_eq!(types(&mut rx_a), [FT_EVICT_COMMIT, FT_RESTART_TICKET]);
         assert_eq!(types(&mut rx_b), [FT_EVICT_COMMIT, FT_RESTART_TICKET]);
-        assert_eq!(types(&mut rx_late), [FT_EVICT_COMMIT], "someone who was not asked was handed the ticket");
+        assert_eq!(types(&mut rx_late), [FT_ERROR], "someone who was not asked was handed the ticket, or the commit");
         // Nor when the server stops: the ticket is the same secret then.
         assert_eq!(r.ticket_holders().len(), 2, "the handover would tell someone who was not asked");
         r.remove_peer(&b);

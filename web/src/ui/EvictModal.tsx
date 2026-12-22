@@ -7,6 +7,7 @@ import {
   othersEndedLine,
   proposeErrorText,
   removedLine,
+  rootOwedText,
   voteBody,
   voteTitle,
 } from "../evict/copy";
@@ -321,6 +322,8 @@ export function EvictVotePrompt(props: {
 export function ReRootNotice(props: {
   view: ReRootView;
   wayKind: WayKind;
+  /// The document is not saved under the new way in yet (`rootOwedText`).
+  owed?: "owed" | "too-large" | null;
   returnFocus?: FocusFallback;
   onCopy(text: string): void;
   onDone(): void;
@@ -349,6 +352,11 @@ export function ReRootNotice(props: {
           </code>
         ) : null}
         {fingerprint && <p className="hint">{fingerprintLine(fingerprint)}</p>}
+        {props.owed && (
+          <p role="status" data-root-owed="">
+            {rootOwedText(props.owed, props.wayKind)}
+          </p>
+        )}
         {othersEnded && (
           <p className="hint" data-others-ended="">
             {othersEndedLine(props.wayKind)}

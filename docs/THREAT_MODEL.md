@@ -399,6 +399,17 @@ What that buys, exactly:
 - **They cannot read what is written afterwards**, unless someone gives them
   the new link or passphrase, or a dishonest server helps them (below).
 - **It gives no backward secrecy.** They keep everything they saw.
+- **The new link opens the whole document once a member's tab has saved it
+  under the new key**, which it does as soon as it has applied the change,
+  usually within a second. Until then the members' tabs ask to be kept open,
+  and someone who opens the new link is told that earlier text has not reached
+  them. If every tab that was there for the change closes before that, the
+  earlier text is gone for good, because nobody else holds a key for it. A
+  document too large for one frame (1 MiB unless the server is set otherwise)
+  can't be saved this way, and the page says so. While the saving is due, the
+  server takes it from any member and can't check it, so in those moments a
+  member could save an empty document in its place. The member who has been
+  connected longest can do that at any time.
 - **Anyone not connected at that moment, or who arrived during the vote, is cut
   off too.** Their link stops working, and they need the new one from someone
   who was there. Another member cannot make someone "not connected" by
@@ -431,7 +442,8 @@ What that buys, exactly:
   They can see that a vote has started, because the kind of each frame is
   visible to everyone in the room. They read everything written until the
   change, and they can vote on other things. Nobody asks for their approval,
-  and it would not count if they gave it. They cannot change the room's key
+  and it would not count if they gave it. Nothing they can read about the vote
+  lets them test a guess at the new passphrase. They cannot change the room's key
   while the vote is open, because the server holds key changes while a request
   to remove someone is open, within the limits below. What they can still do is change the key
   just before a vote starts and leave someone out of the new key on purpose.
@@ -490,10 +502,16 @@ What that buys, exactly:
 - **Someone being removed cannot dodge it by reconnecting: a new connection is
   not given the new link.** The room changes its link whether or not they are
   still connected, and only the people who approved receive the new one.
-- **Connections opened after a vote started are not asked.** The server checks
-  that everyone who was connected when the request passed through it, and is
-  still connected, approved, so nobody can hold the vote down by opening
-  connections once it has begun. Connections the person being removed holds
+- **Connections opened after a vote started are not asked, and the change
+  closes them.** The server checks that everyone who was connected when the
+  request passed through it, and is still connected, approved, so nobody can
+  hold the vote down by opening connections once it has begun. When the change
+  lands, the server closes every connection that wasn't asked, because one of
+  them may be the removed person's, opened with the old link under another
+  signing key. An early build of this release left them in the room. One of
+  them could then block every later vote and shred, or put the members out for
+  a moment and take the room with a link change of its own (audit SC-3 and
+  SR-1, December 2026). Connections the person being removed holds
   under their own signing key are never asked. Connections they opened under
   other keys before anyone asked show in the room as extra people, have to be
   asked too, and can refuse, as described above. Several connections that share
@@ -503,6 +521,17 @@ What that buys, exactly:
   seconds, change the link with their own approval alone, and everyone who
   arrived since would be left out. That is no more than a member can already do
   to a room by breaking its key.
+- **A member who is still in the room can take it from the others.** They can
+  send a key change that gives the new key to nobody. Every other tab then
+  leaves for a moment to join again and be handed the key, which takes about a
+  third of a second, and in that moment the member is alone and can change the
+  link on their own approval. The others come back to a link that no longer
+  works, and their pages keep the text on screen for about a minute while
+  they look for the room, then let it go. The member learns nothing they
+  couldn't already read. The vote rule doesn't stop this, because it only asks
+  the people who are connected when a request is made. Someone who is in the
+  room and wants to break it can always do that, by filling its history or by
+  breaking its key, and removing them before they do is the only remedy.
 - **The server cannot read a vote, so it cannot tell a refusal from an
   approval, or which request a vote answers.** It sees that a vote passed, and
   the approval itself is a signature the person who asked collects. If one
@@ -514,8 +543,8 @@ What that buys, exactly:
   earlier usable again, as long as neither their connection nor the room's
   link has changed. The members' own pages refuse a change like that and say
   a key change was refused, because its votes don't cover everyone its request
-  needed. They keep the text they have, and the person who sent the change
-  ends up alone under the new link.
+  needed. They stop there and keep the text they have on screen, read-only,
+  and the person who sent the change ends up alone under the new link.
 - **A copy of someone's signing key counts as them.** A JOIN carries no proof
   that the connection holds the private half of the signing key it presents,
   so the server treats a connection that presents a copy of someone's public
@@ -689,7 +718,10 @@ rooms for people at risk with Highest security.
 
 A shared room's passphrase is what stands between someone holding the room's
 salt and verifier (A2, A6) and its keys, since they can guess offline at
-whatever rate they can afford. The page holds a new passphrase to an estimate
+whatever rate they can afford. Someone being removed from the room does not
+get to be one of those people: the vote shows them a commitment with random
+bytes in it, and the new verifier goes out only with the change itself, to the
+people who approved it. The new salt is public, like any shared room's. The page holds a new passphrase to an estimate
 of 50 bits, when a room is made and when a removal or a passphrase change
 chooses a new one, and every member's tab checks a new passphrase it receives
 in a removal commit against the same estimate (`web/src/crypto/passphrase.ts`).
@@ -754,6 +786,10 @@ What it still cannot see:
   characters, and so are letters from another script that only look like
   Latin ones (a Cyrillic a in Pаssw0rd), which NFKC does not fold.
 - Digits that are well known (3141592653) are scored as random digits.
+- Numbers written with punctuation are scored as random characters, although
+  dates and phone numbers are easy to guess. Two dates (12/25/1990 01/02/2003)
+  score 64 bits and one phone number (+1 (212) 555-0147) scores 51, so both
+  pass.
 - For scripts without capitals it knows no words, no names and no keyboard
   rows, only how long a run of letters is. Several everyday words in such a
   script, with spaces between them, pass from about five words of four letters
@@ -836,7 +872,8 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   server they came from, but a weak passphrase does not. After a removal or a
   change of passphrase only the people who approved it get the ticket for the
   new one, then and when the server next stops. Someone who joined during that
-  vote with the old passphrase and stays connected gets neither.
+  vote with the old passphrase is closed when the change lands and gets
+  neither.
 - **It cannot undo a shred, except across two restarts inside ten minutes,
   and then only as an empty room.** Tickets are issued when the process
   stops, only for rooms still alive at that moment, so a room shredded before

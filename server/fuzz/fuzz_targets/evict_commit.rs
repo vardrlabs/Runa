@@ -6,7 +6,7 @@
 //! the decision after them, must never panic.
 use libfuzzer_sys::fuzz_target;
 use runa_server::runar::evict::{
-    decide, encode_clear, key_digest, parse_commit, statement, verify_vote, PeerView, Target, MAX_VOTES,
+    decide, encode_clear, key_digest, parse_commit, statement, verify_vote, way_commitment, PeerView, Target, MAX_VOTES,
 };
 
 /// A valid uncompressed P-256 key, so input-derived signatures reach the
@@ -34,8 +34,9 @@ fuzz_target!(|data: &[u8]| {
     // paths, and keep each run quick.
     let room_id = c.new_salt;
     let root = u32::from_be_bytes([c.new_verifier[0], c.new_verifier[1], c.new_verifier[2], c.new_verifier[3]]);
+    let commitment = way_commitment(&room_id, &c.new_verifier, &c.opening);
     for v in c.votes.iter().take(4) {
-        let msg = statement(&room_id, &c.request_id, root, c.target.as_ref(), &v.voter, &c.new_verifier);
+        let msg = statement(&room_id, &c.request_id, root, c.target.as_ref(), &v.voter, &commitment);
         assert_eq!(msg.len(), 145);
         let mut p256 = [0x04u8; 65];
         p256[1..].copy_from_slice(&v.sig);

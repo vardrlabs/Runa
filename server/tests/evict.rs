@@ -253,13 +253,19 @@ struct Member {
 }
 
 async fn join(server: &str, k: &Keys, key: Signer) -> Member {
+    join_with(server, k, key, json!({})).await
+}
+
+/// `join`, asking for what `caps` says as well.
+async fn join_with(server: &str, k: &Keys, key: Signer, caps: Value) -> Member {
     let mut ws = connect(server, &k.hex).await;
-    let body = json!({
+    let mut body = json!({
         "auth_key": B64.encode(k.auth),
         "pubkey": B64.encode(key.public()),
         "kx_pubkey": B64.encode(kx_pub()),
         "kx_sig": B64.encode([7u8; 64]),
     });
+    body.as_object_mut().unwrap().extend(caps.as_object().unwrap().clone());
     ws.send(frame(&k.hex, 0x01, 0, body.to_string().as_bytes())).await.unwrap();
     let ack = json_body(&next_ft(&mut ws, 0x02).await);
     let id = B64.decode(ack["peer_id"].as_str().unwrap()).unwrap().try_into().unwrap();
@@ -301,6 +307,8 @@ struct Commit {
     root: u32,
     target: Option<evict::Target>,
     verifier: [u8; 32],
+    /// Opens the commitment to `verifier` that the votes sign.
+    opening: [u8; 32],
     salt: [u8; 16],
     config: Vec<u8>,
     new_auth: [u8; 32],
@@ -314,6 +322,7 @@ impl Commit {
             root,
             target,
             verifier: verifier(&new_auth),
+            opening: rand32(),
             salt: rand16(),
             config: b"sealed-again".to_vec(),
             new_auth,
@@ -326,12 +335,14 @@ impl Commit {
         b.extend_from_slice(&self.target.map_or([0; 16], |t| t.peer_id));
         b.extend_from_slice(&self.target.map_or([0; 32], |t| t.key_digest));
         b.extend_from_slice(&self.verifier);
+        b.extend_from_slice(&self.opening);
         b.extend_from_slice(&self.salt);
         b.extend_from_slice(&(self.config.len() as u32).to_be_bytes());
         b.extend_from_slice(&self.config);
         b.push(voters.len() as u8);
+        let commitment = evict::way_commitment(room, &self.verifier, &self.opening);
         for (key, voter) in voters {
-            let msg = evict::statement(room, &self.request_id, self.root, self.target.as_ref(), voter, &self.verifier);
+            let msg = evict::statement(room, &self.request_id, self.root, self.target.as_ref(), voter, &commitment);
             b.extend_from_slice(voter);
             b.push(64);
             b.extend_from_slice(&key.sign(&msg, high_s));
@@ -340,11 +351,11 @@ impl Commit {
         b
     }
 
-    /// Where the first vote's signature starts in `body`: 116 bytes of ids,
-    /// the target's key digest, verifier, salt and config length, then the
+    /// Where the first vote's signature starts in `body`: 148 bytes of ids,
+    /// the target's key digest, verifier, opening, salt and config length, then the
     /// config, the count, the voter and the signature's length.
     fn first_sig_at(&self) -> usize {
-        116 + self.config.len() + 1 + 16 + 1
+        148 + self.config.len() + 1 + 16 + 1
     }
 }
 
@@ -425,6 +436,55 @@ async fn a_link_change_names_nobody_and_closes_nobody() {
     assert_eq!(try_join(&s, &k.hex, c.new_auth).await.unwrap()["root_epoch"], 1);
 }
 
+/// second audit SC-1. Everything in the log when the link changes is sealed
+/// under a key the new link does not give. JOIN_ACK and PONG say so until a
+/// snapshot under the new root covers it, and any member may send that one:
+/// here the elected member never does.
+#[tokio::test]
+async fn the_server_says_when_the_new_link_would_miss_text_and_takes_the_missing_snapshot_from_any_member() {
+    async fn pong(k: &Keys, m: &mut Member) -> bool {
+        m.ws.send(frame(&k.hex, 0x17, 0, b"{}")).await.unwrap();
+        json_body(&next_ft(&mut m.ws, 0x18).await)["older_root"].as_bool().expect("PONG says it")
+    }
+    let s = spawn(cfg()).await;
+    let k = create(&s).await;
+    let mut a = join(&s, &k, Signer::ed()).await;
+    let mut b = join_with(&s, &k, Signer::ed(), json!({"heartbeat": true})).await;
+    a.ws.send(frame(&k.hex, 0x03, 0, b"sealed edit")).await.unwrap();
+    next_ft(&mut b.ws, 0x03).await;
+    assert!(!pong(&k, &mut b).await);
+    assert_eq!(try_join(&s, &k.hex, k.auth).await.unwrap()["older_root"], false);
+
+    let c = Commit::new(0, None);
+    vote(&k, &mut a, &mut [&mut b], 0).await;
+    a.ws.send(frame(&k.hex, 0x23, 0, &c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false))).await.unwrap();
+    next_ft(&mut b.ws, 0x23).await;
+    assert!(pong(&k, &mut b).await);
+    assert_eq!(try_join(&s, &k.hex, c.new_auth).await.unwrap()["older_root"], true);
+
+    let snapshot = |covers: u64| frame(&k.hex, 0x21, 1, &[covers.to_be_bytes().as_slice(), b"sealed state"].concat());
+    // One that leaves some of it out is the elected member's to send, and its
+    // refusal comes before the PONG for a PING sent after it.
+    b.ws.send(snapshot(0)).await.unwrap();
+    b.ws.send(frame(&k.hex, 0x17, 0, b"{}")).await.unwrap();
+    let mut order = Vec::new();
+    while order.len() < 2 {
+        let f = match b.ws.next().await.unwrap().unwrap() {
+            Message::Binary(f) => f,
+            _ => continue,
+        };
+        if [0x18, 0x30].contains(&f[3]) {
+            order.push(f[3]);
+        }
+    }
+    assert_eq!(order, [0x30, 0x18]);
+    b.ws.send(snapshot(1)).await.unwrap();
+    assert!(!pong(&k, &mut b).await);
+    next_ft(&mut a.ws, 0x21).await;
+    let ack = try_join(&s, &k.hex, c.new_auth).await.unwrap();
+    assert_eq!((&ack["older_root"], &ack["base_index"]), (&json!(false), &json!(1)));
+}
+
 #[tokio::test]
 async fn metadata_and_name_resolution_serve_the_new_salt() {
     let s = spawn(cfg()).await;
@@ -476,6 +536,28 @@ async fn a_bad_signature_is_refused() {
     body[c.first_sig_at()] ^= 1;
     propose_and_commit(&k, &mut a, &mut [&mut b], 0, &body).await;
     assert_refused(&s, &k, &mut a).await;
+}
+
+/// second audit SC-4. The votes sign a commitment to the new verifier, and
+/// the commit opens it. One that names another verifier, or another opening,
+/// than the one people approved is refused.
+#[tokio::test]
+async fn a_commit_that_opens_to_another_way_in_than_the_votes_signed_is_refused() {
+    let s = spawn(cfg()).await;
+    let k = create(&s).await;
+    let mut a = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::ed()).await;
+    let c = Commit::new(0, None);
+    let body = c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
+    vote(&k, &mut a, &mut [&mut b], 0).await;
+    for at in [64, 96] {
+        let mut swapped = body.clone();
+        swapped[at..at + 32].copy_from_slice(&rand32());
+        a.ws.send(frame(&k.hex, 0x23, 0, &swapped)).await.unwrap();
+        assert_refused(&s, &k, &mut a).await;
+    }
+    a.ws.send(frame(&k.hex, 0x23, 0, &body)).await.unwrap();
+    next_ft(&mut b.ws, 0x23).await;
 }
 
 #[tokio::test]
@@ -647,6 +729,70 @@ async fn connections_opened_after_the_request_do_not_hold_the_vote_down() {
     assert_eq!(&next_ft(&mut a.ws, 0x23).await[48..], &body[..]);
     assert_eq!(try_join(&s, &k.hex, c.new_auth).await.unwrap()["root_epoch"], 1);
     drop(extra);
+}
+
+/// second audit SC-3 and SR-1. Someone being removed sees the request go by and
+/// opens a second connection with the old link. It was neither asked nor given
+/// the new link, and it used to stay in the room with a member's powers: it
+/// blocked every later vote, and with one key step that wraps for nobody it
+/// put the members out for a moment and changed the link on its own approval.
+/// Now the commit closes it, and nothing it had on the way lands after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_opened_during_the_vote_is_closed_by_the_commit_and_can_do_nothing_after_it() {
+    let (s, state) = spawn_with_state(runa_server::config::Config { epoch_min_interval: Duration::ZERO, ..cfg() }).await;
+    let k = create(&s).await;
+    let mut a = join(&s, &k, Signer::ed()).await;
+    let mut b = join(&s, &k, Signer::ed()).await;
+    let t = join(&s, &k, Signer::ed()).await;
+    vote(&k, &mut a, &mut [&mut b], 0).await;
+    let mut late = join(&s, &k, Signer::ed()).await;
+    let c = Commit::new(0, named(&t));
+    a.ws.send(frame(&k.hex, 0x23, 0, &c.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false))).await.unwrap();
+    next_ft(&mut b.ws, 0x23).await;
+
+    // On its way before it has read that it is out: a step that wraps for
+    // nobody, its own link change with its own approval, and a purge ack.
+    let mine = Commit::new(1, None);
+    for f in [
+        frame(&k.hex, 0x20, 2, b"a step that wraps for nobody"),
+        frame(&k.hex, 0x24, 1, b"sealed request"),
+        frame(&k.hex, 0x23, 1, &mine.body(&k.id, &[(&late.key, late.id)], false)),
+        frame(&k.hex, 0x14, 0, br#"{"request_id":"consensus"}"#),
+    ] {
+        let _ = late.ws.send(f).await;
+    }
+    // Its first frame of either kind is the error: the commit, which names
+    // the new verifier and salt, is not shown to it.
+    let told = loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), late.ws.next()).await.expect("it was told nothing").expect("closed").unwrap();
+        if let Message::Binary(f) = m {
+            assert_ne!(f[3], 0x23, "the commit was sent to a connection that was not asked");
+            if f[3] == 0x30 {
+                break json_body(&f)["code"].clone();
+            }
+        }
+    };
+    assert_eq!(told, 4017);
+    assert_eq!(close_code(&mut late.ws).await, 4017);
+
+    let room = state.rooms.get(&k.id).expect("the room is still there");
+    assert_eq!((room.epoch(), room.root_epoch()), (1, 1), "something it sent moved the room");
+    assert_eq!(room.peer_count(), 2);
+    let seen = frames_of(&mut b.ws, 0x08, 300).await;
+    assert!(seen.iter().any(|f| json_body(f)["reason"] == 4017 && json_body(f)["peer_id"] == B64.encode(late.id)));
+    assert_eq!(try_join(&s, &k.hex, mine.new_auth).await.unwrap_err(), 4001);
+    assert_eq!(try_join(&s, &k.hex, c.new_auth).await.unwrap()["root_epoch"], 1);
+
+    // And the members can go on deciding things without it.
+    let again = Commit::new(1, None);
+    let body = again.body(&k.id, &[(&a.key, a.id), (&b.key, b.id)], false);
+    a.ws.send(frame(&k.hex, 0x24, 1, b"sealed request")).await.unwrap();
+    next_ft(&mut b.ws, 0x24).await;
+    b.ws.send(frame(&k.hex, 0x25, 1, b"sealed vote")).await.unwrap();
+    while next_ft(&mut a.ws, 0x25).await[32..48] != b.id {}
+    a.ws.send(frame(&k.hex, 0x23, 1, &body)).await.unwrap();
+    next_ft(&mut b.ws, 0x23).await;
+    assert_eq!(room.root_epoch(), 2);
 }
 
 #[tokio::test]

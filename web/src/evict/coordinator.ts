@@ -1,7 +1,7 @@
 import { confirmsEqual } from "../crypto/epoch";
 import { signPayload, type Identity } from "../crypto/identity";
 import { algForPubkey, openWrap, sealWrap, wrapKey, type KxPair } from "../crypto/kx";
-import { arrivalOf, type MemberView } from "../epoch/coordinator";
+import { arrivalOf, type Arrival, type MemberView } from "../epoch/coordinator";
 import type { Wrap } from "../epoch/frame";
 import type { Keyring } from "../epoch/keyring";
 import { encryptRoomConfig } from "../keys-session";
@@ -26,7 +26,7 @@ import {
 } from "./frame";
 import { COMMIT_WAIT_MS, EvictMachine, SeenRequests, type EvictState, type Guard, type Proposal } from "./machine";
 import { decodeWayIn, deriveReRoot, encodeWayIn, wayInHolds, wipeWayIn, type ReRootKeys, type WayIn, type WayKind } from "./reroot";
-import { bytesEqual as eq, hexOf, keyDigest, rosterDigest, voteStatement, withoutTarget } from "./statement";
+import { bytesEqual as eq, hexOf, keyDigest, OPENING_LEN, rosterDigest, voteStatement, wayCommitment, withoutTarget } from "./statement";
 
 /// Removing someone and changing the link, for one session (PROTOCOL.md
 /// amendment K). Everything that touches the network, the clock or the rest
@@ -96,6 +96,8 @@ export interface ReRooted {
   /// member it wrapped for. Each holds the new root, so a departure of one of
   /// them still needs a key step after the re-root (amendment J).
   handedTo: Uint8Array[];
+  /// This member's roster as the commit arrived.
+  listed: MemberView[];
 }
 
 export interface EvictPrompt {
@@ -151,6 +153,8 @@ interface Pending {
   root: number;
   way: WayIn;
   keys: ReRootKeys;
+  /// Opens the commitment to `keys.verifier` that the votes sign.
+  opening: Uint8Array;
   config: Uint8Array;
   /// When the commit was first sent. The give-up is measured from it, however
   /// often the commit is built again.
@@ -473,13 +477,17 @@ export class EvictCoordinator {
       // Every vote names the target's key by its digest, so the server knows
       // every connection holding it, not only the one named.
       const targetKeyDigest = targetKey ? await keyDigest(targetKey) : null;
-      const sig = await signPayload(this.d.identity, voteStatement(this.d.roomId, id, root, targetId, targetKeyDigest, me, keys.verifier));
+      // The person being removed reads the request. The verifier would let
+      // them try passphrases offline, so it goes out only in the commit.
+      const opening = crypto.getRandomValues(new Uint8Array(OPENING_LEN));
+      const commitment = await wayCommitment(this.d.roomId, keys.verifier, opening);
+      const sig = await signPayload(this.d.identity, voteStatement(this.d.roomId, id, root, targetId, targetKeyDigest, me, commitment));
       const req: EvictRequest = {
         id,
         root,
         target: targetId,
         targetKey,
-        verifier: keys.verifier,
+        commitment,
         // Without the target and its other connections, as every member
         // checks it, so the target's own churn does not change it.
         roster: await rosterDigest(withoutTarget(members, targetId, targetKey)),
@@ -506,7 +514,7 @@ export class EvictCoordinator {
       const v: Vote = { id: id.slice(), machine, reported: "IDLE", mine: true, key: myKey.slice() };
       this.votes.set(hexOf(id), v);
       this.lastId = id.slice();
-      this.pending = { requestId: id, root, way, keys, config, sentAt: null, sentEpoch: null, sends: 0 };
+      this.pending = { requestId: id, root, way, keys, opening, config, sentAt: null, sentEpoch: null, sends: 0 };
       kept = true;
       let sent = false;
       try {
@@ -557,7 +565,7 @@ export class EvictCoordinator {
     }
     // The digest the machine took from the request's `targetKey`, which it
     // checked against this member's roster before the vote opened.
-    const sig = await signPayload(this.d.identity, voteStatement(this.d.roomId, r.id, r.root, r.target, p.targetKeyDigest, me, r.verifier));
+    const sig = await signPayload(this.d.identity, voteStatement(this.d.roomId, r.id, r.root, r.target, p.targetKeyDigest, me, r.commitment));
     if (this.dead || this.votes.get(key) !== v || v.machine.current() !== p || v.machine.state !== "VOTING") return;
     v.machine.recordOwn(sig);
     this.report(v);
@@ -759,7 +767,8 @@ export class EvictCoordinator {
         requestId: p.request.id,
         target: p.request.target,
         targetKeyDigest: p.targetKeyDigest,
-        verifier: p.request.verifier,
+        verifier: pend.keys.verifier,
+        opening: pend.opening,
         salt: pend.way.salt,
         config: pend.config,
         votes: v.machine.ballots(),
@@ -784,16 +793,17 @@ export class EvictCoordinator {
   /// PEER_LEAVE of a sender that closes straight after it, so by its turn the
   /// sender may be gone although the server applied the commit.
   receiveCommit(header: Uint8Array, headerEpoch: number, sender: Uint8Array, body: Uint8Array): Promise<void> {
-    let from: MemberView | undefined;
+    let arrival: Arrival;
     try {
-      from = arrivalOf(this.d.members(), sender).from;
+      arrival = arrivalOf(this.d.members(), sender);
     } catch {
       return Promise.resolve();
     }
-    return this.run(() => this.receiveCommitNow(header, headerEpoch, sender, body, from), undefined);
+    return this.run(() => this.receiveCommitNow(header, headerEpoch, sender, body, arrival), undefined);
   }
 
-  private async receiveCommitNow(header: Uint8Array, headerEpoch: number, sender: Uint8Array, body: Uint8Array, from: MemberView | undefined): Promise<void> {
+  private async receiveCommitNow(header: Uint8Array, headerEpoch: number, sender: Uint8Array, body: Uint8Array, arrival: Arrival): Promise<void> {
+    const { from } = arrival;
     const me = this.d.me()?.slice() ?? null;
     if (this.dead || !me) return;
     // The epoch is the one the signed header names; a separate one that
@@ -835,7 +845,9 @@ export class EvictCoordinator {
       root: ring.rootEpoch,
       target: clear.target,
       targetKeyDigest: clear.targetKeyDigest,
-      verifier: clear.verifier,
+      // What the votes signed: the clear part must open the commitment this
+      // member approved, or their signatures fail.
+      commitment: await wayCommitment(this.d.roomId, clear.verifier, clear.opening),
       votes: clear.votes,
     };
     // The request this member saw for that id, if it still holds it. Only a
@@ -925,14 +937,15 @@ export class EvictCoordinator {
       // A way in this member did not make is held to the room's kind, and a
       // passphrase to its strength check, to being typeable as shown, and to
       // the secret it came with. Last of the checks, since it runs Argon2id.
-      // Argon2id failing here (a phone short of memory) is a refusal too:
-      // the room has moved on and this member has to be told.
+      // Argon2id failing here (a phone short of memory) says nothing about
+      // the way in, but it cannot be taken unchecked, and the room has moved
+      // on: a refusal of its own kind, so nobody is told of tampering.
       if (!mine && !mineLate) {
         let holds = false;
         try {
           holds = await wayInHolds(way, this.d.wayKind());
         } catch {
-          holds = false;
+          return refuse("commit-kdf");
         }
         if (!holds) return refuse("commit-keys");
       }
@@ -958,7 +971,7 @@ export class EvictCoordinator {
       // member it carries a wrap for. A departure of one of them is not cut
       // out by the re-root.
       const handedTo = [sender.slice(), ...tail.wraps.map((w) => w.p.slice())];
-      this.d.applyReRoot({ root: tail.root, way, keys, target: clear.target, targetKey, targetAbsent: targetKey !== null && !placed.targetListed, handedTo });
+      this.d.applyReRoot({ root: tail.root, way, keys, target: clear.target, targetKey, targetAbsent: targetKey !== null && !placed.targetListed, handedTo, listed: arrival.roster });
       handed = true;
     } finally {
       if (!handed) {

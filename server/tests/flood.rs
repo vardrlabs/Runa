@@ -501,12 +501,15 @@ fn link_change(room: &[u8; 16], voters: &[(&ed25519_dalek::SigningKey, [u8; 16])
     b.extend_from_slice(&[0; 16]);
     b.extend_from_slice(&[0; 32]);
     b.extend_from_slice(&verifier);
+    let opening: [u8; 32] = random();
+    b.extend_from_slice(&opening);
     b.extend_from_slice(&random::<16>());
     b.extend_from_slice(&(config.len() as u32).to_be_bytes());
     b.extend_from_slice(config);
     b.push(voters.len() as u8);
+    let commitment = evict::way_commitment(room, &verifier, &opening);
     for (key, voter) in voters {
-        let msg = evict::statement(room, &request_id, 0, None, voter, &verifier);
+        let msg = evict::statement(room, &request_id, 0, None, voter, &commitment);
         b.extend_from_slice(voter);
         b.push(64);
         b.extend_from_slice(&key.sign(&msg).to_bytes());

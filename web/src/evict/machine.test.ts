@@ -42,15 +42,15 @@ function machineFor(room: Room, me: Person): EvictMachine {
   });
 }
 
-const VERIFIER = new Uint8Array(32).fill(0x44);
+const COMMITMENT = new Uint8Array(32).fill(0x44);
 
-type Signed = { id: Uint8Array; root: number; target: Uint8Array | null; targetKey: Uint8Array | null; verifier: Uint8Array };
+type Signed = { id: Uint8Array; root: number; target: Uint8Array | null; targetKey: Uint8Array | null; commitment: Uint8Array };
 
 /// A signature over the statement, which names the target's key by its
 /// SHA-256, as every member computes it from the request's `targetKey`.
 async function sign(p: Person, req: Signed): Promise<Uint8Array> {
   const digest = req.target && req.targetKey ? await keyDigest(req.targetKey) : null;
-  return signPayload(p.identity, voteStatement(ROOM, req.id, req.root, req.target, digest, p.id, req.verifier));
+  return signPayload(p.identity, voteStatement(ROOM, req.id, req.root, req.target, digest, p.id, req.commitment));
 }
 
 /// The digest `start` is handed by the member who made the request.
@@ -65,7 +65,7 @@ async function requestBy(room: Room, proposer: Person, target: Person | null, ov
     root: room.root.value,
     target: target?.id ?? null,
     targetKey: target?.identity.publicKeyRaw ?? null,
-    verifier: VERIFIER,
+    commitment: COMMITMENT,
     ...(over.id ? { id: over.id } : {}),
     ...(over.root !== undefined ? { root: over.root } : {}),
     ...(over.target !== undefined ? { target: over.target } : {}),
@@ -304,7 +304,7 @@ describe("the evict machine fails closed (amendment K)", () => {
     // A proposer cannot name a connection that holds its own key.
     const selfGhost: RosterEntry = { peerId: new Uint8Array(16).fill(0xcc), pubkey: a.identity.publicKeyRaw, joinedAtSeq: 10 };
     room.roster = [...room.roster, selfGhost];
-    const base = { id: new Uint8Array(16).fill(0x78), root: 0, target: selfGhost.peerId, targetKey: a.identity.publicKeyRaw, verifier: VERIFIER };
+    const base = { id: new Uint8Array(16).fill(0x78), root: 0, target: selfGhost.peerId, targetKey: a.identity.publicKeyRaw, commitment: COMMITMENT };
     const named: EvictRequest = {
       ...base,
       roster: await rosterDigest(room.roster),
@@ -493,7 +493,7 @@ describe("checking a commit against the policy", () => {
     expect(await m.commitSatisfies({ ...(await requestStatement(req)), votes })).toBe(true);
   });
 
-  it("refuses a missing voter, an extra one, a bad signature, another verifier, another target or another key", async () => {
+  it("refuses a missing voter, an extra one, a bad signature, another way in, another target or another key", async () => {
     const { room, a, b, c, t, req, votes } = await approvedRoom();
     const m = machineFor(room, b);
     await m.onRequest(req, a.id);
@@ -502,7 +502,7 @@ describe("checking a commit against the policy", () => {
     expect(await m.commitSatisfies({ ...st, votes: [...votes, { voter: t.id, sig: await sign(t, req) }] })).toBe(false);
     const bad = votes.map((v) => (v.voter === c.id ? { voter: c.id, sig: votes[0].sig } : v));
     expect(await m.commitSatisfies({ ...st, votes: bad })).toBe(false);
-    expect(await m.commitSatisfies({ ...st, verifier: new Uint8Array(32), votes })).toBe(false);
+    expect(await m.commitSatisfies({ ...st, commitment: new Uint8Array(32), votes })).toBe(false);
     expect(await m.commitSatisfies({ ...st, target: null, targetKeyDigest: null, votes })).toBe(false);
     // The commit must name the key the request named, whatever its votes say.
     expect(await m.commitSatisfies({ ...st, targetKeyDigest: await keyDigest(b.identity.publicKeyRaw), votes })).toBe(false);
@@ -533,8 +533,8 @@ describe("checking a commit against the policy", () => {
     // A digest that is not the key its roster shows for the named target.
     const otherKey = { ...st, targetKeyDigest: await keyDigest(c.identity.publicKeyRaw) };
     const signedOther = [
-      { voter: a.id, sig: await signPayload(a.identity, voteStatement(ROOM, req.id, req.root, req.target, otherKey.targetKeyDigest, a.id, req.verifier)) },
-      { voter: b.id, sig: await signPayload(b.identity, voteStatement(ROOM, req.id, req.root, req.target, otherKey.targetKeyDigest, b.id, req.verifier)) },
+      { voter: a.id, sig: await signPayload(a.identity, voteStatement(ROOM, req.id, req.root, req.target, otherKey.targetKeyDigest, a.id, req.commitment)) },
+      { voter: b.id, sig: await signPayload(b.identity, voteStatement(ROOM, req.id, req.root, req.target, otherKey.targetKeyDigest, b.id, req.commitment)) },
     ];
     expect(await m.commitSatisfies({ ...otherKey, votes: signedOther })).toBe(false);
   });

@@ -26,6 +26,12 @@ export class LogCursor {
     return this.through;
   }
 
+  /// Whether entries above the watermark have been taken in while one at it
+  /// has not.
+  get hasGap(): boolean {
+    return this.above.size > 0;
+  }
+
   note(index: number): void {
     if (!Number.isSafeInteger(index) || index < this.through) return;
     this.above.add(index);

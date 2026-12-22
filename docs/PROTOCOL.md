@@ -46,7 +46,7 @@ Encrypted body = `counter` (8 B BE) `||` AES-256-GCM output `||` tag (16 B).
 | Value | Name | Dir | Body |
 |---|---|---|---|
 | 0x01 | JOIN | C→S | JSON `{auth_key_b64? (32 B), session_pubkey_b64 (32 B), client_version, acks?, indexed?, heartbeat?, kx_pubkey?, kx_sig?, reload_notice?}`; amendments E, G, H, J; `reload_notice` (from 0.5.6) says the page understands 4016 |
-| 0x02 | JOIN_ACK | S→C | JSON `{peer_id, epoch, log_len, base_index, has_snapshot, ttl, elapsed_secs, ceiling_optout, kdf:{alg,m,t,p,salt_b64}, config_blob?, roster:[{peer_id,pubkey_b64,joined_at_seq,kx_pubkey?,kx_sig?}], acks?, limits?:{max_frame_bytes,frames_per_sec,bytes_per_sec}, indexed?, heartbeat?, log_id, root_epoch}`; amendments E, G, H, I, J |
+| 0x02 | JOIN_ACK | S→C | JSON `{peer_id, epoch, log_len, base_index, has_snapshot, older_root, ttl, elapsed_secs, ceiling_optout, kdf:{alg,m,t,p,salt_b64}, config_blob?, roster:[{peer_id,pubkey_b64,joined_at_seq,kx_pubkey?,kx_sig?}], acks?, limits?:{max_frame_bytes,frames_per_sec,bytes_per_sec}, indexed?, heartbeat?, log_id, root_epoch}`; amendments E, G, H, I, J; `older_root`, amendment K |
 | 0x03 | DOC_UPDATE | both | encrypted Yjs update, or one part of a split one; amendment E |
 | 0x04 | DOC_SYNC_REQ | C→S | JSON `{from_index}` (index form; state vectors leak clocks and are not used) |
 | 0x05 | DOC_SYNC_RESP | S→C | one or more encrypted entries: snapshot blob then tail |
@@ -60,7 +60,7 @@ Encrypted body = `counter` (8 B BE) `||` AES-256-GCM output `||` tag (16 B).
 | 0x15 | **RESTART_NOTICE** | S→C | JSON `{in_secs, handover}`: the process stops in this many seconds; `handover` says whether rooms will carry over; amendments F, I |
 | 0x16 | **RESTART_TICKET** | S→C | JSON `{ticket}`, sent as the process stops; the connection is then closed with 1012; amendment I |
 | 0x17 | **PING** | C→S | JSON `{}`, only on a connection whose JOIN asked for `heartbeat`; amendment G |
-| 0x18 | **PONG** | S→C | JSON `{roster:[{peer_id,pubkey_b64,joined_at_seq,kx_pubkey?,kx_sig?}]}`; amendments G, J |
+| 0x18 | **PONG** | S→C | JSON `{roster:[{peer_id,pubkey_b64,joined_at_seq,kx_pubkey?,kx_sig?}], older_root}`; amendments G, J, K |
 | 0x19 | **HELD** | S→C | JSON `{held_ms}`, only on a connection whose JOIN asked for `heartbeat`: a frame it sent is waiting for the room's budget; amendment G |
 | 0x20 | **EPOCH_KEY** | both | signed canonical-CBOR body holding one wrapped secret per recipient. The server reads only the header epoch; amendment J |
 | 0x23 | **EVICT_COMMIT** | both | a fixed binary clear part the server reads, then a signed CBOR tail it does not; amendment K |
@@ -73,7 +73,7 @@ Error codes: 4001 AUTH_FAILED · 4002 RATE_LIMITED · 4003 ROOM_FULL ·
 4004 FRAME_TOO_LARGE · 4005 PROTOCOL_ERROR · 4006 EPOCH_STALE ·
 4007 TOO_MANY_CONNECTIONS · 4008 SERVER_FULL ·
 4010 PURGED · 4011 EXPIRED · 4012 NAME_TAKEN · 4013 NAME_INVALID ·
-4014 EVICTED · 4015 IDLE · 4016 RELOAD_REQUIRED.
+4014 EVICTED · 4015 IDLE · 4016 RELOAD_REQUIRED · 4017 LEFT_OUT.
 
 A JOIN that asks for `heartbeat` but carries no key-agreement key (amendment
 J) comes from a page of 0.5.0 to 0.5.6, still open across the upgrade. Such a
@@ -139,6 +139,13 @@ never sees it. A client that sees it reconnects as after any other drop.
 4014 arrives as an ERROR and then as the close code of the connection of a
 peer the room has removed (amendment K). A client stops reconnecting when it
 sees either.
+
+4017 LEFT_OUT arrives the same way, at a connection that joined after a
+removal or link change was asked for and so was not given the room's new link
+or passphrase (amendment K). A client that sees either stops reconnecting,
+keeps its document on screen and says it was left out. A client that does not
+know the code would reconnect with the old key and be refused with 4001, but
+no release that can meet one predates the code.
 
 1012 (the standard *Service Restart* close code) ends every connection that
 was handed a restart ticket (amendment I).
@@ -213,7 +220,10 @@ known limits.
   had it from the live relay.
 - SNAPSHOT: record `covers_up_to_index`, drop log entries it supersedes,
   store the opaque snapshot bytes as the room's current snapshot. It verifies
-  nothing and understands nothing.
+  nothing and understands nothing. It takes one only from the connected peer
+  with the lowest `joined_at_seq`, and answers any other with ERROR 4005, but
+  for the one snapshot a room needs after a re-root, which it takes from any
+  member (amendment K).
 - SHRED_*: relay verbatim to other peers (sender excluded). Count nothing,
   decide nothing.
 - EVICT_REQUEST, EVICT_VOTE, EVICT_CANCEL: relay verbatim to other peers
@@ -225,7 +235,8 @@ known limits.
   restart ticket brought the room back (amendment I).
 - EVICT_COMMIT: check the votes and, if they pass, replace the room's verifier,
   salt and config, move it to a new root and close every connection still open
-  that holds the target's signing key, all at once. See amendment K.
+  that holds the target's signing key or did not vote, all at once. See
+  amendment K.
 - EPOCH_KEY: a header epoch one above the room's advances the room to it, and
   only the first such frame for that epoch does; a header epoch equal to the
   room's is a handover and is relayed as it is; anything else is dropped. See
@@ -838,11 +849,10 @@ members had shredded.
   skew (the one it was restored from, or one issued since), the server sends
   every member who approved it a RESTART_TICKET for the room's new state
   right behind it (audit T1, December 2026). A connection that arrived during
-  the vote gets the commit and no ticket: it was not given the new link, and
-  the ticket holds the new verifier and salt, which are enough to guess a
-  passphrase offline (audit MR-3). The handover leaves it out in the same way. This is not a handover: the
-  connection stays open, and the room keeps moving. A client takes it like
-  any other ticket, keeps it across a JOIN_ACK with the same `log_id`, and
+  the vote gets neither the commit nor the ticket and is closed (amendment K):
+  both hold the new verifier and salt, which are enough to guess a passphrase
+  offline (audit MR-3). This is not a handover: the voters' connections stay
+  open, and the room keeps moving. A client takes it like any other ticket, keeps it across a JOIN_ACK with the same `log_id`, and
   presents it before its next JOIN as above, so after a crash the members
   who stayed hold a ticket newer than one a removed member kept from the
   restart before. Tickets rank by `issued`, then by `seq`, a count that a
@@ -1163,7 +1173,7 @@ EVICT_REQUEST { "type": "EVICT_REQUEST", "id": bstr(16),
                 "target": bstr(16)     peer id, all zero for a link change,
                 "targetKey": bstr      the target's signing key as sent in its JOIN,
                                        empty for a link change,
-                "verifier": bstr(32),
+                "commitment": bstr(32) to the new verifier, below,
                 "roster": bstr(32)     SHA-256 of the canonical roster bytes
                                        of the roster without the target,
                 "policy": "UNANIMOUS",
@@ -1181,8 +1191,20 @@ by the voter's session key over this fixed statement:
 "runa/v1/evict" || room_id (16) || id (16) || root (u32 BE)
   || target peer id (16, zero for none)
   || target key digest (32, zero for none)
-  || voter peer id (16) || verifier (32)
+  || voter peer id (16) || commitment (32)
+
+commitment = SHA-256( "runa/v1/evict-way" || room_id (16)
+                      || new verifier (32) || opening (32) )
 ```
+
+The proposer draws `opening` as 32 random bytes for each request and keeps it
+until its commit, whose clear part names it and the verifier. The person being
+removed can read every frame of the vote, as a member, and the new salt is
+served to anyone who looks up a shared name. The verifier would be the last
+thing they need to try passphrases offline, so nothing sent before the commit
+holds it or anything it can be tested against, and the commit goes to the
+voters alone (audit SC-4, December 2026). The commitment still binds: a commit
+cannot name another way in than the one people approved.
 
 `root` is the room's root epoch when the request was made, which the request
 carries as its `epoch`. A step does not move it, so an approval survives a
@@ -1248,7 +1270,7 @@ then a tail it does not:
 
 ```
 id (16) || target (16, zero for none) || target key digest (32, zero for none)
-  || verifier (32) || salt (16)
+  || verifier (32) || opening (32) || salt (16)
   || config_len (u32 BE) || config_blob || n (u8, 1 to 32)
   || n × ( voter peer id (16) || sig_len (u8, always 64) || sig (64) )
   || tail
@@ -1306,8 +1328,10 @@ signatures checked a second, with a burst of 128, so that it can send a commit
 again after a step at once; a commit over that budget is dropped.
 
 The server then rebuilds each voter's statement from the clear part, with the
-target's peer id and key digest exactly as the clear part gives them and with
-the room's root epoch, so a vote that names any other root fails. It checks
+target's peer id and key digest exactly as the clear part gives them, with the
+commitment computed again from the clear part's verifier and opening, and with
+the room's root epoch, so a vote that names any other root, or a commit that
+names any other way in, fails. It checks
 every signature against the signing key that voter sent in its JOIN: Ed25519
 with strict verification, or ECDSA P-256 over SHA-256 in WebCrypto's 64-byte
 r||s form with a high s accepted, since WebCrypto does not normalise s.
@@ -1321,8 +1345,21 @@ brings back the room its members hold the key to. If all of that holds, it
 replaces the verifier, salt and config, moves the room to the next epoch and
 makes that epoch its root, sends ERROR 4014 to every connection of the target's
 that is still open and closes each of them with 4014, closes any connection
-without a key-agreement key as a step does, and relays the commit to every
-other member, its sender included. Anything else is dropped without an answer;
+without a key-agreement key as a step does, sends ERROR 4017 to every other
+connection that is not one of the voters and closes it with 4017, and relays
+the commit to the voters, its sender included. A connection that is not one of
+the voters joined during the vote. It holds no key the room opens with any
+more, and it may be a second one of the target's, opened under another signing
+key once the target saw the vote start. Left in the room, it was in the roster
+of every later vote and shred and could answer none of them, and it could send
+a key step that wraps for nobody, which makes every member's page join again,
+and change the link on its own approval while they were out (audit SC-3 and
+SR-1, December 2026). It is not sent the commit, whose clear part names the
+new verifier and salt. All of these connections are out of the room's peer
+list before the locks are released, and every frame is acted on only for a
+sender still in that list, checked under the same lock as the action, so
+nothing one of them had on its way (a step, a request, a commit of its own, a
+purge ack) can land after the commit. Anything else is dropped without an answer;
 a proposer whose commit is not echoed within 10 seconds of its first send gives
 up. A commit is not held to the five-second spacing between steps, since the
 signatures of the whole cohort already limit it, but it starts that spacing for
@@ -1345,10 +1382,10 @@ the other, and whichever commit arrives first wins.
 *Members.* A member applies a commit only for a request it saw, opened and
 still holds a record of, and only if, one at a time with every EPOCH_KEY it
 receives: the sender signed it, under the key the roster listed for it when
-the commit arrived (the sender may have left since), and is one of the voters; its target, target key
-digest and verifier are those of that request, the digest being SHA-256 of its
-`targetKey`; its header epoch is the epoch this member holds, and the root that
-request named is still this member's root; its votes cover exactly the members
+the commit arrived (the sender may have left since), and is one of the voters; its target and target
+key digest are those of that request, the digest being SHA-256 of its `targetKey`,
+and its verifier and opening give that request's commitment; its header epoch
+is the epoch this member holds, and the root that request named is still this member's root; its votes cover exactly the members
 the policy needed (the roster the request froze, without every entry holding
 the target's signing key), each with a valid signature; its own wrap opens; the
 way in is of the room's kind, a link for a room entered by link and a
@@ -1363,27 +1400,40 @@ would accept a passphrase that never opens the room; the way in derives the
 verifier and salt the clear part names and the `confirm` in the tail; and the
 new config opens under the new content key with the same
 expiry and security level. It then starts its keyring again at `root` from the
-new root, keeping the keys of earlier epochs until it has seen a snapshot under
-the new root, its own or one in a sync response, and the overlap has passed; a
-member that neither writes nor is sent one keeps them until it next joins. It
+new root, keeping the keys of earlier epochs until the server says its log holds nothing
+sealed under them (`older_root`, below) and the overlap has passed. If anything
+sealed under the new root reached it while it was still checking the commit,
+which takes seconds where Argon2id runs, it asks for the log again from its
+watermark. It
 uses the new `auth` key for every later JOIN, and shows the new link or
 passphrase once, with the new fingerprint and a prompt to compare it again. An
-everyday private room replaces the key the tab keeps for a refresh. The
-snapshotter writes a snapshot under the new root as soon as it can, as after a
-step. A re-root settles the departures this member has noted (amendment J),
+everyday private room replaces the key the tab keeps for a refresh. It then
+sees to it that the document is saved under the new root, as the next section
+describes. A re-root settles the departures this member has noted (amendment J),
 since nobody who left before it was handed the new way in, with one exception:
 a departure of the commit's sender or of a member the commit carries a wrap
 for. Such a member holds the new root, and its PEER_LEAVE can arrive while the
 commit is still on its way or being checked, so its departure keeps its
-deadline and a step follows, as for any other departure. Once the overlap after the re-root has passed, every member drops a live
+deadline and a step follows, as for any other departure. The departure of any
+other connection that was listed when the commit arrived needs no step,
+whenever it is reported. That is decided per connection and not per signing
+key, so someone who was removed, is given the new link and joins again under
+the same key counts as a departure when they leave. Once the overlap after the re-root has passed, every member drops a live
 DOC_UPDATE whose header epoch is below its root epoch. It tells a sync response
 apart by index, against the log length the server gave in JOIN_ACK, so a server
 that lies about its log can still pass such entries as a sync response, and it
 can relay a SNAPSHOT under the old root, until the member has forgotten the old
 root's keys. A commit ends any open shred vote. A commit that fails a check is
-refused and shown. A member left without a wrap cannot follow and stops, as
-described below; one offline at the commit finds its next JOIN refused with
+refused and shown, and the member then stops as one that was left out does,
+described below: the server had applied the commit before it relayed it, so the
+member's old key opens nothing any more (audit SC-2, December 2026). The one
+fault that does not stop it is a commit that lost a race here to another one
+already applied. A device that cannot run Argon2id, a phone short of memory
+say, cannot check a new passphrase and stops the same way, and is told that it
+was left out, not that a check failed. A member left without a wrap cannot
+follow and stops, as described below; one offline at the commit finds its next JOIN refused with
 4001, and either needs the new link or passphrase from someone who was there. A
+member that joined during the vote is told by 4017, without the commit. A
 commit signed by a voter for an epoch above the one this member holds means the
 room moved where it cannot follow: it says it was left out. The server cannot
 check what it cannot read, so it may already have applied a commit a member
@@ -1413,6 +1463,43 @@ it lets go of requests it did not open before settled ones, the oldest first,
 never of a request whose vote is open, nor of the proposer's own commit kept
 for a late echo, and of all of them when the root moves. A step leaves that
 record and the open votes as they are.
+
+*The document under the new root.* A re-root starts a new key chain, so someone
+who has only the new link or passphrase can open nothing the log held before
+it. Until a snapshot sealed under the new root covers all of that, they are
+missing text, and if the last member who was there for the change leaves first,
+nobody can give it to them (audit SC-1, December 2026).
+
+- The server keeps track of whether its log holds anything sealed under an
+  epoch below the room's root, a snapshot or an update. An update sealed under
+  the old key can still land inside the overlap, behind a snapshot that does
+  not hold it. It says so as `older_root` in JOIN_ACK and in every PONG. It
+  refuses a snapshot sealed below the root.
+- While `older_root` is true, it takes a snapshot under the new root from any
+  member, not only the elected one, if it covers everything sealed before the
+  root. That ends it, so there is one such snapshot for each time the log comes
+  to hold older entries. A refused snapshot's ERROR 4005 is sent before the
+  PONG for a PING that came after it.
+- Every member that applied the re-root owes the room that snapshot until the
+  server says `older_root: false`. It owes it again whenever it reads an entry
+  sealed below the root, or an ack for one of its own. The first member in join
+  order offers one as soon as it has applied the commit, whether or not
+  anything is new since the last snapshot and however recently it joined, then
+  sends a PING and reads the answer. If older entries are left it offers
+  another as soon as its watermark has moved, looking every second, and
+  otherwise after 1, 2, 4, 8 and then every 15 seconds. Each later member in
+  the order waits 3 seconds more than the one before it, up to 15, and asks
+  with a PING before it offers. So another member takes over when the first
+  has left, is slow, or joined with the new link and has none of the text.
+- While it owes one, a member shows a line that asks the person to keep the
+  tab open, and the page asks before it closes. A document that no longer fits
+  in one frame cannot be saved this way, and the line then says that people
+  with the new link will not see it.
+- A client that is relayed an entry or a snapshot sealed below the root it
+  opened the room with holds no key for it and never will. It does not count
+  the entry as taken in, so it never sends a snapshot that covers it, and it
+  says that earlier text is missing until a snapshot under its root has covered
+  the entry.
 
 *The removed member.* Its client stops reconnecting on 4014 and says it was
 removed. Every connection still open under its signing key gets 4014, the

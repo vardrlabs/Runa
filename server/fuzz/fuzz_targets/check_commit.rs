@@ -22,8 +22,8 @@
 //!   apart from the target; afterwards the room is one epoch on and that
 //!   epoch is its root, opens with the new key and not the old, refuses a
 //!   join checked at the old generation, holds no connection the target
-//!   covers and none without a key-agreement key, and no second commit
-//!   applies without a new request;
+//!   covers, none that did not vote and none without a key-agreement key,
+//!   and no second commit applies without a new request;
 //! - the cheap check and the decision agree: a commit the decision applies
 //!   passed the cheap check, and one the cheap check passed applies (or the
 //!   room is at its last epoch) when the keys it returned are used;
@@ -340,6 +340,7 @@ fuzz_target!(|data: &[u8]| {
                         for e in room.roster() {
                             assert!(e.kx.is_some(), "a peer without a key-agreement key stayed");
                             assert!(!target.is_some_and(|t| t.covers(&e.peer_id, e.pubkey.as_deref())), "the target stayed");
+                            assert!(voter_ids.contains(&e.peer_id), "a connection that was not asked stayed");
                         }
                         requests.clear();
                         let roster: Vec<Id> = room.roster().iter().map(|e| e.peer_id).collect();
