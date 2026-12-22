@@ -142,7 +142,9 @@ was handed a restart ticket (amendment I).
 4007 and 4008 arrive as WebSocket close codes, not ERROR frames: the server
 refuses these connections before any frame is read. 4007 means this address
 already holds `RUNA_MAX_CONNS_PER_IP` connections; 4008 means the process holds
-`RUNA_MAX_CONNECTIONS`. Both are temporary, so clients say so and keep retrying
+`RUNA_MAX_CONNECTIONS`, or the network this client is part of holds its half of
+them: the clients of one IPv6 /48 (or /56) between them, and all Tor circuits
+between them, may take at most half. Both are temporary, so clients say so and keep retrying
 on their backoff.
 
 **Join failures are deliberately indistinguishable.** A bad key, an unknown
@@ -833,7 +835,7 @@ members had shredded.
   right behind it (audit T1, December 2026). A connection that arrived during
   the vote gets the commit and no ticket: it was not given the new link, and
   the ticket holds the new verifier and salt, which are enough to guess a
-  passphrase offline (audit MR-3). This is not a handover: the
+  passphrase offline (audit MR-3). The handover leaves it out in the same way. This is not a handover: the
   connection stays open, and the room keeps moving. A client takes it like
   any other ticket, keeps it across a JOIN_ACK with the same `log_id`, and
   presents it before its next JOIN as above, so after a crash the members

@@ -65,6 +65,18 @@ fn forwarded_for(headers: &HeaderMap) -> Option<&str> {
     line.rsplit(',').map(str::trim).find(|s| !s.is_empty())
 }
 
+/// The groups a client's websockets are counted in: `client_groups`, and for a
+/// Tor circuit one more that every circuit is in. One host can open circuits as
+/// it likes, so without it four circuits could hold every websocket the server
+/// allows and shut out everyone, clearnet visitors included.
+pub fn socket_groups(trusted_proxy: bool, headers: &HeaderMap, peer: SocketAddr) -> Vec<String> {
+    let mut groups = client_groups(trusted_proxy, headers, peer);
+    if matches!(client_ip(trusted_proxy, headers, peer), Some(std::net::IpAddr::V6(v6)) if is_tor_circuit(&v6)) {
+        groups.push(pseudonym("every tor circuit"));
+    }
+    groups
+}
+
 /// The address a client is limited as, when it is one.
 fn client_ip(trusted_proxy: bool, headers: &HeaderMap, peer: SocketAddr) -> Option<std::net::IpAddr> {
     if trusted_proxy {
@@ -298,5 +310,19 @@ mod tests {
         assert_eq!(client_groups(false, &empty, "192.0.2.7:1".parse().unwrap()).len(), 1);
         assert_eq!(client_groups(false, &empty, p("::ffff:192.0.2.7")).len(), 1);
         assert_eq!(client_groups(false, &empty, p("fc00:dead:beef:4dad::1a2b")).len(), 1);
+    }
+
+    #[test]
+    fn every_tor_circuit_shares_one_group_of_websockets() {
+        let p = |a: &str| -> SocketAddr { format!("[{a}]:443").parse().unwrap() };
+        let h = HeaderMap::new();
+        let a = socket_groups(false, &h, p("fc00:dead:beef:4dad::1a2b"));
+        let b = socket_groups(false, &h, p("fc00:dead:beef:4dad::1a2c"));
+        assert_ne!(a[0], b[0]);
+        assert_eq!(a[1..], b[1..]);
+        assert_eq!(a.len(), 2);
+        for other in ["2001:db8:77:1::5", "::ffff:192.0.2.7"] {
+            assert_eq!(socket_groups(false, &h, p(other)), client_groups(false, &h, p(other)));
+        }
     }
 }

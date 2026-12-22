@@ -459,7 +459,9 @@ where
     }
 }
 
-pub async fn handle_socket(mut socket: WebSocket, state: AppState, room_hex: String, ip: String) {
+/// `groups` is `clientip::socket_groups`: the client's own pseudonym first, then
+/// the blocks it is part of.
+pub async fn handle_socket(mut socket: WebSocket, state: AppState, room_hex: String, groups: Vec<String>) {
     // The restart tickets are out: this process takes nobody in, whatever the
     // room, so a page reconnecting after its 1012 cannot join the stopping
     // process and throw its ticket away (audit H1). Answered before anything
@@ -485,15 +487,19 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, room_hex: Str
     }
     let _conn_slot = ConnSlot(state.live_conns.clone());
 
-    if !state.conn_guard.acquire(&ip) {
-        tracing::info!(
-            limit = state.cfg.max_conns_per_ip,
-            "per-address connection limit reached; refusing socket"
-        );
-        refuse(&mut socket, WireCode::TooManyConnections).await;
+    if let Err(full) = state.conn_guard.acquire_groups(&groups, state.cfg.max_conns_per_block()) {
+        let code = match full {
+            limits::Refused::Client => WireCode::TooManyConnections,
+            // Not this client's doing, and not for it to fix: the part of the
+            // server its network may use is taken.
+            limits::Refused::Block => WireCode::ServerFull,
+        };
+        tracing::info!(limit = state.cfg.max_conns_per_ip, ?full, "a connection share is full; refusing socket");
+        refuse(&mut socket, code).await;
         return;
     }
-    let _address_slot = AddressSlot { guard: state.conn_guard.clone(), ip: ip.clone() };
+    let ip = groups.first().cloned().unwrap_or_default();
+    let _address_slot = AddressSlot { guard: state.conn_guard.clone(), groups };
     let result = run_connection(socket, state.clone(), room_hex, cfg_of(&state), ip).await;
     if let Err(code) = result {
         tracing::debug!(closed_by = u16::from(code), "socket closed");
@@ -535,12 +541,12 @@ impl Drop for ConnSlot {
 /// Returns the client's own slot on every exit path, a panic included.
 struct AddressSlot {
     guard: std::sync::Arc<limits::ConnGuard>,
-    ip: String,
+    groups: Vec<String>,
 }
 
 impl Drop for AddressSlot {
     fn drop(&mut self) {
-        self.guard.release(&self.ip);
+        self.guard.release_groups(&self.groups);
     }
 }
 

@@ -881,6 +881,36 @@ async fn a_connection_over_the_per_address_limit_is_refused_with_a_code_the_page
     assert_eq!(ft, 0x02, "a slot freed by a closed connection must be usable again");
 }
 
+/// One routed /48 holds 65,536 /64s, each a client of its own, and used to be
+/// able to take every websocket the server allows. Its clients share half.
+#[tokio::test]
+async fn one_routed_block_cannot_take_every_websocket() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let cfg = runa_server::config::Config { max_connections: 8, max_conns_per_ip: 2, trusted_proxy: true, ..test_config() };
+    let server = spawn_server_with(cfg).await;
+    let keys = create_room(&server).await;
+    let from = |address: String| {
+        let url = format!("{}/socket/{}", server.replace("http://", "ws://"), keys.room_id_hex);
+        async move {
+            let mut req = url.into_client_request().unwrap();
+            req.headers_mut().insert("x-forwarded-for", address.parse().unwrap());
+            tokio_tungstenite::connect_async(req).await.unwrap().0
+        }
+    };
+    let mut held = Vec::new();
+    for i in 0..4 {
+        let mut ws = from(format!("2001:db8:77:{}00::1", i + 1)).await;
+        ws.send(join_frame(&keys.room_id_hex, Some(&keys.auth_key), &[i as u8 + 1; 32])).await.unwrap();
+        assert_eq!(recv_json(&mut ws).await.0, 0x02);
+        held.push(ws);
+    }
+    let mut fifth = from("2001:db8:77:900::1".into()).await;
+    assert_eq!(close_code(&mut fifth).await, Some(4008), "one /48 went past its half");
+    let mut someone = from("198.51.100.9".into()).await;
+    someone.send(join_frame(&keys.room_id_hex, Some(&keys.auth_key), &[9u8; 32])).await.unwrap();
+    assert_eq!(recv_json(&mut someone).await.0, 0x02, "someone else was shut out");
+}
+
 #[tokio::test]
 async fn a_connection_over_the_server_ceiling_is_refused_with_its_own_code() {
     let cfg = runa_server::config::Config { max_connections: 1, ..test_config() };

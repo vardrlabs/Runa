@@ -521,6 +521,15 @@ impl Config {
         HTTP_CONN_BYTES + (self.kernel_recv_queue() + self.kernel_send_queue()).saturating_sub(HTTP_KERNEL_BYTES)
     }
 
+    /// Websockets all the clients of one routed block (an IPv6 /56 or /48), or
+    /// of the Tor network, may hold between them: half of all there are, and
+    /// never less than one client may. A single host can be handed a /48 for
+    /// nothing and can open Tor circuits as it likes, and either used to be
+    /// enough to take every place.
+    pub fn max_conns_per_block(&self) -> usize {
+        (self.max_connections / 2).max(self.max_conns_per_ip)
+    }
+
     /// The clearnet listener, and the onion listener if there is one.
     pub fn http_listeners(&self) -> u64 {
         1 + u64::from(self.onion_bind.is_some())

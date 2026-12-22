@@ -827,9 +827,8 @@ server writing anything down. What makes that safe is what a ticket cannot do:
   handed tickets, which their pages keep in memory and send only to the
   server they came from, but a weak passphrase does not. After a removal or a
   change of passphrase only the people who approved it get the ticket for the
-  new one. Someone who joined during that vote with the old passphrase, and
-  stays connected without the new one until the server next stops, is still
-  handed a ticket then, like everyone in the room.
+  new one, then and when the server next stops. Someone who joined during that
+  vote with the old passphrase and stays connected gets neither.
 - **It cannot undo a shred, except across two restarts inside ten minutes,
   and then only as an empty room.** Tickets are issued when the process
   stops, only for rooms still alive at that moment, so a room shredded before

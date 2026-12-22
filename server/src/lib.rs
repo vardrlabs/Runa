@@ -244,12 +244,15 @@ impl AppState {
             // moving (`Room::ticket_access`, under `epochs` alone), so no
             // commit or step can land while the ticket is on its way and
             // leave the members holding a ticket for a room that has moved
-            // on. The peers are read after that, under `peers` alone, and
+            // on. The peers are read after that, under the same locks, and
             // the guard is dropped before anything is awaited.
             let Some(ticket) = runar::ticket::issue(key, &room, now) else {
                 continue;
             };
-            let peers: Vec<_> = room.peers.lock().unwrap().iter().map(|p| p.tx.clone()).collect();
+            // Only those who hold the room's link as it is now: someone who
+            // arrived during a vote to change it, and was not given the new
+            // one, gets no ticket.
+            let peers = room.ticket_holders();
             if peers.is_empty() {
                 continue;
             }

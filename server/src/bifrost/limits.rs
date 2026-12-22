@@ -13,12 +13,40 @@ pub struct ConnGuard {
     max_concurrent: usize,
 }
 
+/// Whose share was full.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused {
+    Client,
+    /// The routed block or the Tor network the client is part of.
+    Block,
+}
+
 impl ConnGuard {
     pub fn new(max_concurrent: usize, _block_duration: Duration) -> Self {
         ConnGuard {
             counts: DashMap::new(),
             blocked: DashMap::new(),
             max_concurrent,
+        }
+    }
+
+    /// A place in each of a client's groups: the first is the client itself,
+    /// held to its own cap, and the others are the blocks it is part of,
+    /// which hold at most `shared` between all their clients. All or none.
+    pub fn acquire_groups(&self, groups: &[String], shared: usize) -> Result<(), Refused> {
+        for (i, g) in groups.iter().enumerate() {
+            let taken = if i == 0 { self.acquire(g) } else { self.acquire_up_to(g, shared) };
+            if !taken {
+                self.release_groups(&groups[..i]);
+                return Err(if i == 0 { Refused::Client } else { Refused::Block });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn release_groups(&self, groups: &[String]) {
+        for g in groups {
+            self.release(g);
         }
     }
 
@@ -30,9 +58,12 @@ impl ConnGuard {
             drop(until);
             self.blocked.remove(ip);
         }
-        let mut c = self.counts.entry(ip.to_string()).or_insert(0);
-        if *c >= self.max_concurrent {
-            drop(c);
+        self.acquire_up_to(ip, self.max_concurrent)
+    }
+
+    fn acquire_up_to(&self, group: &str, max: usize) -> bool {
+        let mut c = self.counts.entry(group.to_string()).or_insert(0);
+        if *c >= max {
             return false;
         }
         *c += 1;
@@ -155,5 +186,21 @@ mod tests {
         }
         let worst = worst.load(Ordering::SeqCst);
         assert!(worst <= 1, "{worst} held at once against a cap of 1");
+    }
+
+    #[test]
+    fn the_clients_of_one_block_share_what_the_block_may_hold() {
+        let g = ConnGuard::new(2, Duration::ZERO);
+        let c = |n: &str, block: &str| vec![n.to_string(), block.to_string()];
+        assert_eq!(g.acquire_groups(&c("a", "block"), 3), Ok(()));
+        assert_eq!(g.acquire_groups(&c("a", "block"), 3), Ok(()));
+        assert_eq!(g.acquire_groups(&c("a", "block"), 3), Err(Refused::Client));
+        assert_eq!(g.acquire_groups(&c("b", "block"), 3), Ok(()));
+        assert_eq!(g.acquire_groups(&c("c", "block"), 3), Err(Refused::Block));
+        // The refusal kept nothing: c is still free elsewhere, twice over.
+        assert_eq!(g.acquire_groups(&c("c", "other"), 3), Ok(()));
+        assert_eq!(g.acquire_groups(&c("c", "other"), 3), Ok(()));
+        g.release_groups(&c("a", "block"));
+        assert_eq!(g.acquire_groups(&c("d", "block"), 3), Ok(()));
     }
 }

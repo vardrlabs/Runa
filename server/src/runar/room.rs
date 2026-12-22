@@ -247,6 +247,12 @@ pub struct ConnectedPeer {
     pub kx: Option<PeerKx>,
     pub joined_at_seq: u64,
     pub tx: PeerTx,
+    /// The room's `Access::generation` this connection holds the way in for:
+    /// the one it joined with, or a later one a commit it approved gave it. A
+    /// connection that arrived during such a vote stays in the room without
+    /// the new link, and must not be handed the room's restart ticket, which
+    /// holds the new verifier and salt (`ticket_holders`).
+    way_in: u64,
     /// When this connection's latest EVICT_VOTE passed, by the room's count
     /// (`Room::evict_order`); 0 for none.
     evict_voted: u64,
@@ -1575,7 +1581,7 @@ impl Room {
             kx: kx.clone(),
             joined_at_seq: seq,
         };
-        peers.push(ConnectedPeer { peer_id: entry.peer_id, pubkey, kx, joined_at_seq: seq, tx, evict_voted: 0 });
+        peers.push(ConnectedPeer { peer_id: entry.peer_id, pubkey, kx, joined_at_seq: seq, tx, way_in: epochs.access.generation, evict_voted: 0 });
         Ok((entry, epochs.view()))
     }
 
@@ -1914,10 +1920,22 @@ impl Room {
         // Lock order: `epochs`, `peers`, then `shred`.
         self.drop_removed(&mut peers, &removed);
         self.drop_listed(&mut peers, &backlogged);
+        for p in peers.iter_mut().filter(|p| r.voters.iter().any(|(id, _)| *id == p.peer_id)) {
+            p.way_in = generation;
+        }
         if let Some(o) = self.shred.lock().unwrap().opened.as_mut() {
             o.reached.retain(|id| !removed.contains(id));
         }
         Ok(epochs.state.epoch())
+    }
+
+    /// Every connection that holds the room's way in as it is now, for the
+    /// restart handover: the ticket would tell anyone else what the new link's
+    /// verifier and salt are. Lock order: `epochs`, then `peers`.
+    pub fn ticket_holders(&self) -> Vec<PeerTx> {
+        let epochs = self.epochs.lock().unwrap();
+        let now = epochs.access.generation;
+        self.peers.lock().unwrap().iter().filter(|p| p.way_in == now).map(|p| p.tx.clone()).collect()
     }
 
     pub fn admit_epoch(&self, frame_epoch: u32, now: Instant, overlap: Duration) -> Admit {
@@ -5803,6 +5821,11 @@ mod carry_over_tests {
         assert_eq!(types(&mut rx_a), [FT_EVICT_COMMIT, FT_RESTART_TICKET]);
         assert_eq!(types(&mut rx_b), [FT_EVICT_COMMIT, FT_RESTART_TICKET]);
         assert_eq!(types(&mut rx_late), [FT_EVICT_COMMIT], "someone who was not asked was handed the ticket");
+        // Nor when the server stops: the ticket is the same secret then.
+        assert_eq!(r.ticket_holders().len(), 2, "the handover would tell someone who was not asked");
+        r.remove_peer(&b);
+        let (_new, _, _rx_new) = connect_with(&r, 1 << 20);
+        assert_eq!(r.ticket_holders().len(), 2, "whoever joins with the new link has it");
     }
 
     /// Mythos audit MR-4. A shared room is shredded and its name used again

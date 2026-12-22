@@ -26,7 +26,7 @@ pub async fn ws_route(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let ip = crate::heimdall::clientip::rate_limit_key(state.cfg.trusted_proxy, &headers, addr);
+    let groups = crate::heimdall::clientip::socket_groups(state.cfg.trusted_proxy, &headers, addr);
     // Without this the websocket layer will happily buffer its own default
     // (64 MiB) before the application ever gets to compare against
     // `max_frame_bytes`, so one socket could pin two orders of magnitude more
@@ -43,7 +43,7 @@ pub async fn ws_route(
         .read_buffer_size(crate::config::TRANSPORT_READ_BUFFER)
         .write_buffer_size(crate::config::TRANSPORT_WRITE_BUFFER)
         .max_write_buffer_size(state.cfg.transport_write_cap())
-        .on_upgrade(move |socket| bifrost::handle_socket(socket, state, room_id, ip))
+        .on_upgrade(move |socket| bifrost::handle_socket(socket, state, room_id, groups))
 }
 
 /// Whether a request was made by a page on another site.
