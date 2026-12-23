@@ -15,6 +15,11 @@
   --text: #e9eef3;
   --text-dim: #97a3ae;
   --text-faint: #626d78;
+  /* On glass over the sky: a step brighter than --text-dim, the edges of
+     controls, and the dark they are sunk into. */
+  --text-soft: #a9b5bf;
+  --edge: #33414d;
+  --well: rgba(8, 12, 16, 0.66);
 
   /* The temper ladder. Functional, not decorative — these are the states the
      editor puts in front of people, so they are the one place colour is
@@ -36,8 +41,6 @@
   --step-0: 1rem;
   --step-1: 1.25rem;
   --step-2: 1.6rem;
-  --step-3: clamp(2.2rem, 8vw, 3.4rem);
-  --display: clamp(3.2rem, 17vw, 7rem);
 }
 
 * { box-sizing: border-box; }
@@ -94,17 +97,15 @@ input[type="text"], input[type="password"] {
 }
 a { color: var(--temper-secure); }
 
-/* One screen, centred. The page is a single decision — pick a room type,
-   pick an expiry, go — so making anyone scroll to reach the button, or to
-   find the source link, was the layout failing at its only job.
-   min-height uses dvh so a phone's collapsing URL bar does not push the
-   footer out of view. */
+/* The front page and the notices share one shell: the sky behind, one column
+   in front. min-height uses dvh so a phone's collapsing URL bar does not push
+   the footer out of view. */
 .landing {
   position: relative;
   width: 100%;
-  max-width: 480px;
+  max-width: 596px;
   margin: 0 auto;
-  padding: 24px;
+  padding: 28px 18px;
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
@@ -113,14 +114,9 @@ a { color: var(--temper-secure); }
      flex item in a fixed-height column: once the named-room form expands past
      the viewport, negative free space shrinks it and min-height clamps it at
      exactly 100dvh. The box then stays viewport-sized while its content is
-     taller, and justify-content:center splits that overflow evenly above and
-     below — the half above sits at a negative offset, which no amount of
-     scrolling can reach because scrollTop cannot go below 0. Measured at
-     375x812 with "Shared name" selected: the masthead sat at -90px and the
-     tagline was sliced through, matching the phone report exactly.
-     flex-shrink:0 rather than `justify-content: safe center` because it is
-     universally supported and states the actual constraint; centring still
-     happens whenever there is genuine free space. */
+     taller, and centring splits that overflow evenly above and below. The half
+     above sits at a negative offset, which no amount of scrolling can reach
+     because scrollTop cannot go below 0. */
   flex-shrink: 0;
   gap: 18px;
 }
@@ -138,79 +134,95 @@ a { color: var(--temper-secure); }
 }
 .landing > *:not(.ambient-field) { position: relative; z-index: 1; }
 
-/* Stacked and centred, licence first: the standing fact about the project
-   outranks the link, and a centred column matches the masthead rather than
-   fighting it. */
-.landing-foot {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
+.landing h1 { margin: 0; line-height: 0; }
+.wordmark { display: block; width: 190px; max-width: 100%; height: auto; color: var(--text); }
+.notice h1 { display: flex; justify-content: center; }
+.notice .tag { margin: 0; text-align: center; color: var(--text-soft); }
+.notice .panel > :first-child { margin-top: 0; }
+.notice .panel > :last-child { margin-bottom: 0; }
+
+/* The side dissolves on a narrow window, so its three parts and the create
+   form are one column: name, join, create, then the footer last. */
+.front-side { display: contents; }
+.masthead { display: flex; flex-direction: column; gap: 14px; margin: 0; }
+.front .create { order: 1; }
+.front .landing-foot { order: 2; }
+.eyebrow { margin: 0; color: var(--text-soft); }
+.tagline {
   margin: 0;
-  padding-top: 16px;
-  border-top: 1px solid var(--hairline);
-  text-align: center;
+  font-size: 1.18rem;
+  line-height: 1.45;
+  color: var(--text-soft);
+  text-wrap: balance;
 }
+.landing-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; margin: 0; }
+.landing-foot .micro-label { color: var(--text-soft); }
 .source-link {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  color: var(--text-dim);
+  color: var(--text-soft);
   text-decoration: none;
   font-size: var(--step--1);
 }
-.source-link:hover { color: var(--text); }
-.source-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 2px; }
+.source-link:hover { color: var(--text); text-decoration: underline; }
 
-.masthead { text-align: center; margin: 0; }
-
-/* The wordmark has a 0.92 line-height, which pulls its cap-height up toward
-   whatever sits above. At 10px the eyebrow was colliding with it optically
-   even though the boxes did not touch — kerning between two elements, not
-   inside one. */
-.eyebrow { display: block; margin: 0 0 26px; color: var(--text-faint); }
-
-.tagline {
-  margin: 14px 0 0;
-  font-size: var(--step-0);
-  line-height: 1.4;
-  color: var(--text-dim);
-}
-
-.landing h1 {
-  font-size: var(--display);
-  font-weight: 500;
-  /* The grotesque is drawn tight; without negative tracking at this size the
-     word falls apart. Leading below 1 lets the caps sit as one mass. */
-  letter-spacing: -0.045em;
-  line-height: 0.92;
-  margin: 0;
+/* Any window wider than it is tall gets two columns: the name and Join on the
+   left, where they never move, and the form on the right. */
+@media (min-width: 720px) and (min-aspect-ratio: 1/1) {
+  .front {
+    max-width: none;
+    display: grid;
+    grid-template-columns: minmax(0, 420px) minmax(0, 560px);
+    justify-content: center;
+    align-content: center;
+    align-items: center;
+    column-gap: clamp(28px, 7vw, 112px);
+    padding: 32px clamp(20px, 4vw, 64px);
+  }
+  .front-side { display: flex; flex-direction: column; gap: 30px; min-width: 0; }
+  .front .masthead { gap: 22px; }
+  .front .wordmark { width: 330px; }
+  /* A small laptop: the form keeps every field and gives up air instead. */
+  @media (max-height: 720px) {
+    .front { padding-block: 14px; }
+    .front-side { gap: 24px; }
+    .front .panel { padding: 14px 20px; }
+    .front .create { gap: 10px; }
+  }
+  /* A phone on its side. */
+  @media (max-height: 520px) {
+    .front { align-items: start; }
+    .front-side { gap: 14px; }
+    .front .masthead { gap: 10px; }
+    .front .wordmark { width: 130px; }
+  }
 }
 
 /* Two cards, one row. Binary choice, so a list wastes a row and reads as if
    there might be a third option below. */
-.classes { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.classes { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 
 .class-card {
   position: relative;
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 13px 14px;
-  border: 1px solid var(--hairline);
-  border-radius: 2px;
-  background: color-mix(in srgb, var(--surface) 72%, transparent);
-  backdrop-filter: blur(6px);
+  padding: 10px 13px;
+  border: 1px solid var(--edge);
+  border-radius: 3px;
+  background: var(--well);
   cursor: pointer;
   transition: border-color 120ms ease, background 120ms ease;
 }
 .class-card:hover { border-color: var(--text-faint); }
 .class-card.is-on {
   border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 9%, var(--surface));
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  box-shadow: inset 0 -2px 0 var(--accent);
 }
 /* The native radio is redundant once the card itself shows selection, but it
-   has to stay for keyboard and screen-reader users — so it is hidden from
+   has to stay for keyboard and screen-reader users, so it is hidden from
    sight, not from the accessibility tree. */
 .class-card input[type="radio"] {
   position: absolute;
@@ -221,25 +233,45 @@ a { color: var(--temper-secure); }
 }
 .class-card:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
 .class-name { font-weight: 500; font-size: var(--step-0); }
-.class-note { font-size: var(--step--1); color: var(--text-dim); }
+.class-note { font-size: var(--step--1); color: var(--text-soft); }
 
-.class-detail {
-  margin: -6px 0 0;
-  font-size: var(--step--1);
-  line-height: 1.5;
-  color: var(--text-dim);
-  min-height: 2.9em; /* reserve the taller of the two, so switching does not jump */
-}
-
-/* Panels stop being boxes-on-a-page and become divisions of one column. */
+/* Smoked glass over the sky, dark enough that text on it reads the same
+   whatever passes behind. No backdrop blur: the sky is soft already, and
+   the blur would be redone for every frame of it. */
 .panel {
-  background: color-mix(in srgb, var(--surface) 72%, transparent);
-  border: 1px solid var(--hairline);
-  border-radius: 2px;
-  padding: 16px;
+  background: rgba(13, 19, 25, 0.82);
+  border: 1px solid rgba(150, 185, 214, 0.2);
+  border-radius: 4px;
+  padding: 20px 22px;
   margin: 0;
-  backdrop-filter: blur(6px);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(233, 238, 243, 0.06);
 }
+.create { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.create .field { margin: 0; }
+.create .hint, .create .error-text { margin: 0; }
+.create .field .hint, .create .field .error-text { margin-top: 6px; }
+.landing .panel h2 { margin: 0; font-size: 1.25rem; font-weight: 500; letter-spacing: -0.01em; }
+.landing .panel .hint { font-size: 13px; line-height: 1.5; color: var(--text-soft); }
+.landing .micro-label { color: var(--text-soft); }
+.landing .panel input[type="text"],
+.landing .panel input[type="password"],
+.landing .panel select {
+  height: 44px;
+  border-color: var(--edge);
+  border-radius: 3px;
+  background-color: var(--well);
+}
+.landing .panel select { padding-block: 0; }
+.landing .panel .row button { height: 44px; flex: none; border-color: var(--edge); border-radius: 3px; }
+.landing .panel ::placeholder { color: #8b98a3; opacity: 1; }
+/* Not below 561px: there every control is 16px, or iOS zooms in on focus. */
+@media (min-width: 561px) {
+  .landing .panel input, .landing .panel select, .landing .panel .row button { font-size: 15px; }
+}
+.landing .checkbox-row input[type="checkbox"] { margin: 1px 0 0; }
+.landing .checkbox-row .hint { margin: 0; }
+/* Expiry and security share a row when there is room for both. */
+.settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; }
 
 /* A max-width cannot save a container whose child is intrinsically wider than
    the viewport: the body expands to fit, and `margin: auto` then centres the
@@ -277,15 +309,7 @@ select {
 }
 select:hover { border-color: var(--text-faint); }
 
-/* The page's one action, so it takes the full width of the column like the
-   control above it. A short button under a full-width select leaves a ragged
-   right edge, which is what makes that corner of the panel look unresolved.
-   Right-alignment would be wrong for a different reason: bottom-right is
-   dialog convention, for a Cancel/Confirm pair, and would fight the
-   left-aligned EXPIRY label.
-   It is weighted rather than accent-coloured on purpose — accent is the
-   temper state in this interface, and spending it on a button would blunt
-   the one place colour carries meaning. */
+/* The one action of a dialog or a form, across its full width. */
 button.primary {
   display: block;
   width: 100%;
@@ -303,6 +327,22 @@ button.primary:hover:not(:disabled) {
   background: color-mix(in srgb, var(--text) 7%, var(--surface-raised));
 }
 button.primary:disabled { opacity: 0.55; cursor: default; }
+/* The page's one action, so it takes the full width of the form and is the one
+   pale block on it. The colour is a wash of the accent, not the accent itself,
+   which says SECURE elsewhere in this interface. */
+.landing button.primary {
+  margin-top: 0;
+  min-height: 48px;
+  padding: 0 16px;
+  font-size: var(--step-0);
+  font-weight: 600;
+  color: var(--bg);
+  background: #a9cbe6;
+  border: 1px solid #a9cbe6;
+  border-radius: 3px;
+}
+.landing button.primary:hover:not(:disabled) { border-color: #c3ddf1; background: #c3ddf1; }
+.landing button.primary:disabled { opacity: 0.55; cursor: default; }
 select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 /* The dropdown list itself is painted by the OS; this is the one hook. */
 select option { background: var(--surface-raised); color: var(--text); }
@@ -683,11 +723,6 @@ p, li { orphans: 3; widows: 3; }
 
 @media (max-width: 560px) {
   .landing { padding: 20px 16px; gap: 14px; }
-  /* Stacked below this width: two cards at 160px each start truncating the
-     names, and a truncated label is worse than an extra row. */
-  .classes { grid-template-columns: 1fr; gap: 8px; }
-  .class-card { flex-direction: row; align-items: baseline; gap: 8px; }
-  .class-detail { min-height: 3.6em; }
 
   /* 16px is the threshold below which iOS Safari zooms on focus, which
      then leaves the page scrolled sideways with no way back. */
@@ -695,6 +730,8 @@ p, li { orphans: 3; widows: 3; }
 
   .panel { padding: 16px; }
   .row { flex-wrap: wrap; }
+  /* One button beside one field fits even here. */
+  .landing .row { flex-wrap: nowrap; }
 
   /* The landing copy is set in a wide-tracked uppercase mono. At 375px it
      needs the tracking eased or it cannot fit two words to a line. */
@@ -717,15 +754,14 @@ p, li { orphans: 3; widows: 3; }
   .app-shell, body > #root { min-height: 100dvh; }
 }
 
-/* Joining is the smaller of the two things this page does: it sits under the
-   create form as its own quiet division, with one line of feedback. */
-.join .field { margin-bottom: 8px; }
-.join .row { gap: 8px; }
+.join { display: flex; flex-direction: column; gap: 12px; }
+.join .field { margin: 0; }
 .join .row input { flex: 1; }
 .join-hint {
   margin: 0;
-  font-size: var(--step--1);
+  font-size: 13px;
   line-height: 1.5;
-  color: var(--text-dim);
+  color: var(--text-soft);
   min-height: 3em; /* two lines reserved, so the hint does not push the page */
 }
+.join-hint.error-text { color: var(--temper-burn); }

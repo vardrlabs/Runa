@@ -1238,6 +1238,39 @@ async function main() {
     }
   }
 
+  // Joining must never take scrolling. It used to sit under the create form, so
+  // choosing "Shared name" pushed it off the first screen: at 1440x900 it began
+  // at 928px. On a wide window both halves have to be there whole; on a phone,
+  // or a window taller than it is wide, joining comes first.
+  for (const [width, height, both] of [
+    [1440, 900, true], [1280, 640, true], [1366, 650, true], [1920, 1080, true], [1024, 768, true],
+    [834, 1112, true], [390, 844, false], [360, 640, false], [844, 390, false],
+  ]) {
+    await landing.setViewportSize({ width, height });
+    await gotoPage(landing, "landing", `${BASE}/`);
+    await landing.waitForSelector("#join-room", { timeout: 5000 });
+    for (const kind of ["Private link", "Shared name"]) {
+      await landing.click(`text=${kind}`);
+      await landing.waitForSelector(`button:has-text("Create ${kind === "Shared name" ? "shared" : "private"} room")`, { timeout: 5000 });
+      const at = await landing.evaluate(() => {
+        document.scrollingElement.scrollTop = 0;
+        const box = (e) => { const r = e.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom }; };
+        const join = document.querySelector("#join-room").closest("form");
+        return { join: box(join), create: box(document.querySelector("button.primary")), form: box(document.querySelector(".create")) };
+      });
+      const where = `${width}x${height}, ${kind}`;
+      if (at.join.top < 0 || at.join.bottom > height) {
+        throw new Error(`[landing] Join a room is not on the first screen at ${where}: ${Math.round(at.join.top)} to ${Math.round(at.join.bottom)}px`);
+      }
+      if (both && at.create.bottom > height) {
+        throw new Error(`[landing] the create button is below the first screen at ${where}: it ends at ${Math.round(at.create.bottom)}px`);
+      }
+      if (at.join.left < at.form.right && at.join.right > at.form.left && at.join.top < at.form.bottom && at.join.bottom > at.form.top) {
+        throw new Error(`[landing] the two forms overlap at ${where}`);
+      }
+    }
+  }
+
   // A name that is already taken has to say so, and say it before the key
   // derivation runs. Creation used to check the name only after Argon2 had
   // spent seconds deriving keys, and then answered with a message about the
