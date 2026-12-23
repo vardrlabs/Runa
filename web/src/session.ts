@@ -1,5 +1,4 @@
 import * as cbor2 from "cbor2";
-import * as Y from "yjs";
 import { LEFT_OUT, RELOAD_REQUIRED, RunaSocket, fromB64, type JoinAck, type UnsentState, type WireRoster } from "./transport/socket";
 
 export { RELOAD_REQUIRED };
@@ -410,6 +409,9 @@ export interface SessionEvents {
   /// to clear: a warning that latches on the first transient mismatch is
   /// indistinguishable from one that is always on.
   onDivergence(diverged: boolean): void;
+  /// What somebody sent takes long to take in, and what others write shows
+  /// only after it. False once it is all in.
+  onSlowUpdate?(slow: boolean): void;
   onRoomUnavailable(code: number): void;
   /// The server does not know this room any more, though this tab was in it a
   /// moment ago (true): the tab keeps its text and tries again for about a
@@ -749,7 +751,13 @@ export class Session {
         onEvictCommit: (header, epoch, sender, body) =>
           void sessionRef?.evict?.receiveCommit(header, epoch, sender, body),
         onEntriesTaken: (indexes) => {
-          for (const i of indexes) sessionRef?.doc.cursor.note(i);
+          // Once they are in, which is now unless something before them takes
+          // long. By then the room may have started a new log.
+          const log = sessionRef?.logId;
+          sessionRef?.doc.whenTaken(() => {
+            if (sessionRef?.logId !== log) return;
+            for (const i of indexes) sessionRef?.doc.cursor.note(i);
+          });
         },
         onRoster: (list) => {
           const { joined, left } = rosterChanges(roster.keys(), list);
@@ -768,7 +776,7 @@ export class Session {
         onUnsent: (state) => sessionRef?.unsentChanged(state),
         onDocUpdate: (sender, envelope) => {
           sessionRef?.handleRemoteUpdate(envelope);
-          sessionRef?.copyArrived(sender);
+          sessionRef?.doc.whenTaken(() => sessionRef?.copyArrived(sender));
         },
         onSnapshot: (sender, covers, blob, epoch) => sessionRef?.handleSnapshot(sender, covers, blob, epoch),
         onAwareness: (sender, pt) => sessionRef?.awareness?.receive(sender, pt),
@@ -863,6 +871,7 @@ export class Session {
     });
 
     const doc = new RunaDoc({
+      onSlow: (slow) => events.onSlowUpdate?.(slow),
       transport: {
         sendUpdate: async (wrapped) => {
           if (sessionRef) {
@@ -1163,8 +1172,11 @@ export class Session {
       this.doc.storedCount = 0;
       this.lastCovered = 0;
       this.socket.replaceBacklogWith(
-        wrapWithLengthAndPad(Y.encodeStateAsUpdate(this.doc.ydoc), 256, this.steady ? STEADY_MIN_BYTES : 0),
+        wrapWithLengthAndPad(this.doc.wholeCopy(), 256, this.steady ? STEADY_MIN_BYTES : 0),
       );
+      // Something from the old log is still going in here, and may be in
+      // nobody's copy yet.
+      if (this.doc.busy) this.doc.whenTaken(() => this.doc.sendWholeCopy());
       this.events.onRoomCarriedOver?.();
       // The earlier text this tab was missing is not in a log that starts
       // empty. Whoever has it sends a whole copy as they come back, as this tab
@@ -2065,7 +2077,7 @@ export class Session {
       return;
     }
     this.refreshActivity();
-    void this.refreshOwnHash();
+    this.doc.whenTaken(() => void this.refreshOwnHash());
   }
 
   /// `epoch` is the epoch the snapshot was sealed under, from its frame.
@@ -2075,6 +2087,13 @@ export class Session {
     } catch {
       return;
     }
+    const log = this.logId;
+    this.doc.whenTaken(() => {
+      if (this.logId === log) this.snapshotTaken(sender, covers, epoch);
+    });
+  }
+
+  private snapshotTaken(sender: Uint8Array, covers: bigint, epoch?: number): void {
     const c = Number(covers);
     this.doc.cursor.noteBelow(c);
     this.copyArrived(sender);
@@ -2105,6 +2124,8 @@ export class Session {
     // client still has updates the room has not stored, or parts of one it is
     // still receiving, that claim would be wrong.
     if (!this.socket.readyForSnapshot()) return;
+    // Without indexes it goes by how many came, and not all of them are in.
+    if (!this.indexed && this.doc.busy) return;
     const roster = [...this.internals.roster.values()];
     if (!roster.length) return;
     const me = toB64(hexToBytes(this.cfg.roomIdHex)) && this.internals.myPeerId;
@@ -2234,7 +2255,7 @@ export class Session {
       if (!this.divergenceReported) this.repairAttemptedAt = 0;
       return;
     }
-    if (Date.now() - this.lastDocChangeAt < DIVERGENCE_QUIET_MS) return;
+    if (Date.now() - this.lastDocChangeAt < DIVERGENCE_QUIET_MS || this.doc.busy) return;
     const counts = this.awareness?.foreignHashCounts();
     const reporters = counts ? [...counts.values()].reduce((a, b) => a + b, 0) : 0;
     if (!counts || reporters === 0) return;

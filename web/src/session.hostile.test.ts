@@ -745,3 +745,64 @@ describe("a split update that never completes", () => {
     expect(syncFrom(ws).at(-1)).toBe(1);
   });
 });
+
+describe("an edit that takes long to take in", () => {
+  const cursorOf = (s: Session) => s.doc.cursor.watermark;
+
+  /// `n` characters by one author, and `n` entries by another that are each
+  /// compared with all before them.
+  function tangle(n: number): [Uint8Array, Uint8Array] {
+    const TEXT = [1, 7, 99, 111, 110, 116, 101, 110, 116];
+    const num = (v: number): number[] => (v > 127 ? [128 | v % 128, ...num(Math.floor(v / 128))] : [v]);
+    const plain = [1, 1, 7, 0, 4, ...TEXT, ...num(n), ...Array<number>(n).fill(97), 0];
+    const evil = [1, ...num(n), 8, 0];
+    for (let i = 0; i < n; i++) evil.push(68, 7, ...num(i), 1, 120);
+    return [wrapWithLengthAndPad(Uint8Array.from(plain)), wrapWithLengthAndPad(Uint8Array.from([...evil, 0]))];
+  }
+
+  async function joined() {
+    const { session, seen, contentKey } = await makeSession();
+    const ws = lastWS();
+    ws.open();
+    ws.deliver(serverFrame(FT.JOIN_ACK, joinAckBody()));
+    await waitFor(() => expect(seen.joinAcks).toBe(1));
+    const relay = async (pt: Uint8Array, index: number, sender = OTHER) =>
+      ws.deliver(await memberFrame(contentKey, sender, FT.DOC_UPDATE, pt, { index }));
+    return { session, seen, ws, relay };
+  }
+
+  it("counts, and what came after it too, only once it is in: a snapshot never claims it before", async () => {
+    const { session, relay } = await joined();
+    const [plain, evil] = tangle(2500);
+    await relay(plain, 0);
+    await waitFor(() => expect(cursorOf(session)).toBe(1));
+    await relay(evil, 1);
+    await waitFor(() => expect(session.doc.busy).toBe(true));
+    await relay(textUpdate("after it"), 2, HONEST);
+    await sleep(20);
+    expect(session.doc.busy).toBe(true);
+    expect(cursorOf(session)).toBe(1);
+    expect(session.doc.value).not.toContain("after it");
+    await waitFor(() => expect(cursorOf(session)).toBe(3), 20_000);
+    expect(session.doc.busy).toBe(false);
+    expect(session.doc.value).toContain("after it");
+  });
+
+  it("is not counted in the log of a room brought back meanwhile, which gets this copy once more when it is in", async () => {
+    const { session, seen, ws, relay } = await joined();
+    const [plain, evil] = tangle(2500);
+    await relay(plain, 0);
+    await relay(evil, 1);
+    await waitFor(() => expect(session.doc.busy).toBe(true));
+    ws.serverClose(1006);
+    await waitFor(() => expect(lastWS()).not.toBe(ws), 3000);
+    const again = lastWS();
+    again.open();
+    again.deliver(serverFrame(FT.JOIN_ACK, joinAckBody({ log_id: "log-2" })));
+    await waitFor(() => expect(seen.joinAcks).toBe(2));
+    const sent = vi.spyOn(session.doc, "sendWholeCopy");
+    await waitFor(() => expect(session.doc.busy).toBe(false), 20_000);
+    expect(cursorOf(session)).toBe(0);
+    expect(sent).toHaveBeenCalledTimes(1);
+  });
+});

@@ -29,8 +29,10 @@ export const DOCUMENT_TEXT = "content";
 /// from there, by this tab or by whoever gets its snapshot.
 export function checkUpdate(update: Uint8Array): Contents {
   const { structs, ds } = Y.decodeUpdate(update);
+  const authors = new Set<number>();
   for (const struct of structs) {
     const { client, clock } = struct.id;
+    authors.add(client);
     checkNumber(client);
     checkRange(clock, struct.length);
     // A gap, where a merged update leaves out what it does not have.
@@ -45,6 +47,9 @@ export function checkUpdate(update: Uint8Array): Contents {
       if (on.client === client && on.clock >= clock) throw new Error("an entry builds on one that comes after it");
     }
   }
+  // An update begins with how many authors it lists. Of one who is listed twice
+  // Yjs takes in only the last part, and what is read here is both.
+  if (firstNumber(update) !== authors.size) throw new Error("an author is listed twice, or with nothing");
   for (const [client, ranges] of ds.clients) {
     checkNumber(client);
     let end = 0;
@@ -57,7 +62,7 @@ export function checkUpdate(update: Uint8Array): Contents {
   return { structs, ds };
 }
 
-type Contents = ReturnType<typeof Y.decodeUpdate>;
+export type Contents = ReturnType<typeof Y.decodeUpdate>;
 
 /// Whether an update says anything about what `client` writes from `clock` on.
 /// Nobody can know of that before the tab itself has written it.
@@ -77,6 +82,15 @@ function isPlain({ content, parent, parentSub }: Y.Item): boolean {
     parentSub === null &&
     (parent === null || (parent as unknown) === DOCUMENT_TEXT)
   );
+}
+
+function firstNumber(update: Uint8Array): number {
+  let n = 0;
+  for (let i = 0, unit = 1; i < update.length; i++, unit *= 128) {
+    n += (update[i] & 127) * unit;
+    if (update[i] < 128) break;
+  }
+  return n;
 }
 
 function checkRange(clock: number, len: number): void {

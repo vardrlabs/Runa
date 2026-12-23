@@ -712,6 +712,23 @@ send updates that are slow to take in. The page compares its copy with the
 others and warns when more than half of them agree on another text, so in a room
 of three, one member who reports something false can keep that warning away.
 
+A member can send updates that take very long to take in, because the library
+compares an entry with everything between its neighbours. The page works
+through those in short slices (`web/src/doc/intake.ts`), so it can still be used:
+you can write, copy, export, remove the member or leave. But the order of updates
+matters, so what others write shows only after the slow one is in, and that can
+take minutes or longer. The page says so when it takes more than a few seconds.
+Everyone who joins later works through it too. A single step is not cut up
+further: one entry across a very large document, or one update of the full size
+with hundreds of thousands of parts, can still hold the page for a moment.
+
+An edit that builds on text the page doesn't have yet waits until that text
+comes, since it may be somebody's. A member can leave a great many of those
+waiting. They hardly slow down the edits that follow, but in the page's memory
+they can take a hundred times their size, and they stay in the room's
+snapshots. With ten megabytes of them, making a snapshot held the page for about
+two seconds in my test.
+
 Undo needs the text you deleted, so your tab keeps it. It is in that tab's
 memory only (`web/src/doc/history.ts`), about 8 MB on top of the largest single
 step, and it goes back into the shared document only when you press undo, as an

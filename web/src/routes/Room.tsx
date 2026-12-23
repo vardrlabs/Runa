@@ -159,6 +159,7 @@ function JoinableRoom(props: RoomProps) {
   const [keyStatus, setKeyStatus] = useState<{ text: string; alarming: boolean } | null>(null);
   const [tally, setTally] = useState<{ approved: number; total: number; waitingOn?: string } | null>(null);
   const [diverged, setDiverged] = useState(false);
+  const [slowUpdate, setSlowUpdate] = useState(false);
   // A restart the server has announced, as a deadline on this page's clock.
   const [restartAt, setRestartAt] = useState<number | null>(null);
   // Whether the server said the room will carry over to the new process.
@@ -497,6 +498,7 @@ function JoinableRoom(props: RoomProps) {
           },
           onEarlierMissing: (missing) => setEarlierMissing(missing),
           onDivergence: (d) => setDiverged(d && !reloadRequiredRef.current),
+          onSlowUpdate: setSlowUpdate,
           onPurge: () => setPhase({ kind: "purged" }),
           // A tab that was removed or left out keeps its document on screen;
           // the room ending under it changes nothing it can do.
@@ -1074,6 +1076,14 @@ function JoinableRoom(props: RoomProps) {
               )}
             </>
           )}
+        </div>
+      )}
+      {slowUpdate && (
+        <div className="banner" role="status">
+          <span>
+            This page is working through an edit that takes long. You can go on writing, but what others write shows
+            only once it is done. If it doesn’t end, copy what you need and start a new room.
+          </span>
         </div>
       )}
       {diverged && (

@@ -6,6 +6,20 @@ section, so this file is not documentation of the release, it is part of it.
 
 ## 0.6.2
 
+Reload tabs that were open during the upgrade: the fix is in the page.
+
+### Security
+
+- **A small edit from a member could freeze everyone's page.** The library that
+  merges edits compares a new piece of text with everything between its two
+  neighbours. A member with a changed client could make that millions of
+  comparisons: 24 KB held the page for several seconds in my test, and twice as
+  much takes four times as long. The same went for everyone who joined later.
+  Other kinds held it with thousands of pieces that wait for something, or made
+  every edit after them slow. RÚNA now works through such an edit in short
+  slices, and the page can be used in the meantime. What others write shows only
+  once it is done, and the page says so when that takes more than a few seconds.
+
 ### Changed
 
 - **Joining a room no longer takes scrolling.** The front page was one narrow

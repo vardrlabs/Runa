@@ -54,6 +54,8 @@ const UNREADABLE: [string, number[]][] = [
   ["an entry inside a later one of its author", [1, 1, 7, 0, 4, 0, 7, 5, 1, 120, 0]],
   ["deletions out of order", [0, 1, 9, 2, 254, 255, 255, 255, 255, 255, 255, 15, 1, 5, 1]],
   ["deletions out of order, in two lists", [0, 2, 9, 1, 254, 255, 255, 255, 255, 255, 255, 15, 1, 9, 1, 5, 1]],
+  ["an author listed twice", [2, 1, 7, 0, 4, ...TEXT, 1, 120, 1, 7, 1, 132, 7, 0, 1, 121, 0]],
+  ["an author listed twice with another between", [3, 1, 7, 0, 4, ...TEXT, 1, 120, 1, 6, 0, 4, ...TEXT, 1, 120, 1, 7, 1, 132, 7, 0, 1, 121, 0]],
   ["deletions that overlap", [0, 1, 9, 2, 5, 3, 7, 1]],
   ["a left neighbour past what can be counted", [1, 1, 7, 0, 132, 9, 128, 128, 128, 128, 128, 128, 128, 48, 1, 120, 0]],
   ["a right neighbour past what can be counted", [1, 1, 7, 0, 68, 9, 128, 128, 128, 128, 128, 128, 128, 48, 1, 120, 0]],
@@ -181,7 +183,7 @@ describe("a forged copy of what a tab has written, waiting for something that ne
     await a.type("typed after. ");
     b.doc.applyRemote(a.sent[1]);
     for (const from of [a, b]) {
-      const late = member(wrapWithLengthAndPad(Y.encodeStateAsUpdate(from.doc.ydoc)));
+      const late = member(wrapWithLengthAndPad(from.doc.wholeCopy()));
       expect(late.doc.value).toBe("the room's text. typed after. ");
       expect(late.sent).toHaveLength(0);
     }
@@ -194,7 +196,7 @@ describe("a forged copy of what a tab has written, waiting for something that ne
     b.take(forged(a.doc.ydoc.clientID));
     b.doc.applyRemote(a.sent[0]);
     expect(b.doc.value).toBe("the room's text. ");
-    const late = member(wrapWithLengthAndPad(Y.encodeStateAsUpdate(b.doc.ydoc)));
+    const late = member(wrapWithLengthAndPad(b.doc.wholeCopy()));
     expect(late.doc.value).toBe("the room's text. ");
   });
 
@@ -222,7 +224,7 @@ describe("a forged copy of what a tab has written, waiting for something that ne
     const b = member(a.sent[0]);
     b.doc.applyRemote(a.sent[2]);
     expect(b.doc.value).toBe("one ");
-    const late = member(wrapWithLengthAndPad(Y.encodeStateAsUpdate(b.doc.ydoc)));
+    const late = member(wrapWithLengthAndPad(b.doc.wholeCopy()));
     for (const m of [b, late]) {
       m.doc.applyRemote(a.sent[1]);
       expect(m.doc.value).toBe("one two three");

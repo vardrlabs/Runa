@@ -1,6 +1,7 @@
 import * as Y from "yjs";
 import { LogCursor } from "./cursor";
-import { checkUpdate, DOCUMENT_TEXT, runsAhead } from "./update-check";
+import { Intake } from "./intake";
+import { checkUpdate, DOCUMENT_TEXT } from "./update-check";
 
 export interface TransportLike {
   sendUpdate(plaintext: Uint8Array): Promise<void>;
@@ -15,6 +16,13 @@ export interface RunaDocOptions {
   snapshotBytesThreshold?: number;
   snapshotCountThreshold?: number;
   snapshotIntervalMs?: number;
+  /// Told when what others sent has kept this copy busy for a while, and when
+  /// it is all in.
+  onSlow?: (slow: boolean) => void;
+  slowAfterMs?: number;
+  /// See `Intake`: how much work an update may be before it goes in in slices.
+  atOnce?: number;
+  sliceMs?: number;
 }
 
 /// Wire privacy wrapper: u32 BE plaintext length, then the update,
@@ -84,9 +92,24 @@ export class RunaDoc {
   /// Every tab does the same by itself, so it is not sent: one member's frame
   /// would otherwise make every tab in the room write one.
   private applyingRemote = false;
+  private readonly intake: Intake;
 
   constructor(private opts: RunaDocOptions) {
     this.text = this.ydoc.getText(DOCUMENT_TEXT);
+    this.intake = new Intake(this.ydoc, this.text, {
+      remotely: (f) => {
+        this.applyingRemote = true;
+        try {
+          f();
+        } finally {
+          this.applyingRemote = false;
+        }
+      },
+      onSlow: opts.onSlow,
+      slowAfterMs: opts.slowAfterMs,
+      atOnce: opts.atOnce,
+      sliceMs: opts.sliceMs,
+    });
     this.ydoc.on("update", (update: Uint8Array, origin: unknown) => {
       if (origin === "remote" || origin === "snapshot" || this.applyingRemote) return;
       this.queue(update);
@@ -202,63 +225,49 @@ export class RunaDoc {
       const held = have.get(client);
       if (held !== undefined) have.set(client, Math.min(held, clock));
     }
-    // Yjs also adds updates it could not apply yet, which are other people's:
-    // the log has them already, and a member could park a megabyte there to
-    // make this too large to send.
-    const store = this.ydoc.store;
-    const { pendingStructs, pendingDs } = store;
-    store.pendingStructs = null;
-    store.pendingDs = null;
-    try {
-      return wrapWithLengthAndPad(Y.encodeStateAsUpdate(this.ydoc, Y.encodeStateVector(have)), 256, minBytes);
-    } finally {
-      store.pendingStructs = pendingStructs;
-      store.pendingDs = pendingDs;
-    }
+    // Without what waits for something, which is other people's: the log has
+    // it already, and a member could make this too large to send with it.
+    return wrapWithLengthAndPad(Y.encodeStateAsUpdate(this.ydoc, Y.encodeStateVector(have)), 256, minBytes);
   }
 
   /// Throws for an update that cannot be read or holds what RÚNA never writes,
-  /// and has then changed nothing.
+  /// and has then changed nothing. Otherwise it goes in after everything that
+  /// came before it: at once, nearly always, and see `whenTaken`.
   applyRemote(wrapped: Uint8Array): void {
     const update = unwrapLengthPrefix(wrapped);
-    const contents = checkUpdate(update);
-    const { clientID, store } = this.ydoc;
-    // Someone else writing under this tab's number, or deleting what it has
-    // not written yet. The others hold on to that until this tab gets there,
-    // and would then hide what was typed. Yjs only takes a new number when
-    // the entries reach this tab's own count.
-    const ahead = runsAhead(contents, clientID, Y.getState(store, clientID));
-    this.applyingRemote = true;
+    this.intake.take(update, checkUpdate(update));
+  }
+
+  /// Runs `f` once all that `applyRemote` was given so far is in the document:
+  /// now, if it is.
+  whenTaken(f: () => void): void {
+    this.intake.whenTaken(f);
+  }
+
+  /// Whether something `applyRemote` was given is not all in yet.
+  get busy(): boolean {
+    return this.intake.busy;
+  }
+
+  /// How many authors have something that waits for what has not come.
+  get waiting(): number {
+    return this.intake.waiting;
+  }
+
+  /// All of this copy in one update, with what still waits in it, for a log
+  /// that starts empty.
+  wholeCopy(): Uint8Array {
     try {
-      Y.applyUpdate(this.ydoc, update, "remote");
-      this.settleParked();
-      if (ahead) this.ydoc.clientID = new Y.Doc().clientID;
-    } finally {
-      this.applyingRemote = false;
+      return this.intake.wholeCopy();
+    } catch {
+      // Better without what waits than nothing.
+      return Y.encodeStateAsUpdate(this.ydoc);
     }
   }
 
-  /// Lets go of whatever Yjs has parked that this copy already has.
-  ///
-  /// An entry that waits for another is parked, and passed on in snapshots so
-  /// that it is not lost. Yjs parks one that waits for something that never
-  /// comes even when it names a place this copy has long filled, and may then
-  /// write the parked entry in a snapshot instead of the real one. A forged
-  /// copy of a document's first entry made every snapshot read as empty to
-  /// whoever joined, with nothing to see in the room. It also held back all
-  /// that came after it. Real entries at a known place are known already, so
-  /// nothing honest is let go of here.
-  private settleParked(): void {
-    const { store } = this.ydoc;
-    for (;;) {
-      const parked = store.pendingStructs;
-      if (!parked) return;
-      const { structs } = Y.decodeUpdateV2(parked.update);
-      if (!structs.some((s) => !(s instanceof Y.Skip) && s.id.clock < Y.getState(store, s.id.client))) return;
-      store.pendingStructs = null;
-      // What was held back by the part that is cut off can go in now.
-      Y.applyUpdateV2(this.ydoc, Y.diffUpdateV2(parked.update, Y.encodeStateVector(this.ydoc)), "remote");
-    }
+  /// Sends all of this copy to the room.
+  sendWholeCopy(): void {
+    if (!this.destroyed) this.queue(this.wholeCopy());
   }
 
   /// Resume from what this client has actually seen. Requesting from 0 on
@@ -300,7 +309,9 @@ export class RunaDoc {
   async createSnapshot(logLen: bigint, offered = false): Promise<boolean> {
     let state: Uint8Array;
     try {
-      state = Y.encodeStateAsUpdate(this.ydoc);
+      // The log lets go of what a snapshot covers, so one without what waits
+      // must not be made: this throws first.
+      state = this.intake.wholeCopy();
       await this.opts.transport.sendSnapshot(wrapWithLengthAndPad(state), logLen, offered);
     } catch {
       // The server rejects snapshots from anyone but the elected peer. Moving
@@ -318,6 +329,7 @@ export class RunaDoc {
 
   destroy(): void {
     this.destroyed = true;
+    this.intake.stop();
     if (this.flushTimer) clearTimeout(this.flushTimer);
     this.ydoc.destroy();
   }

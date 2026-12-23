@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { decryptEnvelope } from "../crypto/aead";
 import { randomEpochSecret, stepKeys } from "../crypto/epoch";
 import type { Identity } from "../crypto/identity";
-import { RunaDoc, mergeWrapped } from "../doc/ydoc";
+import { RunaDoc, mergeWrapped, wrapWithLengthAndPad } from "../doc/ydoc";
 import { Keyring } from "../epoch/keyring";
 import { FT, HEADER_LEN, buildJsonFrame, concatBytes, parseFrame } from "./frame";
 import { RunaSocket, readPart, toB64, type SocketEvents, type UnsentState } from "./socket";
@@ -165,8 +165,8 @@ describe("after the log refused an edit", () => {
     mallory.getText("content").insert(0, "x");
     mallory.getText("content").insert(1, "y".repeat(20_000));
     // Builds on an operation nobody was sent, so it stays pending everywhere.
-    Y.applyUpdate(a.ydoc, last, "remote");
-    expect(a.ydoc.store.pendingStructs).not.toBeNull();
+    a.applyRemote(wrapWithLengthAndPad(last));
+    expect(a.waiting).toBe(1);
     for (let i = 1; i <= 4; i++) {
       await write("z".repeat(7_000));
       await answer(i, true);
@@ -176,7 +176,7 @@ describe("after the log refused an edit", () => {
     const f = await answer(6, true);
     expect(f.length).toBeLessThan(600);
     expect(b.value).toBe(a.value);
-    expect(a.ydoc.store.pendingStructs).not.toBeNull();
+    expect(a.waiting).toBe(1);
   });
 
   it("gets through once a paste that was too large has been deleted", async () => {
