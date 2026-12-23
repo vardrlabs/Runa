@@ -4,6 +4,30 @@ Newest first. The release workflow reads the section matching the tag and
 publishes it as the release notes, and refuses to build a tag that has no
 section, so this file is not documentation of the release, it is part of it.
 
+## 0.6.2
+
+### Changed
+
+- **Joining a room no longer takes scrolling.** The front page was one narrow
+  column with Join a room at the bottom, and choosing "Shared name" pushed it
+  off the screen. On a window that is wider than it is tall, Join now sits on
+  the left under the name and stays there, with the form for a new room beside
+  it. On a phone or an upright window it comes first. The whole page fits a
+  1280 by 640 window without scrolling, whichever kind of room you pick.
+- **RÚNA is written in Vardr Runes now**, the lettering Vardr Labs uses for its
+  project names, on the front page, on the notices and on the page a shredded
+  room leaves behind. It is a drawing inside the page, so there is still no font
+  to fetch from anywhere.
+- **The background is a night sky.** Northern lights move slowly behind the
+  page, and dust gathers into the runes for R, U, N and A, holds for a few
+  seconds and lets go. It stays clear of the text, stops while the tab is
+  hidden, and stands still if you have asked your system for less motion.
+- The notices for a room that is gone, a link without its key and a passphrase
+  to type look like the front page. The smallest text on the page after a shred
+  is easier to read.
+- The expiry and security menus are shorter, and what a choice means is written
+  under them.
+
 ## 0.6.1
 
 **Reload every open tab after this upgrade.** The security fixes are in the

@@ -1,8 +1,8 @@
 :root {
-  --bg: #0a0b0c;
+  --bg: #0b0f13;
   --text: #e6e8ea;
   --text-dim: #8a939b;
-  --text-faint: #5a6169;
+  --text-faint: #8a939b;
 }
 body.void {
   margin: 0;
@@ -11,7 +11,8 @@ body.void {
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 .tombstone {
-  height: 100vh;
+  min-height: 100vh;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -21,7 +22,9 @@ body.void {
   padding: 24px;
 }
 .tombstone { gap: 0; }
-.tombstone .mark { font-size: 34px; color: var(--text-faint); margin-bottom: 22px; }
+/* The name, gone dim. The sky of the other pages is missing here on purpose:
+   this page runs no script and has nothing left to show. */
+.tombstone .mark { width: 150px; height: auto; color: #5a6875; margin-bottom: 30px; }
 .tombstone h1 {
   font-weight: 400;
   letter-spacing: 0.01em;

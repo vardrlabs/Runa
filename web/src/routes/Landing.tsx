@@ -17,6 +17,7 @@ import {
 } from "../crypto/fingerprint";
 import { estimatePassphrase } from "../crypto/passphrase";
 import { Field } from "../ui/Field";
+import { Wordmark } from "../ui/Wordmark";
 import { PassphraseField } from "../ui/PassphraseField";
 import { nameProblem } from "./name-rules";
 import { readJoinTarget, type JoinTarget } from "./join";
@@ -30,83 +31,79 @@ const TTL_PRESETS: { label: string; value: TtlBody }[] = [
   { label: "8 hours after last activity", value: { kind: "idle-peers", secs: 28_800 } },
   { label: "24 hours from creation", value: { kind: "absolute", secs: 86_400 } },
 ];
+const NO_EXPIRY: TtlBody = { kind: "none", secs: 0 };
 
 export function Landing() {
   const [cls, setCls] = useState<Class>("unlisted");
   return (
-    <main className="landing">
+    <main className="landing front">
       <Field />
-      <div className="masthead">
-        <p className="micro-label eyebrow">Vardr Labs · ephemeral collaboration</p>
-        <h1>RÚNA</h1>
-        <p className="tagline">Shared, encrypted, and gone when you say so.</p>
+      {/* Joining comes before creating, in the page and for the Tab key. Beside
+          the form on a wide window and above it on a narrow one, it is always
+          on the first screen: under the form, picking "Shared name" pushed it
+          off. `data-keep-clear` keeps the sky's runes off the text. */}
+      <div className="front-side">
+        <header className="masthead" data-keep-clear>
+          <p className="micro-label eyebrow">Vardr Labs · ephemeral collaboration</p>
+          <h1>
+            <Wordmark />
+          </h1>
+          <p className="tagline">Shared, encrypted, and gone when you say so.</p>
+        </header>
+        <JoinForm />
+        <footer className="landing-foot" data-keep-clear>
+          <span className="micro-label">Apache-2.0 · no analytics · no cookies</span>
+          <a
+            className="source-link"
+            href="https://github.com/vardrlabs/Runa"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            {/* Inline rather than an <img>: the CSP is img-src 'self' data:,
+                and an icon worth one request is not worth a network round trip
+                on a page whose whole claim is that it fetches nothing. */}
+            <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="currentColor">
+              <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38
+                0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01
+                1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95
+                0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27
+                2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82
+                1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01
+                2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
+            </svg>
+            <span>Source on GitHub</span>
+          </a>
+        </footer>
       </div>
 
-      {/* Two cards rather than a stacked list: the choice is binary, and side
-          by side it costs one row instead of two. Only the selected card
-          carries its explanation. The unselected one does not need to argue
-          its case, and the height it saves is what keeps this on one screen. */}
-      <div className="classes" role="radiogroup" aria-label="Room type">
-        <label className={`class-card${cls === "unlisted" ? " is-on" : ""}`}>
-          <input
-            type="radio"
-            name="cls"
-            checked={cls === "unlisted"}
-            onChange={() => setCls("unlisted")}
-          />
-          <span className="class-name">Private link</span>
-          <span className="class-note">The link is the key</span>
-        </label>
-        <label className={`class-card${cls === "named" ? " is-on" : ""}`}>
-          <input
-            type="radio"
-            name="cls"
-            checked={cls === "named"}
-            onChange={() => setCls("named")}
-          />
-          <span className="class-name">Shared name</span>
-          <span className="class-note">A memorable address</span>
-        </label>
-      </div>
-
-      <p className="class-detail">
-        {cls === "unlisted" ? (
-          <>Nobody can find it by guessing. Send the whole link: everything
-          after the <span className="mono">#</span> is the key.</>
-        ) : (
-          <>Reachable at <span className="mono">{window.location.host}/copper-lantern</span>,
-          so a passphrase is required. It is the only thing keeping the room
-          private.</>
-        )}
-      </p>
-
-      {cls === "unlisted" ? <UnlistedForm /> : <NamedForm />}
-
-      <JoinForm />
-
-      <footer className="landing-foot">
-        <span className="micro-label">Apache-2.0 · no analytics · no cookies</span>
-        <a
-          className="source-link"
-          href="https://github.com/vardrlabs/Runa"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          {/* Inline rather than an <img>: the CSP is img-src 'self' data:,
-              and an icon worth one request is not worth a network round trip
-              on a page whose whole claim is that it fetches nothing. */}
-          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="currentColor">
-            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38
-              0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01
-              1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95
-              0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27
-              2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82
-              1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01
-              2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
-          </svg>
-          <span>Source on GitHub</span>
-        </a>
-      </footer>
+      <section className="panel create" aria-labelledby="create-title" data-keep-clear>
+        <h2 id="create-title">Create a room</h2>
+        {/* Two cards rather than a stacked list: the choice is binary, and side
+            by side it costs one row instead of two. */}
+        <div className="classes" role="radiogroup" aria-label="Room type">
+          <label className={`class-card${cls === "unlisted" ? " is-on" : ""}`}>
+            <input
+              type="radio"
+              name="cls"
+              checked={cls === "unlisted"}
+              onChange={() => setCls("unlisted")}
+            />
+            <span className="class-name">Private link</span>
+            <span className="class-note">The link is the key</span>
+          </label>
+          <label className={`class-card${cls === "named" ? " is-on" : ""}`}>
+            <input
+              type="radio"
+              name="cls"
+              checked={cls === "named"}
+              onChange={() => setCls("named")}
+            />
+            <span className="class-name">Shared name</span>
+            <span className="class-note">A memorable address</span>
+          </label>
+        </div>
+        {cls === "unlisted" ? <UnlistedForm /> : <NamedForm />}
+      </section>
     </main>
   );
 }
@@ -122,6 +119,8 @@ function JoinForm() {
   return (
     <form
       className="panel join"
+      aria-labelledby="join-title"
+      data-keep-clear
       onSubmit={(e) => {
         e.preventDefault();
         if (target.kind === "private" && !target.elsewhere) {
@@ -138,8 +137,10 @@ function JoinForm() {
         }
       }}
     >
+      <h2 id="join-title">
+        <label htmlFor="join-room">Join a room</label>
+      </h2>
       <div className="field">
-        <label className="micro-label" htmlFor="join-room">JOIN A ROOM</label>
         <div className="row">
           <input
             id="join-room"
@@ -149,7 +150,7 @@ function JoinForm() {
             autoCapitalize="none"
             autoCorrect="off"
             spellCheck={false}
-            placeholder="Paste a room link, or type a shared room’s name"
+            placeholder="Paste a link or type a name"
             value={value}
             onChange={(e) => setValue(e.target.value)}
           />
@@ -182,54 +183,59 @@ function joinHint(t: JoinTarget): string {
   }
 }
 
-function ExpiryPicker({ onChange }: { onChange: (ttl: TtlBody) => void }) {
-  return (
-    <div className="field">
-      <label className="micro-label" htmlFor="expiry">EXPIRY</label>
-      <select id="expiry" defaultValue={JSON.stringify(TTL_PRESETS[1].value)} onChange={(e) => {
-        const v = JSON.parse(e.target.value) as TtlBody;
-        onChange(v);
-      }}>
-        {TTL_PRESETS.map((p) => (
-          <option key={p.label} value={JSON.stringify(p.value)}>{p.label}</option>
-        ))}
-        <option value={JSON.stringify({ kind: "none", secs: 0 })}>
-          No expiry: until shredded, or left empty and unedited for 12 hours
-        </option>
-      </select>
-    </div>
-  );
-}
-
-/// Chosen by whoever makes the room, sealed in its encrypted config, and so
-/// applied for everyone who opens it: a source does not have to know the
-/// setting exists to be covered by it.
-function SecurityPicker({
-  value,
-  onChange,
-  kind = "private",
+/// How long the room lasts and how its key is kept, side by side, with what
+/// each choice means underneath. The security level is chosen by whoever makes
+/// the room, sealed in its encrypted config, and so applied for everyone who
+/// opens it: a source does not have to know the setting exists to be covered
+/// by it.
+function RoomSettings({
+  ttl,
+  onTtl,
+  level,
+  onLevel,
+  kind,
 }: {
-  value: SecurityLevel;
-  onChange: (l: SecurityLevel) => void;
-  kind?: "private" | "shared";
+  ttl: TtlBody;
+  onTtl: (ttl: TtlBody) => void;
+  level: SecurityLevel;
+  onLevel: (l: SecurityLevel) => void;
+  kind: "private" | "shared";
 }) {
   return (
-    <div className="field">
-      <label className="micro-label" htmlFor="security">SECURITY</label>
-      <select id="security" value={value} onChange={(e) => onChange(e.target.value as SecurityLevel)}>
-        <option value="everyday">Everyday: a refresh keeps you in the room</option>
-        <option value="highest">Highest security: the key is never stored</option>
-      </select>
+    <>
+      <div className="settings">
+        <div className="field">
+          <label className="micro-label" htmlFor="expiry">EXPIRY</label>
+          <select id="expiry" value={JSON.stringify(ttl)} onChange={(e) => onTtl(JSON.parse(e.target.value) as TtlBody)}>
+            {TTL_PRESETS.map((p) => (
+              <option key={p.label} value={JSON.stringify(p.value)}>{p.label}</option>
+            ))}
+            <option value={JSON.stringify(NO_EXPIRY)}>No expiry</option>
+          </select>
+        </div>
+        <div className="field">
+          <label className="micro-label" htmlFor="security">SECURITY</label>
+          <select id="security" value={level} onChange={(e) => onLevel(e.target.value as SecurityLevel)}>
+            <option value="everyday">Everyday</option>
+            <option value="highest">Highest security</option>
+          </select>
+        </div>
+      </div>
+      {ttl.kind === "none" && (
+        <p className="hint">
+          The room stays until it is shredded, or until it has been left empty and unedited for 12 hours.
+        </p>
+      )}
       <p className="hint">
         {kind === "private"
-          ? value === "everyday"
+          ? level === "everyday"
             ? "Either way the key never sits in the address bar or browser history. Everyday keeps it for this tab, so a refresh works."
             : "The key lives only in the open tab. Refreshing or closing it forgets the key; to come back, paste the link into Join a room. Choose this when someone could be harmed by being linked to this room."
-          : value === "everyday"
+          : level === "everyday"
             ? "The passphrase is never stored either way. Everyday gives the room its name as its address, so a refresh works and the address can be shared."
             : "The name never goes in the address bar or browser history, and the browser is asked not to save the passphrase. A refresh leaves the room; to come back, type its name into Join a room. Choose this when someone could be harmed by being linked to this room."}
       </p>
-    </div>
+    </>
   );
 }
 
@@ -264,14 +270,17 @@ function UnlistedForm() {
   };
 
   return (
-    <div className="panel">
-      <ExpiryPicker onChange={setTtl} />
-      <SecurityPicker value={level} onChange={setLevel} />
+    <>
+      <p className="hint">
+        Nobody can find it by guessing. Send the whole link: everything
+        after the <span className="mono">#</span> is the key.
+      </p>
+      <RoomSettings ttl={ttl} onTtl={setTtl} level={level} onLevel={setLevel} kind="private" />
       <button className="primary" onClick={create} disabled={busy}>
         {busy ? "Creating…" : "Create private room"}
       </button>
       {error && <p className="error-text mono">{error}</p>}
-    </div>
+    </>
   );
 }
 
@@ -345,7 +354,7 @@ function NamedForm() {
   };
 
   return (
-    <div className="panel">
+    <>
       <div className="field">
         <label className="micro-label" htmlFor="room-name">ROOM NAME</label>
         <div className="row">
@@ -357,7 +366,7 @@ function NamedForm() {
             value={name}
             onChange={(e) => setName(e.target.value.toLowerCase())}
           />
-          <button type="button" onClick={() => setName(generateRoomName(suffixOn))}>↻</button>
+          <button type="button" aria-label="Another random name" onClick={() => setName(generateRoomName(suffixOn))}>↻</button>
         </div>
         {nameIssue ? (
           <p className="error-text">{nameIssue}</p>
@@ -383,9 +392,9 @@ function NamedForm() {
           }}
         />
         <span className="hint">
-          Add a few random characters to the end. Without them, someone could
-          guess the address and see that a room exists. They still could not
-          read it without the passphrase.
+          Add a few random characters to the end, so the address is harder to
+          guess. Someone who guesses it sees that a room exists, and still
+          can’t read it.
         </span>
       </label>
       {/* "new-password" invites the browser to save it, and a password
@@ -398,14 +407,13 @@ function NamedForm() {
         onChange={setPassphrase}
         autoComplete={level === "highest" ? "off" : "new-password"}
       />
-      <ExpiryPicker onChange={setTtl} />
-      <SecurityPicker value={level} onChange={setLevel} kind="shared" />
+      <RoomSettings ttl={ttl} onTtl={setTtl} level={level} onLevel={setLevel} kind="shared" />
       <button className="primary" onClick={create} disabled={busy}>
         {busy ? "Creating…" : "Create shared room"}
       </button>
       {refusal && <p className="error-text mono" role="alert">{refusal}</p>}
       {error && <p className="error-text mono">{error}</p>}
-    </div>
+    </>
   );
 }
 

@@ -57,6 +57,7 @@ import { ShredModal } from "../ui/ShredModal";
 import type { ShredRequest } from "../shred/machine";
 import { shredFailureText, shredRefusalText } from "../shred/refusals";
 import { MissingKey } from "./MissingKey";
+import { NoticePage } from "../ui/NoticePage";
 import { exportPdf, type ExportDensity } from "../export/paged";
 import { exportMarkdown } from "../export/markdown";
 import { TOOLBAR_ACTIONS, applyTool } from "../ui/toolbar";
@@ -936,87 +937,69 @@ function JoinableRoom(props: RoomProps) {
 
   if (phase.kind === "insecure-origin") {
     return (
-      <main className="landing">
-        <h1 className="mono">RÚNA</h1>
-        <p className="micro-label tag">THIS PAGE IS NOT ON HTTPS</p>
-        <div className="panel">
-          <p>
-            RÚNA will not open an unencrypted WebSocket from a page served over
-            plain HTTP, so the editor cannot connect. This is a deployment
-            problem, not a problem with your link.
-          </p>
-          <p style={{ marginBottom: 0 }}>
-            Whoever runs this server needs to put HTTPS in front of it. See
-            <code className="mono"> Deploying to the internet </code> in the
-            README. <code className="mono">localhost</code> is exempt.
-          </p>
-        </div>
-      </main>
+      <NoticePage label="THIS PAGE IS NOT ON HTTPS">
+        <p>
+          RÚNA will not open an unencrypted WebSocket from a page served over
+          plain HTTP, so the editor cannot connect. This is a deployment
+          problem, not a problem with your link.
+        </p>
+        <p style={{ marginBottom: 0 }}>
+          Whoever runs this server needs to put HTTPS in front of it. See
+          <code className="mono"> Deploying to the internet </code> in the
+          README. <code className="mono">localhost</code> is exempt.
+        </p>
+      </NoticePage>
     );
   }
 
   if (stranded === "removed" && phase.kind !== "live") {
     return (
-      <main className="landing">
-        <h1 className="mono">RÚNA</h1>
-        <p className="micro-label tag">{EVICT_COPY.removedTitle}</p>
-        <div className="panel">
-          <p>{words.removedBody}</p>
-          <p style={{ marginBottom: 0 }}>
-            <a href="/">← New room</a>
-          </p>
-        </div>
-      </main>
+      <NoticePage label={EVICT_COPY.removedTitle}>
+        <p>{words.removedBody}</p>
+        <p style={{ marginBottom: 0 }}>
+          <a href="/">← New room</a>
+        </p>
+      </NoticePage>
     );
   }
 
   if (phase.kind === "unavailable") {
     return (
-      <main className="landing">
-        <h1 className="mono">RÚNA</h1>
-        <p className="micro-label tag">THIS ROOM IS GONE</p>
-        <div className="panel">
-          <p>
-            {restartAnnouncedRef.current && restartHandover
-              ? "The server restarted for an update, and this room could not be brought back to the new version. Rooms live only in memory, so there is no copy to recover, which is the point."
-              : restartAnnouncedRef.current
-              ? "The server restarted for an update, and this room ended with it. Rooms live only in memory, so there is no copy to recover, which is the point."
-              : words.gone}
-          </p>
-          <p style={{ marginBottom: 0 }}>
-            <a href="/">← New room</a>
-          </p>
-        </div>
-      </main>
+      <NoticePage label="THIS ROOM IS GONE">
+        <p>
+          {restartAnnouncedRef.current && restartHandover
+            ? "The server restarted for an update, and this room could not be brought back to the new version. Rooms live only in memory, so there is no copy to recover, which is the point."
+            : restartAnnouncedRef.current
+            ? "The server restarted for an update, and this room ended with it. Rooms live only in memory, so there is no copy to recover, which is the point."
+            : words.gone}
+        </p>
+        <p style={{ marginBottom: 0 }}>
+          <a href="/">← New room</a>
+        </p>
+      </NoticePage>
     );
   }
 
   if (phase.kind === "kdf-unavailable") {
     return (
-      <main className="landing">
-        <h1 className="mono">RÚNA</h1>
-        <div className="panel">
-          <p>
-            This browser could not run Argon2, the key derivation that turns
-            the passphrase into this room's key. Nothing weaker can open the
-            room, so it has not tried.
-          </p>
-          <p>Try an up-to-date browser, or close other tabs to free memory.</p>
-          <a href="/">← Back</a>
-        </div>
-      </main>
+      <NoticePage>
+        <p>
+          This browser could not run Argon2, the key derivation that turns
+          the passphrase into this room's key. Nothing weaker can open the
+          room, so it has not tried.
+        </p>
+        <p>Try an up-to-date browser, or close other tabs to free memory.</p>
+        <a href="/">← Back</a>
+      </NoticePage>
     );
   }
 
   if (phase.kind === "auth-failed") {
     return (
-      <main className="landing">
-        <h1 className="mono">RÚNA</h1>
-        <div className="panel">
-          <p>{words.authFailed}</p>
-          <a href="/">← Back</a>
-        </div>
-      </main>
+      <NoticePage>
+        <p>{words.authFailed}</p>
+        <a href="/">← Back</a>
+      </NoticePage>
     );
   }
 
@@ -1667,11 +1650,8 @@ function PassphraseGate({ name, onSubmit }: { name: string; onSubmit(p: string):
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   return (
-    <main className="landing">
-      <h1 className="mono">RÚNA</h1>
-      <p className="micro-label tag">NAMED ROOM · {name.toUpperCase()}</p>
+    <NoticePage label={<>NAMED ROOM · {name.toUpperCase()}</>}>
       <form
-        className="panel"
         onSubmit={(e) => {
           e.preventDefault();
           if (busy) return;
@@ -1697,7 +1677,7 @@ function PassphraseGate({ name, onSubmit }: { name: string; onSubmit(p: string):
           </p>
         )}
       </form>
-    </main>
+    </NoticePage>
   );
 }
 
